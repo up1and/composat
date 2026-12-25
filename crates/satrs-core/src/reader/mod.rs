@@ -1,4 +1,6 @@
 pub mod abi;
+pub mod fci;
+pub(crate) mod hdf5_util;
 pub mod hsd;
 
 use std::sync::Arc;

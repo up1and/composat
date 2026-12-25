@@ -22,6 +22,8 @@ pub const BUILTIN_AHI_COMPOSITES_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/ahi_composites.toml"));
 pub const BUILTIN_ABI_COMPOSITES_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/abi_composites.toml"));
+pub const BUILTIN_FCI_COMPOSITES_TOML: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/fci_composites.toml"));
 
 /// Parsed arithmetic channel expression over calibrated satellite bands.
 #[derive(Clone, Debug, PartialEq)]
@@ -867,8 +869,11 @@ impl RecipeRegistry {
             SensorKind::Abi => {
                 reg.load_toml_str(BUILTIN_ABI_COMPOSITES_TOML)?;
             }
-            SensorKind::Fci | SensorKind::Agri => {
-                // Sensor-specific composite TOMLs will be added alongside each reader.
+            SensorKind::Fci => {
+                reg.load_toml_str(BUILTIN_FCI_COMPOSITES_TOML)?;
+            }
+            SensorKind::Agri => {
+                // Sensor-specific composite TOML will be added alongside the AGRI reader.
             }
         }
         Ok(reg)

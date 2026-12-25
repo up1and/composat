@@ -9,6 +9,7 @@ use crate::error::{Result, SatrsError};
 use crate::geo::AreaDefinition;
 use crate::modifier::{RayleighBandSet, RayleighMode};
 use crate::reader::abi::{is_abi_dir, is_abi_file, AbiDataset};
+use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
 use crate::reader::hsd::{is_hsd_dir, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
@@ -120,6 +121,12 @@ impl Scene {
         if p.is_file() && is_abi_file(p) {
             return Self::from_abi_files(&[p.to_path_buf()]);
         }
+        if p.is_dir() && is_fci_dir(p) {
+            return Self::from_fci_dir(p);
+        }
+        if p.is_file() && is_fci_file(p) {
+            return Self::from_fci_files(&[p.to_path_buf()]);
+        }
         Err(SatrsError::Store(format!(
             "unsupported or unrecognized satellite dataset path '{}'",
             p.display()
@@ -138,6 +145,16 @@ impl Scene {
 
     pub fn from_abi_files(paths: &[PathBuf]) -> Result<Self> {
         let dataset = Arc::new(AbiDataset::from_files(paths)?);
+        Self::from_dataset(dataset)
+    }
+
+    pub fn from_fci_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dataset = Arc::new(FciDataset::from_dir(dir)?);
+        Self::from_dataset(dataset)
+    }
+
+    pub fn from_fci_files(paths: &[PathBuf]) -> Result<Self> {
+        let dataset = Arc::new(FciDataset::from_files(paths)?);
         Self::from_dataset(dataset)
     }
 

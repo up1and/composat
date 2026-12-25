@@ -6,7 +6,8 @@ use hdf5_pure::Dataset as H5Dataset;
 use crate::band::{BandMeta, ByteOrder, CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::{Result, SatrsError};
 use crate::reader::abi::calibration::AbiCalibParams;
-use crate::reader::abi::discovery::{h5_err, open_hdf5_streaming, AbiBandFile};
+use crate::reader::abi::discovery::AbiBandFile;
+use crate::reader::hdf5_util::{h5_err, open_hdf5_streaming};
 use crate::reader::{BandAccessPattern, BandSource};
 use crate::store::{
     AtomicStoreStats, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
@@ -149,18 +150,17 @@ impl BandSource for AbiBandSource {
                     block_idx: cx as u32,
                 };
 
-                let chunk_data = if let Some(hit) = self.cache.get(key)? {
-                    self.stats.record_lru_hit();
-                    hit
-                } else {
-                    self.stats.record_lru_miss();
+                let (chunk_data, hit) = self.cache.get_or_load(key, || {
                     let mut decoded = vec![0u16; cur_h * cur_w];
                     self.read_region_decoded(chunk_y0, chunk_x0, cur_h, cur_w, &mut decoded)?;
                     self.stats.record_segment_decompressed();
-                    let arc: Arc<[u16]> = decoded.into();
-                    self.cache.insert(key, Arc::clone(&arc));
-                    arc
-                };
+                    Ok(decoded.into())
+                })?;
+                if hit {
+                    self.stats.record_lru_hit();
+                } else {
+                    self.stats.record_lru_miss();
+                }
 
                 let copy_w = ov_x1 - ov_x0;
                 for row in ov_y0..ov_y1 {

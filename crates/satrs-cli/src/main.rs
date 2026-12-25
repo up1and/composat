@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use satrs_core::{
-    compute_tile_angles, is_abi_file, is_hsd_dir, mjd_to_utc_string, pixel_angles,
+    compute_tile_angles, is_abi_file, is_fci_file, is_hsd_dir, mjd_to_utc_string, pixel_angles,
     read_hsd_header_from_path, solar_position_from_mjd, AreaDefinition, BandAccessPattern,
     BandCalibrationHeader, BandKey, BandResampler, BandStore, BandStoreMode, BigTiffMode,
     CalibMode, CompositeRequest, Compression, HsdDataset, PixelFormat, Projection, RayleighMode,
@@ -13,7 +13,7 @@ use satrs_core::{
 };
 
 #[derive(Parser)]
-#[command(name = "satrs", version, about = "Low-memory geostationary satellite imagery processor in pure Rust (Himawari AHI HSD, GOES ABI NetCDF-4)")]
+#[command(name = "satrs", version, about = "Low-memory geostationary satellite imagery processor in pure Rust (Himawari AHI HSD, GOES ABI NetCDF-4, Meteosat-12 FCI NetCDF-4)")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -21,9 +21,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a satellite dataset file or directory (HSD or GOES ABI NetCDF-4).
+    /// Inspect a satellite dataset file or directory (HSD, GOES ABI, or Meteosat-12 FCI NetCDF-4).
     Inspect {
-        /// Path to an HSD/ABI file or directory.
+        /// Path to an HSD/ABI/FCI file or directory.
         #[arg(short, long)]
         input: PathBuf,
     },
@@ -32,7 +32,7 @@ enum Commands {
         /// Path to a directory (or file) containing satellite dataset files.
         #[arg(short, long)]
         input: PathBuf,
-        /// Band identifier (e.g. B01, B03, B13, C02, C13).
+        /// Band identifier (e.g. B01, B03, B13, C02, C13, vis_06, ir_105).
         #[arg(short, long)]
         band: BandKey,
         /// BandStore access mode.
@@ -41,8 +41,8 @@ enum Commands {
         /// Rows per strip/window.
         #[arg(long, default_value_t = 256)]
         strip_rows: usize,
-        /// Memory budget (MiB) used by memory mode or LRU budget in spill mode.
-        #[arg(long, default_value_t = 128)]
+        /// Memory budget (MiB) used by memory mode or LRU budget in spill/chunk-cached mode.
+        #[arg(long, default_value_t = 512)]
         memory_limit_mb: usize,
         /// Optional temporary directory for spill files.
         #[arg(long)]
@@ -51,9 +51,9 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         repeat: bool,
     },
-    /// Verify GEOS projection, observation angles, and tiled resampling on an HSD dataset.
+    /// Verify GEOS projection, observation angles, and tiled resampling on a satellite dataset.
     VerifyGeo {
-        /// Path to a directory containing HSD segment files.
+        /// Path to a directory containing satellite dataset files (HSD, GOES ABI, or Meteosat-12 FCI).
         #[arg(short, long)]
         input: PathBuf,
         /// Band identifier (e.g. B01, B03, B13).
@@ -86,7 +86,7 @@ enum Commands {
     },
     /// Render one or more meteorological RGB composites to streaming GeoTIFF(s).
     Render {
-        /// Path to a directory containing HSD segment files.
+        /// Path to a directory containing satellite dataset files (HSD, GOES ABI, or Meteosat-12 FCI).
         #[arg(short, long)]
         input: PathBuf,
         /// Comma-separated composite names or AHI band codes (e.g. dust or B07,B13).
@@ -290,7 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_inspect(input: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    if input.is_file() && !is_abi_file(input) {
+    if input.is_file() && !is_abi_file(input) && !is_fci_file(input) {
         let hdr = read_hsd_header_from_path(input)?;
         println!("File: {}", input.display());
         println!(
@@ -420,14 +420,14 @@ fn cmd_inspect(input: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!();
     println!(
-        "{:<6} {:>8} {:>6} {:>14}  {}",
+        "{:<10} {:>8} {:>6} {:>14}  {}",
         "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Quantity"
     );
-    println!("{}", "-".repeat(66));
+    println!("{}", "-".repeat(70));
     for b in &bands {
         if let Ok(m) = ds.band_meta(b) {
             println!(
-                "{:<6} {:>8.4} {:>6} {:>14}  {}",
+                "{:<10} {:>8.4} {:>6} {:>14}  {}",
                 m.key.as_str(),
                 m.central_wavelength_um,
                 m.nominal_resolution_m,
@@ -730,6 +730,11 @@ fn cmd_verify_geo(
         ("Bogota", -74.07, 4.71),
         ("Mexico City", -99.13, 19.43),
         ("Buenos Aires", -58.38, -34.60),
+        ("London", -0.12, 51.51),
+        ("Paris", 2.35, 48.86),
+        ("Cairo", 31.24, 30.04),
+        ("Lagos", 3.38, 6.52),
+        ("Cape Town", 18.42, -33.92),
     ];
     for (name, lon, lat) in cities {
         if let Some((col, line)) = native_area.lonlat_to_pixel(lon, lat) {

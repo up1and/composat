@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::band::BandKey;
 use crate::error::{Result, SatrsError};
@@ -10,8 +10,8 @@ use crate::reader::{BandSource, RowStripStream, SatelliteDataset};
 /// Default block height (in rows) for random-access LRU caching of sequential segments.
 pub const CACHE_BLOCK_ROWS: usize = 64;
 
-/// Default LRU budget (128 MiB) for `SpillBacked`, `ChunkCached`, and `Auto` random reads.
-pub const DEFAULT_LRU_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Default LRU budget (512 MiB) for `SpillBacked`, `ChunkCached`, and `Auto` random reads.
+pub const DEFAULT_LRU_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Adaptive storage strategy for `BandStore`.
 #[derive(Clone, Debug)]
@@ -188,10 +188,49 @@ impl BlockLruCache {
     }
 }
 
+enum InFlightState {
+    Loading,
+    Ready(Arc<[u16]>),
+    Failed,
+}
+
+struct InFlightSlot {
+    state: Mutex<InFlightState>,
+    cvar: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    inflight: &'a Mutex<HashMap<BlockCacheKey, Arc<InFlightSlot>>>,
+    key: BlockCacheKey,
+    slot: Arc<InFlightSlot>,
+    armed: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.inflight.lock() {
+            if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                map.remove(&self.key);
+            }
+        }
+        if let Ok(mut state) = self.slot.state.lock() {
+            *state = InFlightState::Failed;
+            self.slot.cvar.notify_all();
+        }
+    }
+}
+
 /// Thread-safe byte-budgeted LRU block cache shared across all bands in a `BandStore`.
+///
+/// Supports single-flight loading via [`get_or_load`](Self::get_or_load) so concurrent worker
+/// threads requesting the same uncached block decompress it at most once.
 pub struct SharedBlockCache {
     budget_bytes: usize,
     inner: Mutex<BlockLruCache>,
+    inflight: Mutex<HashMap<BlockCacheKey, Arc<InFlightSlot>>>,
 }
 
 impl SharedBlockCache {
@@ -199,6 +238,7 @@ impl SharedBlockCache {
         Self {
             budget_bytes,
             inner: Mutex::new(BlockLruCache::new(budget_bytes)),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -227,6 +267,118 @@ impl SharedBlockCache {
         if let Ok(mut lru) = self.inner.lock() {
             lru.insert(key, data);
         }
+    }
+
+    /// Look up `key` in the LRU cache, or load it using single-flight deduplication so only one
+    /// thread executes `loader` for a given `key` at a time.
+    ///
+    /// Returns `(data, was_hit)` where `was_hit` is `true` for direct cache hits and waiters
+    /// that received the leader's loaded block.
+    ///
+    /// Lock ordering invariant: `self.inflight` -> `self.inner` (never reversed).
+    /// `slot.state` is only ever locked on its own.
+    pub fn get_or_load<F>(&self, key: BlockCacheKey, loader: F) -> Result<(Arc<[u16]>, bool)>
+    where
+        F: FnOnce() -> Result<Arc<[u16]>>,
+    {
+        if self.budget_bytes == 0 {
+            return Ok((loader()?, false));
+        }
+
+        // Fast path: check LRU without touching `inflight`.
+        if let Some(hit) = self.get(key)? {
+            return Ok((hit, true));
+        }
+
+        // Slow path: coordinate concurrent misses through `inflight`.
+        let (wait_slot, leader_slot) = {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .map_err(|_| SatrsError::Store("inflight mutex poisoned".to_string()))?;
+
+            // Re-check LRU in case a previous leader finished before we locked `inflight`.
+            {
+                let mut lru = self
+                    .inner
+                    .lock()
+                    .map_err(|_| SatrsError::Store("LRU mutex poisoned".to_string()))?;
+                if let Some(hit) = lru.get(key) {
+                    return Ok((hit, true));
+                }
+            }
+
+            if let Some(existing) = inflight.get(&key) {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let slot = Arc::new(InFlightSlot {
+                    state: Mutex::new(InFlightState::Loading),
+                    cvar: Condvar::new(),
+                });
+                inflight.insert(key, Arc::clone(&slot));
+                (None, Some(slot))
+            }
+        };
+
+        if let Some(slot) = wait_slot {
+            let mut state = slot
+                .state
+                .lock()
+                .map_err(|_| SatrsError::Store("inflight slot mutex poisoned".to_string()))?;
+            while matches!(*state, InFlightState::Loading) {
+                state = slot
+                    .cvar
+                    .wait(state)
+                    .map_err(|_| SatrsError::Store("inflight slot mutex poisoned".to_string()))?;
+            }
+            return match &*state {
+                InFlightState::Ready(data) => Ok((Arc::clone(data), true)),
+                InFlightState::Failed => {
+                    drop(state);
+                    Ok((loader()?, false))
+                }
+                InFlightState::Loading => unreachable!(),
+            };
+        }
+
+        let slot = leader_slot.expect("leader slot present when wait_slot is None");
+        let mut guard = InFlightGuard {
+            inflight: &self.inflight,
+            key,
+            slot: Arc::clone(&slot),
+            armed: true,
+        };
+
+        // Run loader with zero locks held; `guard` wakes waiters and cleans up on error or panic.
+        let data = loader()?;
+
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .map_err(|_| SatrsError::Store("inflight mutex poisoned".to_string()))?;
+            {
+                let mut lru = self
+                    .inner
+                    .lock()
+                    .map_err(|_| SatrsError::Store("LRU mutex poisoned".to_string()))?;
+                lru.insert(key, Arc::clone(&data));
+            }
+            if inflight
+                .get(&key)
+                .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            {
+                inflight.remove(&key);
+            }
+        }
+
+        guard.armed = false;
+        if let Ok(mut state) = slot.state.lock() {
+            *state = InFlightState::Ready(Arc::clone(&data));
+            slot.cvar.notify_all();
+        }
+
+        Ok((data, false))
     }
 }
 

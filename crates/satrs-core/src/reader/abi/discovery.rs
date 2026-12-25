@@ -1,27 +1,25 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hdf5_pure::{
-    AttrValue, ChunkCacheConfig, Datatype, DatatypeByteOrder, Error as H5Error, File as H5File,
-    FileAccessProperties, FormatError as H5FormatError, Layout, MetadataCacheConfig,
-};
+use hdf5_pure::Layout;
 
 use crate::band::{BandKey, BandMeta, ByteOrder, PhysicalQuantity, SensorKind};
 use crate::error::{Result, SatrsError};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::source::AbiBandSource;
+use crate::reader::hdf5_util::{
+    attr_f64, attr_i64, attr_i64_pair, attr_str, h5_err, open_hdf5_streaming, parse_u16_datatype,
+    read_scalar_f64,
+};
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 use crate::store::BandStoreContext;
 
 /// MJD epoch of J2000.0 noon (`2000-01-01T12:00:00Z`), the GOES-R ABI `t` variable epoch.
 const J2000_NOON_MJD: f64 = 51_544.5;
-
-/// Metadata budget per open HDF5 file handle (2 MiB, sufficient for NetCDF-4 metadata and chunk indexes).
-const HDF5_METADATA_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Return `true` if `path` looks like a GOES-R ABI L1b Radiance NetCDF-4 file.
 pub fn is_abi_file(path: &Path) -> bool {
@@ -43,75 +41,13 @@ pub fn is_abi_dir(dir: &Path) -> bool {
     entries.filter_map(|e| e.ok()).any(|e| is_abi_file(&e.path()))
 }
 
-/// Open an HDF5/NetCDF-4 file in streaming mode with `hdf5-pure`'s raw chunk cache disabled
-/// so decoded `u16` chunks live exclusively in `satrs`'s global `SharedBlockCache`.
-pub(crate) fn open_hdf5_streaming(path: &Path) -> Result<H5File> {
-    let props = FileAccessProperties::new()
-        .with_metadata_cache(MetadataCacheConfig::new(HDF5_METADATA_CACHE_BYTES))
-        .with_chunk_cache(
-            ChunkCacheConfig::new()
-                .with_max_bytes(0)
-                .with_max_slots(0)
-                .with_index_cache(true),
-        );
-    H5File::open_streaming_with_options(path, props).map_err(|e| h5_err(path, e))
-}
-
-#[inline]
-pub(crate) fn h5_err(path: &Path, err: impl std::fmt::Display) -> SatrsError {
-    SatrsError::Hdf5 {
-        path: path.to_path_buf(),
-        message: err.to_string(),
-    }
-}
-
-fn attr_f64(attrs: &HashMap<String, AttrValue>, key: &str) -> Option<f64> {
-    let v = attrs.get(key)?;
-    v.as_f64()
-        .or_else(|| v.as_i64().map(|x| x as f64))
-        .or_else(|| v.as_u64().map(|x| x as f64))
-}
-
-fn attr_i64(attrs: &HashMap<String, AttrValue>, key: &str) -> Option<i64> {
-    let v = attrs.get(key)?;
-    v.as_i64().or_else(|| {
-        v.as_u64()
-            .and_then(|u| i64::try_from(u).ok())
-    })
-}
-
-fn attr_i64_pair(attrs: &HashMap<String, AttrValue>, key: &str) -> Option<(i64, i64)> {
-    let v = attrs.get(key)?;
-    let vals = v.to_i64s()?;
-    if vals.len() == 2 {
-        Some((vals[0], vals[1]))
-    } else {
-        None
-    }
-}
-
-fn attr_str<'a>(attrs: &'a HashMap<String, AttrValue>, key: &str) -> Option<&'a str> {
-    attrs.get(key)?.as_str()
-}
-
-fn read_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<Option<f64>> {
-    match file.dataset(name) {
-        Ok(ds) => {
-            let vals = ds.read_f64().map_err(|e| h5_err(path, e))?;
-            Ok(vals.first().copied())
-        }
-        Err(H5Error::Format(H5FormatError::PathNotFound(_))) => Ok(None),
-        Err(e) => Err(h5_err(path, e)),
-    }
-}
-
-fn read_required_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<f64> {
+fn read_required_scalar_f64(file: &hdf5_pure::File, path: &Path, name: &str) -> Result<f64> {
     read_scalar_f64(file, path, name)?.ok_or_else(|| {
         h5_err(path, format!("missing required scalar dataset '{name}'"))
     })
 }
 
-fn read_band_number(file: &H5File, path: &Path) -> Result<u8> {
+fn read_band_number(file: &hdf5_pure::File, path: &Path) -> Result<u8> {
     let ds = file.dataset("band_id").map_err(|e| h5_err(path, e))?;
     let vals = ds.read_i32().map_err(|e| h5_err(path, e))?;
     let num = *vals
@@ -227,33 +163,7 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     }
 
     let rad_dt = rad_ds.datatype().map_err(|e| h5_err(path, e))?;
-    let (byte_order, dt_signed) = match rad_dt {
-        Datatype::FixedPoint(fp) => {
-            if fp.size().get() != 2 {
-                return Err(h5_err(
-                    path,
-                    format!("expected 16-bit integer Rad datatype, got {} bytes", fp.size()),
-                ));
-            }
-            let bo = match fp.byte_order() {
-                DatatypeByteOrder::LittleEndian => ByteOrder::LittleEndian,
-                DatatypeByteOrder::BigEndian => ByteOrder::BigEndian,
-                other => {
-                    return Err(h5_err(
-                        path,
-                        format!("unsupported Rad byte order {other:?}"),
-                    ));
-                }
-            };
-            (bo, fp.layout().signed())
-        }
-        other => {
-            return Err(h5_err(
-                path,
-                format!("expected FixedPoint Rad datatype, got {other:?}"),
-            ));
-        }
-    };
+    let (byte_order, dt_signed) = parse_u16_datatype(path, &rad_dt, "Rad")?;
 
     let chunk_shape = match rad_ds.layout().map_err(|e| h5_err(path, e))? {
         Layout::Chunked { chunk_shape, .. } if chunk_shape.len() == 2 => {
