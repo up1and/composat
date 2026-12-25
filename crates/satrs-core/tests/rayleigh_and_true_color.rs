@@ -196,12 +196,16 @@ fn test_rlut_binary_roundtrip_crc_and_trilinear_interpolation() {
     let got = loaded.interpolate(sunz, satz, azi);
     assert!((got - expected).abs() < 1e-4, "got={got}, expected={expected}");
 
-    // Boundary clamping, twilight cutoff, and NaN propagation.
+    // Boundary clamping, smooth high-zenith clamping across 90 deg, and NaN propagation.
     let clamped = loaded.interpolate(85.0, 85.0, 200.0);
     let expected_max = 2.0 * 2.5 + 3.0 * 3.0 + 0.05 * 180.0;
     assert!((clamped - expected_max).abs() < 1e-4);
-    assert_eq!(loaded.interpolate(90.0, 20.0, 45.0), 0.0);
-    assert_eq!(loaded.interpolate(95.0, 20.0, 45.0), 0.0);
+    let expected_smax = 2.0 * 2.5 + 3.0 * (1.0 / 20.0f32.to_radians().cos()) + 0.05 * 45.0;
+    assert!((loaded.interpolate(90.0, 20.0, 45.0) - expected_smax).abs() < 1e-4);
+    assert!((loaded.interpolate(95.0, 20.0, 45.0) - expected_smax).abs() < 1e-4);
+    assert!(
+        (loaded.interpolate(89.9, 20.0, 45.0) - loaded.interpolate(90.1, 20.0, 45.0)).abs() < 1e-4
+    );
     assert!(loaded.interpolate(f32::NAN, 20.0, 45.0).is_nan());
 
     // CRC-32 corruption rejection.
@@ -228,7 +232,8 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     assert!((sunz_correct_pixel(25.0, 60.0, cfg) - 50.0).abs() < 1e-4);
     let at_lim = sunz_correct_pixel(10.0, 88.0, cfg);
     let mid_taper = sunz_correct_pixel(10.0, 91.5, cfg);
-    assert!((mid_taper - 0.5 * at_lim).abs() < 1e-3);
+    let expected_mid = (1.0 - 1.5_f32.log2()) * at_lim;
+    assert!((mid_taper - expected_mid).abs() < 1e-3);
     assert_eq!(sunz_correct_pixel(10.0, 95.0, cfg), 0.0);
     assert_eq!(sunz_correct_pixel(10.0, 100.0, cfg), 0.0);
     assert!(sunz_correct_pixel(f32::NAN, 45.0, cfg).is_nan());
@@ -239,16 +244,27 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     };
     assert!((sunz_correct_pixel(10.0, 94.0, no_max) - at_lim).abs() < 1e-4);
 
-    // Red-band cloud attenuation and high-zenith damping.
+    // Red-band cloud attenuation and high-zenith damping (default: disabled).
     assert_eq!(cloud_attenuation_weight(10.0, 20.0), 1.0);
     assert_eq!(cloud_attenuation_weight(20.0, 20.0), 1.0);
     assert!((cloud_attenuation_weight(60.0, 20.0) - 0.5).abs() < 1e-6);
     assert_eq!(cloud_attenuation_weight(100.0, 20.0), 0.0);
 
     let rcfg = RayleighConfig::default();
+    assert_eq!(rcfg.reduce_strength, 0.0);
     assert_eq!(high_zenith_reduction(50.0, rcfg), 1.0);
-    assert!((high_zenith_reduction(82.5, rcfg) - 0.7).abs() < 1e-5);
-    assert_eq!(high_zenith_reduction(90.0, rcfg), 0.0);
+    assert_eq!(high_zenith_reduction(90.0, rcfg), 1.0);
+
+    let custom_rcfg = RayleighConfig {
+        redband_threshold_pct: 20.0,
+        reduce_lim_low_deg: 70.0,
+        reduce_lim_high_deg: 95.0,
+        reduce_strength: 0.6,
+    };
+    assert_eq!(high_zenith_reduction(50.0, custom_rcfg), 1.0);
+    assert!((high_zenith_reduction(82.5, custom_rcfg) - 0.7).abs() < 1e-5);
+    assert!((high_zenith_reduction(90.0, custom_rcfg) - 0.52).abs() < 1e-5);
+    assert!((high_zenith_reduction(95.0, custom_rcfg) - 0.4).abs() < 1e-5);
 
     // Optical depth ordering: blue > green > red.
     let tau_b = analytic_rayleigh_optical_depth(0.4706);
@@ -283,6 +299,11 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     let rb = fallback.get(BandId::B01).unwrap().reflectance_pct(30.0, 20.0, 90.0);
     let rr = fallback.get(BandId::B03).unwrap().reflectance_pct(30.0, 20.0, 90.0);
     assert!(rb > rr && rr > 0.0 && rb < 30.0);
+
+    // Analytic fallback must also stay continuous across 90 deg.
+    let a_pre = fallback.get(BandId::B01).unwrap().reflectance_pct(89.9, 20.0, 90.0);
+    let a_post = fallback.get(BandId::B01).unwrap().reflectance_pct(90.1, 20.0, 90.0);
+    assert!((a_pre - a_post).abs() < 1e-4);
 }
 
 #[test]

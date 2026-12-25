@@ -48,6 +48,7 @@ pub struct RayleighConfig {
     /// Upper solar zenith angle (degrees) where high-zenith damping reaches `reduce_strength`.
     pub reduce_lim_high_deg: f32,
     /// Maximum fractional reduction applied at `reduce_lim_high_deg`.
+    /// Default is `0.0` (no high-zenith damping).
     pub reduce_strength: f32,
 }
 
@@ -56,8 +57,8 @@ impl Default for RayleighConfig {
         Self {
             redband_threshold_pct: 20.0,
             reduce_lim_low_deg: 70.0,
-            reduce_lim_high_deg: 95.0,
-            reduce_strength: 0.6,
+            reduce_lim_high_deg: 105.0,
+            reduce_strength: 0.0,
         }
     }
 }
@@ -323,6 +324,9 @@ impl RayleighLut {
     }
 
     /// Trilinearly interpolate Rayleigh path reflectance (%) at the given viewing geometry.
+    ///
+    /// Matches `pyspectral`: angles `>= 90 deg` smoothly clamp to each axis's maximum secant
+    /// rather than dropping discontinuously to zero, and output is clamped to `[0.0, 100.0]`.
     #[inline]
     pub fn interpolate(
         &self,
@@ -333,12 +337,27 @@ impl RayleighLut {
         if sun_zenith_deg.is_nan() || sat_zenith_deg.is_nan() || rel_azimuth_deg.is_nan() {
             return f32::NAN;
         }
-        if sun_zenith_deg >= 90.0 || sat_zenith_deg >= 90.0 {
-            return 0.0;
-        }
 
-        let sec_sun = 1.0 / sun_zenith_deg.max(0.0).to_radians().cos();
-        let sec_sat = 1.0 / sat_zenith_deg.max(0.0).to_radians().cos();
+        let sec_sun = if sun_zenith_deg >= 90.0 {
+            *self.sun_zenith_secant.last().unwrap_or(&1.0)
+        } else {
+            let cos_s = sun_zenith_deg.max(0.0).to_radians().cos();
+            if cos_s <= 0.0 {
+                *self.sun_zenith_secant.last().unwrap_or(&1.0)
+            } else {
+                1.0 / cos_s
+            }
+        };
+        let sec_sat = if sat_zenith_deg >= 90.0 {
+            *self.sat_zenith_secant.last().unwrap_or(&1.0)
+        } else {
+            let cos_v = sat_zenith_deg.max(0.0).to_radians().cos();
+            if cos_v <= 0.0 {
+                *self.sat_zenith_secant.last().unwrap_or(&1.0)
+            } else {
+                1.0 / cos_v
+            }
+        };
         let azi = rel_azimuth_deg.clamp(0.0, 180.0);
 
         let (s0, s1, ws) = find_bracket(&self.sun_zenith_secant, sec_sun);
@@ -365,7 +384,7 @@ impl RayleighLut {
 
         let c0 = c00 + (c01 - c00) * wv;
         let c1 = c10 + (c11 - c10) * wv;
-        c0 + (c1 - c0) * ws
+        (c0 + (c1 - c0) * ws).clamp(0.0, 100.0)
     }
 }
 
@@ -444,18 +463,23 @@ impl RayleighSource {
                 {
                     return f32::NAN;
                 }
-                if sun_zenith_deg >= 90.0 || sat_zenith_deg >= 90.0 {
-                    return 0.0;
-                }
-                let (sin_s, cos_s) = sun_zenith_deg.max(0.0).to_radians().sin_cos();
-                let (sin_v, cos_v) = sat_zenith_deg.max(0.0).to_radians().sin_cos();
-                let mu_s = cos_s.max(0.01);
-                let mu_v = cos_v.max(0.01);
+                const MAX_ANALYTIC_ZENITH_DEG: f32 = 84.260_8; // sec <= 10.0 (mu >= 0.1)
+                let (sin_s, cos_s) = sun_zenith_deg
+                    .clamp(0.0, MAX_ANALYTIC_ZENITH_DEG)
+                    .to_radians()
+                    .sin_cos();
+                let (sin_v, cos_v) = sat_zenith_deg
+                    .clamp(0.0, MAX_ANALYTIC_ZENITH_DEG)
+                    .to_radians()
+                    .sin_cos();
+                let mu_s = cos_s.max(0.1);
+                let mu_v = cos_v.max(0.1);
                 let cos_azi = rel_azimuth_deg.clamp(0.0, 180.0).to_radians().cos();
                 let cos_theta = -mu_s * mu_v - sin_s * sin_v * cos_azi;
                 let phase = 0.75 * (1.0 + cos_theta * cos_theta);
                 let m = 1.0 / mu_s + 1.0 / mu_v;
-                100.0 * (phase / (4.0 * (mu_s + mu_v))) * (1.0 - (-optical_depth * m).exp())
+                (100.0 * (phase / (4.0 * (mu_s + mu_v))) * (1.0 - (-optical_depth * m).exp()))
+                    .clamp(0.0, 100.0)
             }
         }
     }
@@ -479,13 +503,11 @@ pub fn cloud_attenuation_weight(redband_pct: f32, threshold_pct: f32) -> f32 {
 /// High solar-zenith damping factor matching `pyspectral.rayleigh.Rayleigh.reduce_rayleigh_highzenith`.
 #[inline]
 pub fn high_zenith_reduction(sun_zenith_deg: f32, cfg: RayleighConfig) -> f32 {
-    if !sun_zenith_deg.is_finite() || sun_zenith_deg >= 90.0 {
+    if !sun_zenith_deg.is_finite() {
         0.0
-    } else if sun_zenith_deg <= cfg.reduce_lim_low_deg {
+    } else if cfg.reduce_strength <= 0.0 || sun_zenith_deg <= cfg.reduce_lim_low_deg {
         1.0
-    } else if sun_zenith_deg >= cfg.reduce_lim_high_deg
-        || cfg.reduce_lim_high_deg <= cfg.reduce_lim_low_deg
-    {
+    } else if cfg.reduce_lim_high_deg <= cfg.reduce_lim_low_deg {
         (1.0 - cfg.reduce_strength).clamp(0.0, 1.0)
     } else {
         let frac = (sun_zenith_deg - cfg.reduce_lim_low_deg)

@@ -1,5 +1,7 @@
 /target/
 /data/
+luts/
+__pycache__/
 *.tif
 *.tiff
 *.png

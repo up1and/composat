@@ -4,7 +4,8 @@ pub struct SunZenithConfig {
     /// Maximum solar zenith angle (degrees) up to which full `1 / cos(sunz)` is applied.
     pub correction_limit_deg: f32,
     /// Optional upper solar zenith limit (degrees).
-    /// Between `correction_limit_deg` and `max_sza_deg`, reflectance tapers linearly to `0.0`.
+    /// Between `correction_limit_deg` and `max_sza_deg`, reflectance tapers logarithmically
+    /// (`1 - log2(1 + t)`) to `0.0`.
     /// When `None`, a constant `1 / cos(correction_limit_deg)` factor is applied past the limit.
     pub max_sza_deg: Option<f32>,
 }
@@ -36,8 +37,10 @@ pub fn sunz_correct_pixel(refl_pct: f32, sun_zenith_deg: f32, cfg: SunZenithConf
             if sun_zenith_deg >= max_sza || max_sza <= cfg.correction_limit_deg {
                 0.0
             } else {
-                let t = (max_sza - sun_zenith_deg) / (max_sza - cfg.correction_limit_deg);
-                (refl_pct / cos_limit) * t
+                let grad_factor = (sun_zenith_deg - cfg.correction_limit_deg)
+                    / (max_sza - cfg.correction_limit_deg);
+                let factor = (1.0 - (grad_factor + 1.0).log2()).max(0.0);
+                (refl_pct / cos_limit) * factor
             }
         }
     }

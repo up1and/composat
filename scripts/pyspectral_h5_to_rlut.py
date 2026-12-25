@@ -14,7 +14,7 @@ Binary format (`SRLT` v1, Little-Endian):
            reflectance         [f32; n_sunz * n_satz * n_azidiff] (C-order, %)
 
 Usage:
-  python scripts/pyspectral_h5_to_rlut.py --atmosphere us-standard --out-dir ./luts --verify
+  python scripts/pyspectral_h5_to_rlut.py --atmosphere us-standard --aerosol-type rayleigh_only --out-dir ./luts --verify
 """
 
 from __future__ import annotations
@@ -202,18 +202,27 @@ def extract_lut_axes(ray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Read official secant/azimuth grid axes from pyspectral's HDF5 LUT."""
     from pyspectral.rayleigh import get_reflectance_lut_from_file
 
-    _, _, _, lut_info = get_reflectance_lut_from_file(ray.reflectance_lut_filename)
-    if isinstance(lut_info, dict):
-        return (
-            np.asarray(lut_info["sun_zenith_secant"], dtype=np.float64),
-            np.asarray(lut_info["satellite_zenith_secant"], dtype=np.float64),
-            np.asarray(lut_info["azimuth_difference"], dtype=np.float64),
+    lut_data = get_reflectance_lut_from_file(ray.reflectance_lut_filename)
+    if len(lut_data) == 3:
+        # pyspectral >= 0.10 returns (azimuth_difference, satellite_zenith_secant, sun_zenith_secant).
+        azidiff, satz_sec, sunz_sec = lut_data
+    elif len(lut_data) == 4 and isinstance(lut_data[3], dict):
+        lut_info = lut_data[3]
+        sunz_sec = lut_info["sun_zenith_secant"]
+        satz_sec = lut_info["satellite_zenith_secant"]
+        azidiff = lut_info["azimuth_difference"]
+    else:
+        raise ValueError(
+            f"Unexpected return format from get_reflectance_lut_from_file: len={len(lut_data)}"
         )
-    # Fallback matching pyspectral's standard DISORT LUT axes.
-    sunz_sec = np.linspace(1.0, 10.0, 31)
-    satz_sec = np.linspace(1.0, 6.0, 21)
-    azi = np.linspace(0.0, 180.0, 19)
-    return sunz_sec, satz_sec, azi
+
+    sunz_arr = np.sort(np.asarray(sunz_sec, dtype=np.float64))
+    satz_arr = np.sort(np.asarray(satz_sec, dtype=np.float64))
+    azi_arr = np.sort(np.asarray(azidiff, dtype=np.float64))
+    for name, arr in (("sunz_sec", sunz_arr), ("satz_sec", satz_arr), ("azidiff", azi_arr)):
+        if arr.size == 0 or not np.all(np.isfinite(arr)) or not np.all(np.diff(arr) > 0):
+            raise ValueError(f"Invalid native LUT axis '{name}': shape={arr.shape}")
+    return sunz_arr, satz_arr, azi_arr
 
 
 def main() -> int:
@@ -223,6 +232,11 @@ def main() -> int:
     parser.add_argument("--platform", default="Himawari-8", help="Satellite platform (default: Himawari-8)")
     parser.add_argument("--sensor", default="ahi", help="Sensor name (default: ahi)")
     parser.add_argument("--atmosphere", default="us-standard", help="pyspectral atmosphere profile")
+    parser.add_argument(
+        "--aerosol-type",
+        default="rayleigh_only",
+        help="pyspectral aerosol type (default: rayleigh_only, matching Satpy ahi.yaml)",
+    )
     parser.add_argument("--bands", default="B01,B02,B03", help="Comma-separated AHI band names")
     parser.add_argument(
         "--out-dir",
@@ -239,14 +253,14 @@ def main() -> int:
         print(f"ERROR: pyspectral is required ({exc}). Install with: pip install pyspectral", file=sys.stderr)
         return 1
 
-    ray = Rayleigh(args.platform, args.sensor, atmosphere=args.atmosphere)
-    try:
-        sunz_sec, satz_sec, azi = extract_lut_axes(ray)
-    except Exception:
-        # Safe fallback using exact pyspectral get_reflectance API on a dense grid.
-        sunz_sec = np.linspace(1.0, 10.0, 31)
-        satz_sec = np.linspace(1.0, 6.0, 21)
-        azi = np.linspace(0.0, 180.0, 19)
+    ray = Rayleigh(
+        args.platform,
+        args.sensor,
+        atmosphere=args.atmosphere,
+        aerosol_type=args.aerosol_type,
+    )
+    sunz_sec, satz_sec, azi = extract_lut_axes(ray)
+    print(f"Using native HDF5 axes from {ray.reflectance_lut_filename} ({args.aerosol_type})")
 
     bands = [b.strip().upper() for b in args.bands.split(",") if b.strip()]
     rng = np.random.default_rng(42)
