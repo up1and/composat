@@ -1,0 +1,207 @@
+# Satrs
+
+A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and reprojection tool supporting **Himawari-8/9 (AHI)**, **GOES-16/17/18/19 (ABI)**, and **Meteosat-12 / MTG-I1 (FCI)**.
+
+## Features
+
+- **Multi-sensor, zero C dependencies**:
+  - **Himawari-8/9 AHI**: Native `.DAT` and multi-member `.DAT.bz2` HSD decoding and calibration.
+  - **GOES-16/17/18/19 ABI**: NetCDF-4/HDF5 L1b reader via `hdf5-pure` (`sweep=x` fixed-grid GEOS).
+  - **Meteosat-12 FCI**: Multi-chunk NetCDF-4/HDF5 L1c reader via `hdf5-pure` (row-sorted chunk assembly, automatic South-to-North flip, dual-gain `ir_38`, FDHSI/HRFI coexistence).
+- **Adaptive low-overhead I/O**: Streaming / spill-backed `BandStore` for HSD (~`275 MB` peak RAM on 500 m AHI full disk) and chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4 so concurrent tiles decompress each chunk once.
+- **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, and streaming GeoTIFF / BigTIFF output (`deflate` / `zstd` / `lzw` / `none`).
+- **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (real green on AHI/FCI, 3-band synthetic green on ABI), with SunZ, Rayleigh correction, sharpening, and CIRA stretch.
+- **Extensible recipe engine**: Add or override composite recipes via external TOML or YAML files.
+
+## Project Layout
+
+```text
+satrs/
+├── crates/
+│   ├── satrs-core/   # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF writer
+│   └── satrs-cli/    # Command-line interface (binary name: satrs)
+├── recipes/
+│   ├── enhancements.toml     # Shared enhancement presets
+│   ├── ahi_composites.toml   # Built-in Himawari AHI composites (18)
+│   ├── abi_composites.toml   # Built-in GOES ABI composites (18)
+│   └── fci_composites.toml   # Built-in Meteosat-12 FCI composites (18)
+└── scripts/
+    └── pyspectral_h5_to_rlut.py  # One-time Python helper to export Rayleigh .rlut lookup tables
+```
+
+## Build & Test
+
+```bash
+cargo build --release
+cargo test
+```
+
+The release binary is written to `target/release/satrs` (`target\release\satrs.exe` on Windows).
+
+## Preparing Rayleigh LUTs (`.rlut`)
+
+Only `true_color`, `true_color_with_night_ir`, and `geo_color` require `.rlut` lookup tables named `{sensor}_{band}_{atmosphere}.rlut` (e.g. `ahi_B01_us-standard.rlut`). All other built-in composites do not need them.
+
+Export AHI LUTs once using `uv` (generated `.rlut` files can be reused locally and do not need to be committed):
+
+```bash
+uv run --with pyspectral --with numpy --with h5py \
+  python scripts/pyspectral_h5_to_rlut.py \
+  --atmosphere us-standard --aerosol-type rayleigh_only \
+  --out-dir ./luts --verify
+```
+
+`satrs` searches for `.rlut` files in the following order:
+
+1. Directory passed via `--lut-dir`
+2. `SATRS_LUT_DIR` environment variable
+3. Platform cache directory:
+   - Windows: `%LOCALAPPDATA%\satrs\luts`
+   - Linux / macOS: `$XDG_CACHE_HOME/satrs/luts` or `~/.cache/satrs/luts`
+
+If `.rlut` files are not available for a sensor, pass `--rayleigh-fallback analytic` to use the pure-Rust analytic single-scattering approximation.
+
+## CLI Usage
+
+### Inspect Metadata
+
+`satrs` auto-detects HSD, GOES ABI, and Meteosat-12 FCI inputs without decompressing image payloads:
+
+```bash
+# Inspect a dataset directory (summary across all bands)
+satrs inspect -i data/hsd/HS_H09_20261225_0220_FLDK/
+satrs inspect -i data/goes/GOES19_2026d100_0400/
+satrs inspect -i data/meteosat/<fci_product_dir>/
+
+# Inspect a single file (.DAT, .DAT.bz2, or .nc)
+satrs inspect -i data/hsd/HS_H09_20261225_0220_FLDK/HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2
+```
+
+### List Composites
+
+```bash
+satrs list-composites --sensor ahi   # or abi / fci
+satrs list-composites --sensor fci --recipe custom.toml
+```
+
+### Render Composites
+
+```bash
+# Single composite (format auto-detected)
+satrs render -i data/hsd/HS_H09_20261225_0220_FLDK/ -c dust -o output/dust.tif
+satrs render -i data/goes/GOES19_2026d100_0400/ -c true_color --rayleigh-fallback analytic -o output/goes_tc.tif
+satrs render -i data/meteosat/<fci_product_dir>/ -c true_color --rayleigh-fallback analytic -o output/fci_tc.tif
+
+# Batch rendering (shared BandStore reuses cached/spilled bands)
+satrs render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c airmass,dust,ash,night_microphysics,convection \
+  --out-dir output/
+
+# Reproject and crop to a regional extent (e.g. East Asia in EPSG:4326)
+satrs render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c true_color -o output/east_asia.tif \
+  --proj EPSG:4326 --extent 100,15,145,48 --size 2250x1650 \
+  --lut-dir ./luts
+
+# Export single-band physical GeoTIFFs (Float32, NaN nodata, Predictor=3)
+satrs render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c B07,B13 --format float32 \
+  --proj EPSG:3857 --bbox 75,0,160,55 --resolution 2000 \
+  --out-dir output/single_band_f32/
+```
+
+Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <meters>` to override each composite's default finest band resolution.
+
+### Common `render` Flags
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| `-i, --input` | Dataset directory (HSD, GOES ABI, or Meteosat-12 FCI) | required |
+| `-c, --composites` | Comma-separated composite names or band keys (e.g. `dust`, `B13`, `C13`, `ir_105`) | required |
+| `-o, --output` | Output GeoTIFF path (single composite only) | - |
+| `--out-dir` | Output directory for batch renders (`<composite>.tif`) | `.` |
+| `--resolution` | Override target resolution in meters for all outputs | finest band |
+| `--proj` | Target PROJ4 string or EPSG code (e.g. `EPSG:4326`, `EPSG:3857`, `web_mercator`) | native GEOS |
+| `--extent` | Target extent `min_x,min_y,max_x,max_y` in projection units | - |
+| `--bbox` | Geographic bounding box `lon_min,lat_min,lon_max,lat_max` (WGS84; mutually exclusive with `--extent`) | - |
+| `--size` | Target raster size `WxH` | derived from `--resolution` |
+| `--method` | Resampling kernel: `nearest` / `bilinear` | `bilinear` |
+| `--compression` | GeoTIFF codec: `deflate` / `zstd` / `lzw` / `none` | `deflate` |
+| `--layout` | Block layout: `tiled` / `stripped` | `tiled` |
+| `--tile-size` | Tile edge size (multiple of 16) or strip height in rows | `512` |
+| `--format` | Output pixel format: `rgba8` / `rgb8` / `gray8` / `float32` (`gray8`/`float32` require single band) | `rgba8` |
+| `--nodata` | `GDAL_NODATA` value in `rgb8` and `gray8` modes | `0` |
+| `--lut-dir` | Directory containing `.rlut` Rayleigh lookup tables | auto search |
+| `--night-background` | Optional RGB8/RGBA8 geographic TIFF/GeoTIFF background for day/night composites | black |
+| `--rayleigh-fallback` | Missing `.rlut` policy: `none` (error) / `analytic` | `none` |
+| `--no-sharpen` | Disable RatioSharpenedRGB sharpening for `true_color` | `false` |
+| `--memory-limit` | `MemoryBounded` cache budget (e.g. `512`, `512M`, `1G`) | auto |
+| `--cache-dir` | Directory for temporary spill files | system temp dir |
+| `--recipe` | External TOML / YAML recipe override file | - |
+| `--threads` | Worker threads (`0` = auto) | `0` |
+
+### Verification Subcommands
+
+- `satrs verify-read -i <dir> -b <band> [--mode auto|streaming|spill|memory|chunk-cached] [--strip-rows 256] [--memory-limit-mb 512] [--repeat]`: Verify single-band reading, calibration stats, cache reuse, and throughput.
+- `satrs verify-geo -i <dir> [-b <band>] [--proj ...] [--extent ...] [--bbox ...] [--size ...] [--method bilinear]`: Verify GEOS round-trip accuracy, viewing angles, and tiled resampling.
+
+## Built-in Composites
+
+Each supported sensor ships 18 built-in composites in [recipes/ahi_composites.toml](recipes/ahi_composites.toml), [recipes/abi_composites.toml](recipes/abi_composites.toml), and [recipes/fci_composites.toml](recipes/fci_composites.toml):
+
+- **True Color & Day/Night**: `true_color`, `true_color_with_night_ir`, `geo_color`, `natural_color`, `colorized_ir_clouds`
+- **Meteorological RGBs**: `airmass`, `dust`, `ash`, `night_microphysics`, `fog`, `day_microphysics`, `convection`, `fire_temperature`, `cloud_phase_distinction`, `cloudtop`, `simple_water_vapor`, `differential_water_vapor`, `snow`
+
+Run `satrs list-composites --sensor <ahi|abi|fci>` to inspect the exact band mappings and descriptions. ABI (`C01`–`C16`) uses 3-band synthetic green for true color; FCI (`vis_04`–`ir_133`) uses real green `vis_05`.
+
+### Custom Recipes
+
+Add or override composites with `--recipe custom.toml` (YAML is also supported):
+
+```toml
+[composites.my_split_window]
+type = "rgb_diff"
+description = "Custom split-window composite"
+red   = { expr = "B15 - B13", min = -4.0, max = 2.0, gamma = 1.0 }
+green = { expr = "B13 - B11", min = 0.0,  max = 15.0, gamma = 2.0 }
+blue  = { expr = "B13",       min = 243.0, max = 293.0, gamma = 1.0 }
+```
+
+## Using as a Rust Library
+
+```rust
+use satrs_core::{CompositeRequest, RayleighMode, RenderOptions, Scene};
+
+fn main() -> satrs_core::Result<()> {
+    let scene = Scene::open("data/hsd/HS_H09_20261225_0220_FLDK")?
+        .with_lut_dir("./luts");
+
+    let requests = [
+        CompositeRequest::new("dust", "output/dust.tif"),
+        CompositeRequest::new("true_color", "output/true_color.tif"),
+    ];
+
+    let options = RenderOptions {
+        native_resolution_m: Some(1000),
+        rayleigh_mode: RayleighMode::AnalyticFallback,
+        ..RenderOptions::default()
+    };
+
+    let reports = scene.render_many(&requests, &options)?;
+    for r in reports {
+        println!(
+            "{} -> {} ({}x{}, {:.2?})",
+            r.composite,
+            r.output_path.display(),
+            r.width,
+            r.height,
+            r.elapsed
+        );
+    }
+    Ok(())
+}
+```
+
+## License
+
+`GPL-3.0-or-later`
