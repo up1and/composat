@@ -1,0 +1,7 @@
+/target/
+/data/
+*.tif
+*.tiff
+*.png
+.DS_Store
+Thumbs.db

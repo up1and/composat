@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/satrs-core",
+    "crates/satrs-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bzip2 = "0.6"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+satrs-core = { path = "crates/satrs-core" }

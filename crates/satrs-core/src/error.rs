@@ -1,0 +1,61 @@
+use std::path::PathBuf;
+use thiserror::Error;
+
+use crate::band::BandId;
+
+pub type Result<T> = std::result::Result<T, SatrsError>;
+
+#[derive(Debug, Error)]
+pub enum SatrsError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Invalid HSD header in {path}: {message}")]
+    InvalidHsdHeader { path: PathBuf, message: String },
+
+    #[error("Unexpected HSD block number in {path}: expected {expected}, found {found}")]
+    UnexpectedBlockNumber {
+        path: PathBuf,
+        expected: u8,
+        found: u8,
+    },
+
+    #[error("Invalid HSD header length in {path}: {message}")]
+    InvalidHeaderLength { path: PathBuf, message: String },
+
+    #[error("Band {0} not found in dataset")]
+    BandNotFound(BandId),
+
+    #[error("Incomplete segments for band {band}: found {found}/{expected} (missing: {missing:?})")]
+    IncompleteSegments {
+        band: BandId,
+        found: usize,
+        expected: usize,
+        missing: Vec<u8>,
+    },
+
+    #[error("Invalid row range for band {band}: start={start}, count={count}, height={height}")]
+    InvalidRowRange {
+        band: BandId,
+        start: usize,
+        count: usize,
+        height: usize,
+    },
+
+    #[error("Invalid rect for band {band}: x={x}, y={y}, w={w}, h={h} (dims {width}x{height})")]
+    InvalidRect {
+        band: BandId,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        width: usize,
+        height: usize,
+    },
+
+    #[error("Calibration error for band {band}: {message}")]
+    Calibration { band: BandId, message: String },
+
+    #[error("BandStore error: {0}")]
+    Store(String),
+}
