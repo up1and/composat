@@ -1,3 +1,4 @@
+pub mod abi;
 pub mod hsd;
 
 use std::sync::Arc;

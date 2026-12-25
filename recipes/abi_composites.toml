@@ -1,0 +1,172 @@
+# Built-in GOES-16/17/18/19 ABI composite recipes (18 products).
+# Synthetic green uses CIMSS weights: 0.45*C02 + 0.10*C03 + 0.45*C01.
+# Channel ranges and gammas follow NOAA/CIRA/EUMETSAT RGB Quick Guides.
+
+[composites.true_color]
+type = "true_color"
+description = "True Color RGB (SunZ + Rayleigh + CIMSS SyntheticGreen + 500m RatioSharpened + CIRA)"
+atmosphere = "us-standard"
+red   = { band = "C02", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+green = { kind = "synthetic_green", red = "C02", nir = "C03", blue = "C01", weights = [0.45, 0.10, 0.45], modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+blue  = { band = "C01", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+sharpen = { enabled = true, high_res_band = "C02", max_ratio = 1.5, min_ratio = 0.0, min_low_res_refl = 0.001 }
+enhancement = { kind = "cira_stretch" }
+
+[composites.true_color_with_night_ir]
+type = "day_night"
+description = "True Color blended with Night IR cloud layer (optional --night-background)"
+atmosphere = "us-standard"
+lim_low = 85.0
+lim_high = 88.0
+red   = { band = "C02", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+green = { kind = "synthetic_green", red = "C02", nir = "C03", blue = "C01", weights = [0.45, 0.10, 0.45], modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+blue  = { band = "C01", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+sharpen = { enabled = true, high_res_band = "C02", max_ratio = 1.5, min_ratio = 0.0, min_low_res_refl = 0.001 }
+enhancement = { kind = "cira_stretch" }
+
+[composites.true_color_with_night_ir.night]
+kind = "night_ir_alpha"
+red   = { expr = "C07", min = 305.0, max = 220.0, gamma = 1.0 }
+green = { expr = "C13", min = 300.0, max = 210.0, gamma = 1.0 }
+blue  = { expr = "C15", min = 298.0, max = 210.0, gamma = 1.0 }
+alpha = { expr = "C13", min = 300.0, max = 210.0, gamma = 1.0 }
+background_rgb = [0.0, 0.0, 0.0]
+
+[composites.geo_color]
+type = "day_night"
+description = "GeoColor day/night blend (CIMSS synthetic green day + high/low IR night clouds)"
+atmosphere = "us-standard"
+lim_low = 78.0
+lim_high = 88.0
+red   = { band = "C02", modifiers = ["sunz_corrected", "rayleigh_corrected", "sunz_reduced"] }
+green = { kind = "synthetic_green", red = "C02", nir = "C03", blue = "C01", weights = [0.45, 0.10, 0.45], modifiers = ["sunz_corrected", "rayleigh_corrected", "sunz_reduced"] }
+blue  = { band = "C01", modifiers = ["sunz_corrected", "rayleigh_corrected", "sunz_reduced"] }
+sharpen = { enabled = true, high_res_band = "C02", max_ratio = 1.5, min_ratio = 0.0, min_low_res_refl = 0.001 }
+enhancement = { kind = "cira_stretch" }
+
+[composites.geo_color.night]
+kind = "geo_color_night"
+low_btd = "C13 - C07"
+window_band = "C13"
+low_range = [0.0, 4.0]
+low_gamma = 1.0
+low_min_bt_k = 230.0
+low_color_rgb = [0.55, 0.75, 0.98]
+high_bt_min_limits = [210.0, 230.0]
+high_lat_limits = [30.0, 60.0]
+high_bt_max = 300.0
+high_gamma = 1.0
+high_stretch_min = 310.0
+high_stretch_max = 190.0
+background_rgb = [0.0, 0.0, 0.0]
+
+[composites.colorized_ir_clouds]
+type = "colorized_band"
+description = "Colorized IR clouds (C13 spectral cold cloud tops + greyscale warm surface)"
+channel = { expr = "C13" }
+palettes = [
+  { colors = "spectral", min_value = 193.15, max_value = 253.149999 },
+  { colors = "greys",    min_value = 253.15, max_value = 303.15 },
+]
+
+[composites.natural_color]
+type = "true_color"
+description = "Natural Color RGB (SunZ corrected C05/C03/C02, 500m C02 ratio-sharpened)"
+atmosphere = "us-standard"
+red   = { band = "C05", modifiers = ["sunz_corrected"] }
+green = { band = "C03", modifiers = ["sunz_corrected"] }
+blue  = { band = "C02", modifiers = ["sunz_corrected"] }
+sharpen = { enabled = true, high_res_band = "C02", max_ratio = 1.5, min_ratio = 0.0, min_low_res_refl = 0.001 }
+enhancement = { kind = "linear", min = 0.0, max = 120.0, gamma = 1.8 }
+
+[composites.airmass]
+type = "rgb_diff"
+description = "Airmass RGB (jet stream, stratospheric/tropospheric air boundaries)"
+red   = { expr = "C08 - C10", min = -25.0, max = 0.0,   gamma = 1.0 }
+green = { expr = "C12 - C13", min = -40.0, max = 5.0,   gamma = 1.0 }
+blue  = { expr = "C08",       min = 243.0, max = 208.0, gamma = 1.0 }
+
+[composites.dust]
+type = "rgb_diff"
+description = "Dust RGB (mineral dust plumes, blowing sand, day/night)"
+red   = { expr = "C15 - C13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "C13 - C11", min = 0.0,   max = 15.0,  gamma = 2.5 }
+blue  = { expr = "C13",       min = 261.0, max = 289.0, gamma = 1.0 }
+
+[composites.ash]
+type = "rgb_diff"
+description = "Ash RGB (volcanic ash clouds and SO2 plumes, day/night)"
+red   = { expr = "C15 - C13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "C13 - C11", min = -4.0,  max = 5.0,   gamma = 1.0 }
+blue  = { expr = "C13",       min = 243.0, max = 303.0, gamma = 1.0 }
+
+[composites.night_microphysics]
+type = "rgb_diff"
+description = "Night Microphysics RGB (fog, low stratus, cloud phase at night)"
+red   = { expr = "C15 - C13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "C13 - C07", min = 0.0,   max = 10.0,  gamma = 1.0 }
+blue  = { expr = "C13",       min = 243.0, max = 293.0, gamma = 1.0 }
+
+[composites.fog]
+type = "rgb_diff"
+description = "Fog RGB (C15-C13, C14-C11, C13)"
+red   = { expr = "C15 - C13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "C14 - C11", min = 0.0,   max = 6.0,   gamma = 1.0 }
+blue  = { expr = "C13",       min = 243.0, max = 283.0, gamma = 1.0 }
+
+[composites.day_microphysics]
+type = "rgb_diff"
+description = "Day Microphysics RGB (SunZ C03, 3.9um solar refl from C07, C13)"
+red   = { expr = "C03", modifiers = ["sunz_corrected"], min = 0.0, max = 100.0, gamma = 1.0 }
+green = { kind = "nir_reflectance", nir = "C07", thermal = "C14", co2 = "C16", min = 0.0, max = 60.0, gamma = 2.5 }
+blue  = { expr = "C13", min = 203.0, max = 323.0, gamma = 1.0 }
+
+[composites.convection]
+type = "rgb_diff"
+description = "Convection RGB (severe convective storms and overshooting tops, daytime)"
+red   = { expr = "C08 - C10", min = -30.0, max = 0.0,   gamma = 1.0 }
+green = { expr = "C07 - C13", min = 0.0,   max = 55.0,  gamma = 1.0 }
+blue  = { expr = "C05 - C02", min = -70.0, max = 20.0,  gamma = 1.0 }
+
+[composites.fire_temperature]
+type = "rgb_diff"
+description = "Fire Temperature RGB (radiance C07, C06, C05)"
+calibration = "radiance"
+red   = { expr = "C07", min = 0.0, max = 3.5,  gamma = 1.0 }
+green = { expr = "C06", min = 0.0, max = 35.0, gamma = 1.0 }
+blue  = { expr = "C05", min = 0.0, max = 85.0, gamma = 1.0 }
+
+[composites.cloud_phase_distinction]
+type = "rgb_diff"
+description = "Day Cloud Phase Distinction RGB (inverted C13, C02, C05)"
+red   = { expr = "C13", min = 280.67, max = 219.62, gamma = 1.0 }
+green = { expr = "C02", min = 0.0,    max = 78.0,   gamma = 1.0 }
+blue  = { expr = "C05", min = 1.0,    max = 59.0,   gamma = 1.0 }
+
+[composites.cloudtop]
+type = "rgb_diff"
+description = "Cloud Top RGB (inverted C07, C14, C15)"
+red   = { expr = "C07", min = 310.0, max = 210.0, gamma = 1.0 }
+green = { expr = "C14", min = 305.0, max = 205.0, gamma = 1.0 }
+blue  = { expr = "C15", min = 303.0, max = 203.0, gamma = 1.0 }
+
+[composites.simple_water_vapor]
+type = "rgb_diff"
+description = "Simple Water Vapor RGB (inverted C13, C08, C10)"
+red   = { expr = "C13", min = 278.96, max = 202.29, gamma = 10.0 }
+green = { expr = "C08", min = 242.67, max = 214.66, gamma = 5.5 }
+blue  = { expr = "C10", min = 261.03, max = 245.12, gamma = 5.5 }
+
+[composites.differential_water_vapor]
+type = "rgb_diff"
+description = "Differential Water Vapor RGB (C10-C08, C10, C08)"
+red   = { expr = "C10 - C08", min = 30.0,   max = -3.0,   gamma = 3.5 }
+green = { expr = "C10",       min = 278.15, max = 213.15, gamma = 2.5 }
+blue  = { expr = "C08",       min = 243.9,  max = 208.5,  gamma = 2.5 }
+
+[composites.snow]
+type = "rgb_diff"
+description = "Day Snow-Fog RGB (SunZ C03, SunZ C05, 3.9um solar refl from C07)"
+red   = { expr = "C03", modifiers = ["sunz_corrected"], min = 0.0, max = 100.0, gamma = 1.7 }
+green = { expr = "C05", modifiers = ["sunz_corrected"], min = 0.0, max = 70.0,  gamma = 1.7 }
+blue  = { kind = "nir_reflectance", nir = "C07", thermal = "C14", co2 = "C16", min = 0.0, max = 30.0, gamma = 1.7 }

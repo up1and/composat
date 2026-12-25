@@ -8,6 +8,7 @@ license.workspace = true
 bzip2.workspace = true
 crossbeam-channel.workspace = true
 flate2.workspace = true
+hdf5-pure.workspace = true
 mzstd.workspace = true
 proj4rs.workspace = true
 rayon.workspace = true

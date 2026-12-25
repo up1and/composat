@@ -4,16 +4,16 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use satrs_core::{
-    compute_tile_angles, mjd_to_utc_string, pixel_angles, read_hsd_header_from_path,
-    solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandKey, BandResampler,
-    BandStore, BandStoreMode, BigTiffMode, CalibMode, CompositeRequest, Compression, HsdDataset,
-    PixelFormat, Projection, RayleighMode, RecipeRegistry, RenderOptions, ResampleMethod,
-    ResampleScratch, SatelliteDataset, Scene, SensorKind, TiffLayout, TileRect,
-    DEFAULT_ANGLE_COARSE_STEP, DEFAULT_LRU_BUDGET_BYTES,
+    compute_tile_angles, is_abi_file, is_hsd_dir, mjd_to_utc_string, pixel_angles,
+    read_hsd_header_from_path, solar_position_from_mjd, AreaDefinition, BandAccessPattern,
+    BandCalibrationHeader, BandKey, BandResampler, BandStore, BandStoreMode, BigTiffMode,
+    CalibMode, CompositeRequest, Compression, HsdDataset, PixelFormat, Projection, RayleighMode,
+    RecipeRegistry, RenderOptions, ResampleMethod, ResampleScratch, SatelliteDataset, Scene,
+    SensorKind, TiffLayout, TileRect, DEFAULT_ANGLE_COARSE_STEP, DEFAULT_LRU_BUDGET_BYTES,
 };
 
 #[derive(Parser)]
-#[command(name = "satrs", version, about = "Low-memory Himawari satellite imagery processor in pure Rust")]
+#[command(name = "satrs", version, about = "Low-memory geostationary satellite imagery processor in pure Rust (Himawari AHI HSD, GOES ABI NetCDF-4)")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -21,22 +21,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a single HSD file or a directory of HSD segments.
+    /// Inspect a satellite dataset file or directory (HSD or GOES ABI NetCDF-4).
     Inspect {
-        /// Path to an HSD file (.DAT / .DAT.bz2) or directory.
+        /// Path to an HSD/ABI file or directory.
         #[arg(short, long)]
         input: PathBuf,
     },
     /// Stream or randomly read and calibrate one band to verify integrity and performance.
     VerifyRead {
-        /// Path to a directory containing HSD segment files.
+        /// Path to a directory (or file) containing satellite dataset files.
         #[arg(short, long)]
         input: PathBuf,
-        /// Band identifier (e.g. B01, B03, B13).
+        /// Band identifier (e.g. B01, B03, B13, C02, C13).
         #[arg(short, long)]
         band: BandKey,
         /// BandStore access mode.
-        #[arg(long, value_enum, default_value_t = ReadMode::Streaming)]
+        #[arg(long, value_enum, default_value_t = ReadMode::Auto)]
         mode: ReadMode,
         /// Rows per strip/window.
         #[arg(long, default_value_t = 256)]
@@ -194,9 +194,11 @@ enum CliPixelFormat {
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum ReadMode {
+    Auto,
     Streaming,
     Spill,
     Memory,
+    ChunkCached,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -288,7 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_inspect(input: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    if input.is_file() {
+    if input.is_file() && !is_abi_file(input) {
         let hdr = read_hsd_header_from_path(input)?;
         println!("File: {}", input.display());
         println!(
@@ -339,54 +341,99 @@ fn cmd_inspect(input: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let ds = HsdDataset::from_dir(input)?;
-    let Some(first) = ds.first_header() else {
-        println!("No HSD files found in {}", input.display());
+    if input.is_dir() && is_hsd_dir(input) {
+        let ds = HsdDataset::from_dir(input)?;
+        let Some(first) = ds.first_header() else {
+            println!("No HSD files found in {}", input.display());
+            return Ok(());
+        };
+
+        println!("Dataset: {}", input.display());
+        println!(
+            "Satellite: {} | Area: {} | Timeline: {:04}",
+            first.basic.satellite_name, first.basic.observation_area, first.basic.observation_timeline
+        );
+        println!(
+            "Obs UTC: {} -> {}",
+            mjd_to_utc_string(first.basic.observation_start_time_mjd),
+            mjd_to_utc_string(first.basic.observation_end_time_mjd)
+        );
+        println!(
+            "Sub-satellite lon: {:.4} deg | r_s: {:.3} km | r_eq: {:.3} km | r_pol: {:.3} km | ByteOrder: {:?}",
+            first.proj.sub_lon,
+            first.proj.distance_from_earth_center,
+            first.proj.earth_equatorial_radius,
+            first.proj.earth_polar_radius,
+            first.basic.byte_order
+        );
+        println!();
+        println!(
+            "{:<5} {:>8} {:>6} {:>12} {:>7} {:>6} {:>14} {:>14}",
+            "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Segs", "Bits", "Gain", "Offset"
+        );
+        println!("{}", "-".repeat(80));
+        for (&band, segs) in ds.bands() {
+            let h = segs.first_header();
+            let seg_str = format!("{}/{}", segs.segments().len(), segs.expected_segments());
+            let status = if segs.is_complete() { "" } else { "!" };
+            println!(
+                "{:<5} {:>8.4} {:>6} {:>12} {:>6}{} {:>6} {:>14.6e} {:>14.6e}",
+                band.code(),
+                h.calib.central_wavelength_um,
+                band.nominal_resolution_m(),
+                format!("{}x{}", segs.width(), segs.height()),
+                seg_str,
+                status,
+                h.calib.valid_bits_per_pixel,
+                h.calib.gain,
+                h.calib.offset,
+            );
+            if let BandCalibrationHeader::Vnir(v) = &h.calib.band_specific {
+                tracing::debug!("{band} rad_to_albedo={}", v.rad_to_albedo);
+            }
+        }
         return Ok(());
-    };
+    }
+
+    let scene = Scene::open(input)?;
+    let ds = scene.dataset();
+    let sat = ds.satellite_position();
+    let bands = ds.available_bands();
+    let sweep = bands
+        .first()
+        .and_then(|b| ds.band_meta(b).ok())
+        .and_then(|m| m.area.projection().as_geos())
+        .map(|g| g.sweep().as_char())
+        .unwrap_or('?');
 
     println!("Dataset: {}", input.display());
     println!(
-        "Satellite: {} | Area: {} | Timeline: {:04}",
-        first.basic.satellite_name, first.basic.observation_area, first.basic.observation_timeline
+        "Sensor: {} | Platform: {} | Access: {:?}",
+        ds.sensor(),
+        ds.platform(),
+        ds.access_pattern()
     );
+    println!("Obs UTC (mid): {}", mjd_to_utc_string(ds.obs_time_midpoint_mjd()));
     println!(
-        "Obs UTC: {} -> {}",
-        mjd_to_utc_string(first.basic.observation_start_time_mjd),
-        mjd_to_utc_string(first.basic.observation_end_time_mjd)
-    );
-    println!(
-        "Sub-satellite lon: {:.4} deg | r_s: {:.3} km | r_eq: {:.3} km | r_pol: {:.3} km | ByteOrder: {:?}",
-        first.proj.sub_lon,
-        first.proj.distance_from_earth_center,
-        first.proj.earth_equatorial_radius,
-        first.proj.earth_polar_radius,
-        first.basic.byte_order
+        "Sub-satellite lon: {:.4} deg | r_s: {:.3} km | r_eq: {:.3} km | r_pol: {:.3} km | sweep={}",
+        sat.lon_deg, sat.r_s_km, sat.r_eq_km, sat.r_pol_km, sweep
     );
     println!();
     println!(
-        "{:<5} {:>8} {:>6} {:>12} {:>7} {:>6} {:>14} {:>14}",
-        "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Segs", "Bits", "Gain", "Offset"
+        "{:<6} {:>8} {:>6} {:>14}  {}",
+        "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Quantity"
     );
-    println!("{}", "-".repeat(80));
-    for (&band, segs) in ds.bands() {
-        let h = segs.first_header();
-        let seg_str = format!("{}/{}", segs.segments().len(), segs.expected_segments());
-        let status = if segs.is_complete() { "" } else { "!" };
-        println!(
-            "{:<5} {:>8.4} {:>6} {:>12} {:>6}{} {:>6} {:>14.6e} {:>14.6e}",
-            band.code(),
-            h.calib.central_wavelength_um,
-            band.nominal_resolution_m(),
-            format!("{}x{}", segs.width(), segs.height()),
-            seg_str,
-            status,
-            h.calib.valid_bits_per_pixel,
-            h.calib.gain,
-            h.calib.offset,
-        );
-        if let BandCalibrationHeader::Vnir(v) = &h.calib.band_specific {
-            tracing::debug!("{band} rad_to_albedo={}", v.rad_to_albedo);
+    println!("{}", "-".repeat(66));
+    for b in &bands {
+        if let Ok(m) = ds.band_meta(b) {
+            println!(
+                "{:<6} {:>8.4} {:>6} {:>14}  {}",
+                m.key.as_str(),
+                m.central_wavelength_um,
+                m.nominal_resolution_m,
+                format!("{}x{}", m.area.width(), m.area.height()),
+                m.quantity
+            );
         }
     }
     Ok(())
@@ -409,26 +456,38 @@ fn cmd_verify_read(
     let height = meta.area.height();
 
     let budget_bytes = memory_limit_mb.saturating_mul(1024 * 1024);
-    let store_mode = match mode {
+    let effective_budget = if budget_bytes == 0 {
+        DEFAULT_LRU_BUDGET_BYTES
+    } else {
+        budget_bytes
+    };
+    let effective_mode = match mode {
+        ReadMode::Auto => match ds.access_pattern() {
+            BandAccessPattern::SequentialSegments => ReadMode::Streaming,
+            BandAccessPattern::RandomChunks => ReadMode::ChunkCached,
+        },
+        other => other,
+    };
+    let store_mode = match effective_mode {
+        ReadMode::Auto => unreachable!(),
         ReadMode::Streaming => BandStoreMode::NativeStreaming,
         ReadMode::Spill => BandStoreMode::SpillBacked {
             cache_dir,
-            lru_budget_bytes: if budget_bytes == 0 {
-                DEFAULT_LRU_BUDGET_BYTES
-            } else {
-                budget_bytes
-            },
+            lru_budget_bytes: effective_budget,
         },
         ReadMode::Memory => BandStoreMode::MemoryBounded {
             max_memory_bytes: budget_bytes,
             spill_dir: cache_dir,
+        },
+        ReadMode::ChunkCached => BandStoreMode::ChunkCached {
+            lru_budget_bytes: effective_budget,
         },
     };
 
     let store = BandStore::new(ds, store_mode);
     let band_src = store.open_band(&band)?;
     let lut = band_src.build_calibrator(CalibMode::Nominal, satrs_core::CalibrationTarget::Physical)?;
-    let passes = if repeat && !matches!(mode, ReadMode::Streaming) {
+    let passes = if repeat && !matches!(effective_mode, ReadMode::Streaming) {
         2
     } else {
         1
@@ -453,7 +512,8 @@ fn cmd_verify_read(
         sum_val = 0.0f64;
 
         let tp = Instant::now();
-        match mode {
+        match effective_mode {
+            ReadMode::Auto => unreachable!(),
             ReadMode::Streaming => {
                 let mut stream = store.stream_rows(&band, strip_rows)?;
                 while let Some(strip) = stream.next_strip()? {
@@ -471,7 +531,7 @@ fn cmd_verify_read(
                     );
                 }
             }
-            ReadMode::Spill | ReadMode::Memory => {
+            ReadMode::Spill | ReadMode::Memory | ReadMode::ChunkCached => {
                 let mut y = 0usize;
                 while y < height {
                     let rows = (height - y).min(strip_rows);
@@ -502,7 +562,7 @@ fn cmd_verify_read(
         println!(
             "Pass {} ({:?}): band={} dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
             pass + 1,
-            mode,
+            effective_mode,
             band,
             width,
             height,
@@ -666,6 +726,10 @@ fn cmd_verify_geo(
         ("Beijing", 116.40, 39.90),
         ("Sydney", 151.21, -33.87),
         ("Samoa", -171.76, -13.83),
+        ("New York", -74.01, 40.71),
+        ("Bogota", -74.07, 4.71),
+        ("Mexico City", -99.13, 19.43),
+        ("Buenos Aires", -58.38, -34.60),
     ];
     for (name, lon, lat) in cities {
         if let Some((col, line)) = native_area.lonlat_to_pixel(lon, lat) {

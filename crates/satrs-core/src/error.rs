@@ -56,6 +56,9 @@ pub enum SatrsError {
     #[error("Calibration error for band {band}: {message}")]
     Calibration { band: BandKey, message: String },
 
+    #[error("HDF5 error in {path}: {message}")]
+    Hdf5 { path: PathBuf, message: String },
+
     #[error("BandStore error: {0}")]
     Store(String),
 
