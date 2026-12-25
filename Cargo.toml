@@ -13,6 +13,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 bzip2 = "0.6"
 clap = { version = "4", features = ["derive"] }
+proj4rs = "0.1"
 tempfile = "3"
 thiserror = "2"
 tracing = "0.1"

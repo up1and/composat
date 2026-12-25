@@ -58,4 +58,13 @@ pub enum SatrsError {
 
     #[error("BandStore error: {0}")]
     Store(String),
+
+    #[error("Projection error: {0}")]
+    Projection(String),
+
+    #[error("Invalid area definition: {0}")]
+    InvalidArea(String),
+
+    #[error("Resampling error: {0}")]
+    Resample(String),
 }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bzip2.workspace = true
+proj4rs.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

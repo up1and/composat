@@ -3,8 +3,11 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use satrs_core::{
-    mjd_to_utc_string, read_hsd_header_from_path, BandCalibrationHeader, BandId, BandStore,
-    BandStoreMode, CalibMode, Calibrator, HsdDataset, DEFAULT_LRU_BUDGET_BYTES,
+    compute_tile_angles, mjd_to_utc_string, pixel_angles, read_hsd_header_from_path,
+    solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandId, BandResampler,
+    BandStore, BandStoreMode, CalibMode, Calibrator, GeosProjection, HsdDataset, ResampleMethod,
+    ResampleScratch, SatellitePosition, TileRect, DEFAULT_ANGLE_COARSE_STEP,
+    DEFAULT_LRU_BUDGET_BYTES,
 };
 
 #[derive(Parser)]
@@ -46,6 +49,33 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         repeat: bool,
     },
+    /// Verify GEOS projection, observation angles, and tiled resampling on an HSD dataset.
+    VerifyGeo {
+        /// Path to a directory containing HSD segment files.
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Band identifier (e.g. B01, B03, B13).
+        #[arg(short, long, default_value = "B13")]
+        band: BandId,
+        /// Optional target PROJ4 string or EPSG code (e.g. EPSG:4326, EPSG:3857, or +proj=lcc ...).
+        #[arg(long)]
+        proj: Option<String>,
+        /// Optional target extent as `min_x,min_y,max_x,max_y`.
+        #[arg(long)]
+        extent: Option<String>,
+        /// Optional target raster size as `WxH`.
+        #[arg(long)]
+        size: Option<String>,
+        /// Resampling kernel.
+        #[arg(long, value_enum, default_value_t = CliResampleMethod::Bilinear)]
+        method: CliResampleMethod,
+    },
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliResampleMethod {
+    Nearest,
+    Bilinear,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -80,6 +110,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cache_dir,
             repeat,
         )?,
+        Commands::VerifyGeo {
+            input,
+            band,
+            proj,
+            extent,
+            size,
+            method,
+        } => cmd_verify_geo(&input, band, proj, extent, size, method)?,
     }
     Ok(())
 }
@@ -318,6 +356,238 @@ fn cmd_verify_read(
 
     let _ = (total_pixels, valid_pixels, nan_pixels, min_val, max_val, sum_val);
     println!("Total elapsed: {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn parse_extent(s: &str) -> Result<[f64; 4], Box<dyn std::error::Error>> {
+    let parts: Vec<f64> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.len() != 4 {
+        return Err(format!("invalid --extent '{s}': expected min_x,min_y,max_x,max_y").into());
+    }
+    Ok([parts[0], parts[1], parts[2], parts[3]])
+}
+
+fn parse_size(s: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let lower = s.trim().to_ascii_lowercase();
+    let (w, h) = lower
+        .split_once('x')
+        .ok_or_else(|| format!("invalid --size '{s}': expected WxH"))?;
+    Ok((w.trim().parse()?, h.trim().parse()?))
+}
+
+fn cmd_verify_geo(
+    input: &PathBuf,
+    band: BandId,
+    proj: Option<String>,
+    extent: Option<String>,
+    size: Option<String>,
+    method: CliResampleMethod,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ds = HsdDataset::from_dir(input)?;
+    let segs = ds.band(band)?;
+    segs.ensure_complete()?;
+    let hdr = segs.first_header().clone();
+
+    println!("=== Native GEOS AreaDefinitions ===");
+    for b in [BandId::B01, BandId::B03, BandId::B13, band] {
+        if let Ok(s) = ds.band(b) {
+            if s.is_complete() {
+                let area = AreaDefinition::from_band_segments(s)?;
+                let e = area.extent();
+                println!(
+                    "  {:<4} {:>5}x{:<5} extent=[{:.3}, {:.3}, {:.3}, {:.3}] px=({:.3}, {:.3}) m",
+                    b.code(),
+                    area.width(),
+                    area.height(),
+                    e[0],
+                    e[1],
+                    e[2],
+                    e[3],
+                    area.pixel_size_x(),
+                    area.pixel_size_y()
+                );
+            }
+        }
+    }
+
+    let geos = GeosProjection::from_header(&hdr)?;
+    let native_area = AreaDefinition::from_band_segments(segs)?;
+    let w = native_area.width();
+    let h = native_area.height();
+
+    let corner_none = native_area.pixel_to_lonlat(0.0, 0.0).is_none();
+    let mut max_px_err = 0.0f64;
+    let step = (w / 60).max(1);
+    for l in (0..h).step_by(step) {
+        for c in (0..w).step_by(step) {
+            if let Some((lon, lat)) = geos.pixel_to_lonlat(c as f64, l as f64) {
+                if let Some((c2, l2)) = geos.lonlat_to_pixel(lon, lat) {
+                    max_px_err = max_px_err.max((c as f64 - c2).hypot(l as f64 - l2));
+                }
+            }
+        }
+    }
+    println!();
+    println!(
+        "=== GEOS Sanity Check ===\n  Space mask at (0,0): {corner_none} | Max round-trip err: {max_px_err:.3e} px"
+    );
+
+    let cities = [
+        ("Sub-satellite", hdr.proj.sub_lon, 0.0),
+        ("Tokyo", 139.69, 35.69),
+        ("Beijing", 116.40, 39.90),
+        ("Sydney", 151.21, -33.87),
+        ("Samoa", -171.76, -13.83),
+    ];
+    for (name, lon, lat) in cities {
+        if let Some((col, line)) = native_area.lonlat_to_pixel(lon, lat) {
+            let (lon2, lat2) = native_area.pixel_to_lonlat(col, line).unwrap();
+            let err = (lon - lon2).hypot(lat - lat2);
+            println!(
+                "  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) err={err:.3e} deg"
+            );
+        }
+    }
+
+    // Compare coarse-grid vs exact per-pixel angles on interior & limb 512x512 tiles.
+    let sun = solar_position_from_mjd(hdr.basic.observation_start_time_mjd);
+    let sat = SatellitePosition::from_hsd_header(&hdr);
+    println!();
+    println!(
+        "=== Observation Angles (UTC {}) ===",
+        mjd_to_utc_string(hdr.basic.observation_start_time_mjd)
+    );
+    println!(
+        "  sub_solar_lon={:.3} deg | decl={:.3} deg | sat_lon={:.3} deg",
+        sun.sub_solar_lon_deg, sun.declination_deg, sat.lon_deg
+    );
+    let tw = 512.min(w);
+    let th = 512.min(h);
+    let test_tiles = [
+        ("interior", TileRect::new(w / 4, h / 4, tw, th)),
+        ("limb", TileRect::new(w / 50, h / 2 - th / 2, tw, th)),
+    ];
+    for (label, tile) in test_tiles {
+        let t0 = Instant::now();
+        let coarse = compute_tile_angles(&native_area, tile, sun, sat, DEFAULT_ANGLE_COARSE_STEP);
+        let dt_coarse = t0.elapsed();
+        let t1 = Instant::now();
+        let mut max_sunz = 0.0f64;
+        let mut max_satz = 0.0f64;
+        let mut max_azi = 0.0f64;
+        for ly in 0..tile.height {
+            for lx in 0..tile.width {
+                let idx = ly * tile.width + lx;
+                if let Some((lon, lat)) =
+                    native_area.pixel_to_lonlat((tile.x + lx) as f64, (tile.y + ly) as f64)
+                {
+                    let a = pixel_angles(lon, lat, sun, sat);
+                    max_sunz =
+                        max_sunz.max((coarse.sun_zenith[idx] as f64 - a.sun_zenith).abs());
+                    max_satz =
+                        max_satz.max((coarse.sat_zenith[idx] as f64 - a.sat_zenith).abs());
+                    max_azi = max_azi
+                        .max((coarse.relative_azimuth[idx] as f64 - a.relative_azimuth).abs());
+                }
+            }
+        }
+        let dt_exact = t1.elapsed();
+        println!(
+            "  tile={label:<8} max_err(sunz/satz/azi)=({max_sunz:.4}, {max_satz:.4}, {max_azi:.4}) deg | coarse={dt_coarse:.2?} vs exact={dt_exact:.2?}"
+        );
+    }
+
+    // Build target AreaDefinition for tiled resampling.
+    let target_area = match proj {
+        Some(spec) => {
+            let ext = match extent {
+                Some(e) => parse_extent(&e)?,
+                None => [100.0, 10.0, 145.0, 45.0],
+            };
+            let (dw, dh) = match size {
+                Some(sz) => parse_size(&sz)?,
+                None => (1000, 1000),
+            };
+            AreaDefinition::from_proj4("cli_target", &spec, dw, dh, ext)?
+        }
+        None => {
+            if let Ok(b01) = ds.band(BandId::B01) {
+                if b01.is_complete() {
+                    AreaDefinition::from_band_segments(b01)?
+                } else {
+                    native_area.clone()
+                }
+            } else {
+                native_area.clone()
+            }
+        }
+    };
+
+    let kernel = match method {
+        CliResampleMethod::Nearest => ResampleMethod::Nearest,
+        CliResampleMethod::Bilinear => ResampleMethod::Bilinear,
+    };
+
+    let store = BandStore::new(ds, BandStoreMode::Auto);
+    let resampler = BandResampler::new(&store, band, CalibMode::Nominal)?;
+    let strategy = resampler.strategy_for(&target_area);
+
+    println!();
+    println!(
+        "=== Resampling {band} -> {} ({}x{}) | strategy={strategy:?} | method={kernel:?} ===",
+        target_area.name(),
+        target_area.width(),
+        target_area.height()
+    );
+
+    let tp = Instant::now();
+    let tile_size = 512usize;
+    let mut scratch = ResampleScratch::new();
+    let mut tile_buf = Vec::new();
+    let mut total_pixels = 0u64;
+    let mut valid_pixels = 0u64;
+    let mut nan_pixels = 0u64;
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
+    let mut sum_val = 0.0f64;
+
+    let mut y = 0usize;
+    while y < target_area.height() {
+        let th = (target_area.height() - y).min(tile_size);
+        let mut x = 0usize;
+        while x < target_area.width() {
+            let tw = (target_area.width() - x).min(tile_size);
+            let tile = TileRect::new(x, y, tw, th);
+            tile_buf.resize(tile.pixel_count(), 0.0);
+            resampler.resample_tile(&target_area, tile, kernel, &mut scratch, &mut tile_buf)?;
+            accumulate_stats(
+                &tile_buf,
+                &mut total_pixels,
+                &mut valid_pixels,
+                &mut nan_pixels,
+                &mut min_val,
+                &mut max_val,
+                &mut sum_val,
+            );
+            x += tw;
+        }
+        y += th;
+    }
+
+    let mean = if valid_pixels > 0 {
+        sum_val / (valid_pixels as f64)
+    } else {
+        f64::NAN
+    };
+    println!(
+        "  total={total_pixels} valid={valid_pixels} nan={nan_pixels} min={min_val:.4} max={max_val:.4} mean={mean:.4} {} | elapsed={:.2?} | stats={:?}",
+        band.quantity().unit(),
+        tp.elapsed(),
+        store.stats()
+    );
     Ok(())
 }
 
