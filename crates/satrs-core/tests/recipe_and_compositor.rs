@@ -1,6 +1,7 @@
 use satrs_core::{
-    encode_colorized_tile, encode_rgb_tile, BandId, CalibrationTarget, ChannelExpr, ChannelStretch,
-    CompositeKind, PixelFormat, RecipeRegistry, SatrsError,
+    encode_colorized_tile, encode_rgb_tile, encode_single_band_tile, evaluate_composite_tile,
+    BandId, BandTileMap, CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind,
+    CompositeScratch, PixelFormat, RecipeRegistry, SatrsError,
 };
 use tempfile::TempDir;
 
@@ -327,4 +328,54 @@ fn test_colorized_ir_clouds_colormap() {
     assert_eq!(&out[8..12], &[255, 255, 255, 255]);
     assert_eq!(&out[12..16], &[0, 0, 0, 255]);
     assert_eq!(&out[16..20], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn test_single_band_resolve_and_encode() {
+    let reg = RecipeRegistry::builtin().unwrap();
+    assert_eq!(reg.list().len(), 18);
+
+    for (query, expected_band, expected_res) in [
+        ("B13", BandId::B13, 2000),
+        ("b07", BandId::B07, 2000),
+        ("B03", BandId::B03, 500),
+    ] {
+        let recipe = reg.resolve(query).unwrap();
+        assert!(recipe.is_single_band());
+        assert_eq!(recipe.required_bands(), vec![expected_band]);
+        assert_eq!(recipe.default_native_resolution_m(), expected_res);
+        assert_eq!(recipe.calibration_target(), CalibrationTarget::Physical);
+    }
+    assert!(reg.resolve("nonexistent_band").is_err());
+
+    // Direct encode_single_band_tile for Float32 (preserves raw values & NaN) and Gray8 (inverted + gamma).
+    let vals = [320.0f32, 255.0, 190.0, f32::NAN];
+    let stretch = ChannelStretch::new(320.0, 190.0, 1.0);
+    let mut f32_out = vec![0u8; vals.len() * 4];
+    encode_single_band_tile(&vals, stretch, PixelFormat::Float32, &mut f32_out);
+    let decoded: Vec<f32> = f32_out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(decoded[0], 320.0);
+    assert_eq!(decoded[1], 255.0);
+    assert_eq!(decoded[2], 190.0);
+    assert!(decoded[3].is_nan());
+
+    let mut gray_out = vec![0u8; vals.len()];
+    encode_single_band_tile(&vals, stretch, PixelFormat::Gray8 { nodata: 9 }, &mut gray_out);
+    assert_eq!(gray_out, vec![0, 128, 255, 9]);
+
+    // Multi-band composite rejects single-band PixelFormat.
+    let dust = reg.get("dust").unwrap();
+    let b = [280.0f32];
+    let mut map = BandTileMap::new();
+    map.insert(BandId::B11, &b);
+    map.insert(BandId::B13, &b);
+    map.insert(BandId::B15, &b);
+    let mut scratch = CompositeScratch::new();
+    let mut out = vec![0u8; 4];
+    let err = evaluate_composite_tile(dust, &map, PixelFormat::Float32, &mut scratch, &mut out)
+        .expect_err("RGB composite must reject Float32");
+    assert!(matches!(err, SatrsError::Recipe(_)));
 }

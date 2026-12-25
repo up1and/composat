@@ -5,7 +5,7 @@ pub use background::NightBackground;
 use crate::band::BandId;
 use crate::enhancer::{
     apply_enhancement_in_place, encode_colorized_tile, encode_rgb_tile, encode_rgb_tile_enhanced,
-    encode_unit_rgb_tile, PixelFormat,
+    encode_single_band_tile, encode_unit_rgb_tile, PixelFormat,
 };
 use crate::error::{Result, SatrsError};
 use crate::geo::{AreaDefinition, TileAngles};
@@ -267,14 +267,20 @@ pub fn evaluate_composite_tile_with_context(
     scratch: &mut CompositeScratch,
     out_bytes: &mut [u8],
 ) -> Result<()> {
-    let spp = format.samples_per_pixel();
-    if out_bytes.len() % spp != 0 {
+    if format.is_single_band() && !recipe.is_single_band() {
+        return Err(SatrsError::Recipe(format!(
+            "composite '{}' is multi-band and cannot be encoded as single-band {:?}",
+            recipe.name, format
+        )));
+    }
+    let bpp = format.bytes_per_pixel();
+    if out_bytes.len() % bpp != 0 {
         return Err(SatrsError::Resample(format!(
-            "output byte slice length {} not divisible by samples_per_pixel {spp}",
+            "output byte slice length {} not divisible by bytes_per_pixel {bpp}",
             out_bytes.len()
         )));
     }
-    let pixel_count = out_bytes.len() / spp;
+    let pixel_count = out_bytes.len() / bpp;
 
     match &recipe.kind {
         CompositeKind::RgbDiff { red, green, blue } => {
@@ -296,12 +302,8 @@ pub fn evaluate_composite_tile_with_context(
         CompositeKind::SingleBand { channel } => {
             scratch.resize(pixel_count);
             eval_channel_spec_with_context(channel, bands, ctx, &mut scratch.r[..pixel_count])?;
-            encode_rgb_tile(
+            encode_single_band_tile(
                 &scratch.r[..pixel_count],
-                &scratch.r[..pixel_count],
-                &scratch.r[..pixel_count],
-                channel.stretch,
-                channel.stretch,
                 channel.stretch,
                 format,
                 out_bytes,

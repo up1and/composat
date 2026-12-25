@@ -42,6 +42,10 @@ pub enum PixelFormat {
     Rgba8,
     /// 3-channel interleaved RGB8 with `GDAL_NODATA`; invalid pixels are `[nodata, nodata, nodata]`.
     Rgb8 { nodata: u8 },
+    /// 1-channel 8-bit grayscale (`PhotometricInterpretation = 1`) with `GDAL_NODATA`.
+    Gray8 { nodata: u8 },
+    /// 1-channel 32-bit IEEE-754 floating-point preserving raw physical values with `NaN` nodata.
+    Float32,
 }
 
 impl Default for PixelFormat {
@@ -56,7 +60,34 @@ impl PixelFormat {
         match self {
             Self::Rgba8 => 4,
             Self::Rgb8 { .. } => 3,
+            Self::Gray8 { .. } | Self::Float32 => 1,
         }
+    }
+
+    #[inline]
+    pub const fn bits_per_sample(self) -> u16 {
+        match self {
+            Self::Float32 => 32,
+            Self::Rgba8 | Self::Rgb8 { .. } | Self::Gray8 { .. } => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Float32 => 4,
+            Self::Rgba8 | Self::Rgb8 { .. } | Self::Gray8 { .. } => 1,
+        }
+    }
+
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> usize {
+        self.samples_per_pixel() * self.bytes_per_sample()
+    }
+
+    #[inline]
+    pub const fn is_single_band(self) -> bool {
+        matches!(self, Self::Gray8 { .. } | Self::Float32)
     }
 }
 
@@ -152,6 +183,58 @@ pub fn encode_rgb_tile(
                     dst[2] = quantize_unit_to_u8(tb);
                 }
             }
+        }
+        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+            unreachable!(
+                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+            )
+        }
+    }
+}
+
+/// Encode a single-band physical tile as `Float32` (raw values, canonical `NaN`),
+/// `Gray8` (stretched with optional gamma and `nodata`), or replicated RGB/RGBA.
+pub fn encode_single_band_tile(
+    values: &[f32],
+    stretch: ChannelStretch,
+    format: PixelFormat,
+    out: &mut [u8],
+) {
+    let n = values.len();
+    debug_assert_eq!(out.len(), n * format.bytes_per_pixel());
+    match format {
+        PixelFormat::Float32 => {
+            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+                let v = values[i];
+                let bytes = if v.is_nan() {
+                    f32::NAN.to_le_bytes()
+                } else {
+                    v.to_le_bytes()
+                };
+                dst.copy_from_slice(&bytes);
+            }
+        }
+        PixelFormat::Gray8 { nodata } => {
+            let inv_span = 1.0 / (stretch.max - stretch.min);
+            let use_gamma = (stretch.gamma - 1.0).abs() > 1e-6;
+            let inv_gamma = 1.0 / stretch.gamma;
+            for (i, dst) in out.iter_mut().enumerate() {
+                let v = values[i];
+                if v.is_nan() {
+                    *dst = nodata;
+                } else {
+                    let mut t = ((v - stretch.min) * inv_span).clamp(0.0, 1.0);
+                    if use_gamma {
+                        t = t.powf(inv_gamma);
+                    }
+                    *dst = quantize_unit_to_u8(t);
+                }
+            }
+        }
+        PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+            encode_rgb_tile(
+                values, values, values, stretch, stretch, stretch, format, out,
+            );
         }
     }
 }
@@ -369,6 +452,11 @@ pub fn encode_unit_rgb_tile(
                 }
             }
         }
+        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+            unreachable!(
+                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+            )
+        }
     }
 }
 
@@ -579,6 +667,11 @@ pub fn encode_colorized_tile(
                 }
             }
         }
+        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+            unreachable!(
+                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+            )
+        }
     }
 }
 
@@ -635,6 +728,11 @@ pub fn encode_rgb_tile_enhanced(
                         }
                     }
                 }
+                PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+                    unreachable!(
+                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+                    )
+                }
             }
         }
         RgbEnhancement::PiecewiseLinear(pw) => {
@@ -676,6 +774,11 @@ pub fn encode_rgb_tile_enhanced(
                             dst[2] = quantize_unit_to_u8(pw.apply_pixel(bv));
                         }
                     }
+                }
+                PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+                    unreachable!(
+                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+                    )
                 }
             }
         }

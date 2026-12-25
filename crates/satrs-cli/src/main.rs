@@ -85,7 +85,7 @@ enum Commands {
         /// Path to a directory containing HSD segment files.
         #[arg(short, long)]
         input: PathBuf,
-        /// Comma-separated composite names (e.g. dust or airmass,dust,ash,night_microphysics,convection).
+        /// Comma-separated composite names or AHI band codes (e.g. dust or B07,B13).
         #[arg(short, long)]
         composites: String,
         /// Output GeoTIFF path (valid when rendering a single composite).
@@ -115,10 +115,10 @@ enum Commands {
         /// GeoTIFF compression codec (pure Rust).
         #[arg(long, value_enum, default_value_t = CliCompression::Deflate)]
         compression: CliCompression,
-        /// Output pixel format.
+        /// Output pixel format (`gray8` and `float32` require single-band recipes or band codes like `B13`).
         #[arg(long, value_enum, default_value_t = CliPixelFormat::Rgba8)]
         format: CliPixelFormat,
-        /// NoData value written in `rgb8` mode (`GDAL_NODATA`).
+        /// NoData value written in `rgb8` and `gray8` modes (`GDAL_NODATA`).
         #[arg(long, default_value_t = 0)]
         nodata: u8,
         /// Resampling kernel.
@@ -184,6 +184,8 @@ enum CliCompression {
 enum CliPixelFormat {
     Rgba8,
     Rgb8,
+    Gray8,
+    Float32,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -936,6 +938,8 @@ fn cmd_render(
         format: match format {
             CliPixelFormat::Rgba8 => PixelFormat::Rgba8,
             CliPixelFormat::Rgb8 => PixelFormat::Rgb8 { nodata },
+            CliPixelFormat::Gray8 => PixelFormat::Gray8 { nodata },
+            CliPixelFormat::Float32 => PixelFormat::Float32,
         },
         bigtiff: BigTiffMode::Auto,
         bigtiff_threshold_bytes: satrs_core::BIGTIFF_AUTO_THRESHOLD_BYTES,
@@ -959,7 +963,7 @@ fn cmd_render(
             "analytic"
         } else if scene
             .registry()
-            .get(&r.composite)
+            .resolve(&r.composite)
             .map(|c| !c.rayleigh_bands().is_empty())
             .unwrap_or(false)
         {

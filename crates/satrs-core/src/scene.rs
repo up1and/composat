@@ -169,7 +169,13 @@ impl Scene {
         let mut resolved: Vec<(&CompositeRequest, CompositeRecipe, AreaDefinition)> =
             Vec::with_capacity(requests.len());
         for req in requests {
-            let recipe = self.registry.get(&req.composite)?.clone();
+            let recipe = self.registry.resolve(&req.composite)?;
+            if options.format.is_single_band() && !recipe.is_single_band() {
+                return Err(crate::error::SatrsError::Recipe(format!(
+                    "composite '{}' is multi-band and cannot be rendered as {:?}",
+                    req.composite, options.format
+                )));
+            }
             let req_bands = recipe.required_bands();
             let mut wavelengths_um = Vec::with_capacity(req_bands.len());
             for &band in &req_bands {

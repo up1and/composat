@@ -371,6 +371,46 @@ pub struct CompositeRecipe {
 }
 
 impl CompositeRecipe {
+    /// True if this recipe produces a single scalar band (`CompositeKind::SingleBand`).
+    #[inline]
+    pub fn is_single_band(&self) -> bool {
+        matches!(self.kind, CompositeKind::SingleBand { .. })
+    }
+
+    /// Build a single-band recipe for a raw calibrated AHI band (`B01..B16`).
+    ///
+    /// Default stretch bounds apply to `gray8`/`rgba8`/`rgb8` output; `float32` ignores stretch
+    /// and writes physical values (`%` reflectance for VNIR, `K` brightness temperature for IR).
+    pub fn for_band(band: BandId) -> Self {
+        let (min, max) = match band {
+            BandId::B01
+            | BandId::B02
+            | BandId::B03
+            | BandId::B04
+            | BandId::B05
+            | BandId::B06 => (0.0, 100.0),
+            BandId::B07 => (330.0, 200.0),
+            BandId::B08 => (260.0, 195.0),
+            BandId::B09 => (275.0, 200.0),
+            BandId::B10 => (285.0, 205.0),
+            BandId::B12 | BandId::B16 => (290.0, 195.0),
+            BandId::B11 | BandId::B13 | BandId::B14 | BandId::B15 => (320.0, 190.0),
+        };
+        Self {
+            name: band.code().to_string(),
+            description: format!("Single-band AHI {} ({})", band.code(), band.quantity()),
+            native_resolution_m: Some(band.nominal_resolution_m()),
+            calibration: CalibrationTarget::Physical,
+            kind: CompositeKind::SingleBand {
+                channel: ChannelSpec {
+                    expr: ChannelExpr::Band(band),
+                    modifiers: Vec::new(),
+                    stretch: ChannelStretch::new(min, max, 1.0),
+                },
+            },
+        }
+    }
+
     /// Sorted, deduplicated list of all input bands required by this composite.
     pub fn required_bands(&self) -> Vec<BandId> {
         let mut set = BTreeSet::new();
@@ -1394,6 +1434,21 @@ impl RecipeRegistry {
         self.composites
             .get(name)
             .ok_or_else(|| SatrsError::CompositeNotFound(name.to_string()))
+    }
+
+    /// Resolve a registered composite by name, or fall back to a single-band recipe when `name`
+    /// is an AHI band code (`B01`..`B16`, case-insensitive). Registered recipes take precedence.
+    pub fn resolve(&self, name: &str) -> Result<CompositeRecipe> {
+        if let Some(recipe) = self.composites.get(name) {
+            return Ok(recipe.clone());
+        }
+        let trimmed = name.trim();
+        if trimmed.starts_with('B') || trimmed.starts_with('b') {
+            if let Ok(band) = BandId::from_str(trimmed) {
+                return Ok(CompositeRecipe::for_band(band));
+            }
+        }
+        Err(SatrsError::CompositeNotFound(name.to_string()))
     }
 
     #[inline]

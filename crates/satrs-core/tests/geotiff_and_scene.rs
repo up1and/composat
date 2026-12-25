@@ -42,7 +42,7 @@ fn write_pattern_geotiff(
 ) -> bool {
     let mut writer = GeoTiffWriter::create(path, area, options).unwrap();
     let is_big = writer.is_bigtiff();
-    let spp = options.format.samples_per_pixel();
+    let bpp = options.format.bytes_per_pixel();
     let w = area.width();
     let h = area.height();
 
@@ -59,11 +59,11 @@ fn write_pattern_geotiff(
                 let mut x = 0;
                 while x < w {
                     let bw = (w - x).min(tile_width);
-                    let mut tile = vec![0u8; bw * bh * spp];
+                    let mut tile = vec![0u8; bw * bh * bpp];
                     for r in 0..bh {
-                        let s0 = ((y + r) * w + x) * spp;
-                        let d0 = r * bw * spp;
-                        tile[d0..d0 + bw * spp].copy_from_slice(&data[s0..s0 + bw * spp]);
+                        let s0 = ((y + r) * w + x) * bpp;
+                        let d0 = r * bw * bpp;
+                        tile[d0..d0 + bw * bpp].copy_from_slice(&data[s0..s0 + bw * bpp]);
                     }
                     writer.write_tile(tx, ty, bw, bh, &tile).unwrap();
                     x += bw;
@@ -78,8 +78,8 @@ fn write_pattern_geotiff(
             let mut y = 0;
             while y < h {
                 let bh = (h - y).min(rows_per_strip);
-                let s0 = y * w * spp;
-                let len = bh * w * spp;
+                let s0 = y * w * bpp;
+                let len = bh * w * bpp;
                 writer.write_tile(0, ty, w, bh, &data[s0..s0 + len]).unwrap();
                 y += bh;
                 ty += 1;
@@ -498,4 +498,301 @@ fn test_scene_render_many_shared_bandstore_and_native_streaming() {
     let stream_img = decode_with_tiff_crate(&stream_out);
     assert_eq!(&stream_img[0..4], &[0, 0, 0, 0]);
     assert_eq!(stream_img[7], 255);
+}
+
+fn undo_fp_predictor_f32(buf: &mut [u8], width: usize, height: usize) -> Vec<f32> {
+    let row_stride = width * 4;
+    let mut out = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let off = row * row_stride;
+        let r = &mut buf[off..off + row_stride];
+        for i in 1..row_stride {
+            r[i] = r[i].wrapping_add(r[i - 1]);
+        }
+        for x in 0..width {
+            let bits = u32::from_be_bytes([r[x], r[width + x], r[2 * width + x], r[3 * width + x]]);
+            out.push(f32::from_bits(bits));
+        }
+    }
+    out
+}
+
+fn assert_f32_slice_eq_with_nan(actual: &[f32], expected: &[f32], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "length mismatch for {label}");
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        if e.is_nan() {
+            assert!(a.is_nan(), "{label} pixel {i}: expected NaN, got {a}");
+        } else {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{label} pixel {i}: expected {e}, got {a}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_geotiff_single_band_gray8_and_float32_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let w = 73usize;
+    let h = 59usize;
+    let area =
+        AreaDefinition::from_proj4("4326", "EPSG:4326", w, h, [100.0, 10.0, 145.0, 45.0]).unwrap();
+
+    // Gray8 pattern
+    let gray_expected: Vec<u8> = (0..(w * h)).map(|i| ((i * 17 + 3) % 256) as u8).collect();
+    // Float32 pattern with NaN values
+    let f32_expected: Vec<f32> = (0..(w * h))
+        .map(|i| {
+            if i % 13 == 0 {
+                f32::NAN
+            } else {
+                190.0 + ((i * 37) % 1400) as f32 * 0.1
+            }
+        })
+        .collect();
+    let mut f32_bytes = Vec::with_capacity(f32_expected.len() * 4);
+    for &v in &f32_expected {
+        f32_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let t_nodata = Tag::from_u16(TAG_GDAL_NODATA).unwrap();
+
+    for (codec, layout, bigtiff) in [
+        (
+            Compression::None,
+            TiffLayout::Stripped { rows_per_strip: 16 },
+            BigTiffMode::Never,
+        ),
+        (
+            Compression::Deflate,
+            TiffLayout::Tiled {
+                tile_width: 32,
+                tile_height: 32,
+            },
+            BigTiffMode::Never,
+        ),
+        (
+            Compression::Lzw,
+            TiffLayout::Tiled {
+                tile_width: 32,
+                tile_height: 32,
+            },
+            BigTiffMode::Never,
+        ),
+        (
+            Compression::Deflate,
+            TiffLayout::Tiled {
+                tile_width: 32,
+                tile_height: 32,
+            },
+            BigTiffMode::Always,
+        ),
+    ] {
+        // Gray8
+        let gray_path = tmp
+            .path()
+            .join(format!("gray_{codec:?}_{bigtiff:?}.tif"));
+        write_pattern_geotiff(
+            &gray_path,
+            &area,
+            &gray_expected,
+            GeoTiffOptions {
+                layout,
+                compression: codec,
+                format: PixelFormat::Gray8 { nodata: 0 },
+                bigtiff,
+                bigtiff_threshold_bytes: u64::MAX,
+            },
+        );
+        let mut dec = Decoder::new(File::open(&gray_path).unwrap()).unwrap();
+        assert_eq!(dec.get_tag_u32(Tag::PhotometricInterpretation).unwrap(), 1);
+        assert_eq!(dec.get_tag_u32(Tag::SamplesPerPixel).unwrap(), 1);
+        assert_eq!(dec.get_tag_u32(Tag::BitsPerSample).unwrap(), 8);
+        assert_eq!(dec.get_tag_u32(Tag::SampleFormat).unwrap(), 1);
+        let expected_pred = if codec == Compression::None { 1 } else { 2 };
+        assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap(), expected_pred);
+        assert_eq!(dec.get_tag_ascii_string(t_nodata).unwrap(), "0");
+        assert_eq!(decode_with_tiff_crate(&gray_path), gray_expected);
+
+        // Float32
+        let f32_path = tmp
+            .path()
+            .join(format!("f32_{codec:?}_{bigtiff:?}.tif"));
+        let is_big = write_pattern_geotiff(
+            &f32_path,
+            &area,
+            &f32_bytes,
+            GeoTiffOptions {
+                layout,
+                compression: codec,
+                format: PixelFormat::Float32,
+                bigtiff,
+                bigtiff_threshold_bytes: u64::MAX,
+            },
+        );
+        assert_eq!(is_big, matches!(bigtiff, BigTiffMode::Always));
+        let mut dec = Decoder::new(File::open(&f32_path).unwrap()).unwrap();
+        assert_eq!(dec.get_tag_u32(Tag::PhotometricInterpretation).unwrap(), 1);
+        assert_eq!(dec.get_tag_u32(Tag::SamplesPerPixel).unwrap(), 1);
+        assert_eq!(dec.get_tag_u32(Tag::BitsPerSample).unwrap(), 32);
+        assert_eq!(dec.get_tag_u32(Tag::SampleFormat).unwrap(), 3);
+        let expected_pred_f32 = if codec == Compression::None { 1 } else { 3 };
+        assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap(), expected_pred_f32);
+        assert_eq!(dec.get_tag_ascii_string(t_nodata).unwrap(), "nan");
+        match dec.read_image().unwrap() {
+            DecodingResult::F32(actual) => {
+                assert_f32_slice_eq_with_nan(&actual, &f32_expected, &format!("{codec:?}/{bigtiff:?}"));
+            }
+            other => panic!("expected F32 image, got {other:?}"),
+        }
+    }
+
+    // Zstd Float32 round-trip check
+    let zstd_path = tmp.path().join("f32_zstd.tif");
+    write_pattern_geotiff(
+        &zstd_path,
+        &area,
+        &f32_bytes,
+        GeoTiffOptions {
+            layout: TiffLayout::Stripped { rows_per_strip: h },
+            compression: Compression::Zstd,
+            format: PixelFormat::Float32,
+            bigtiff: BigTiffMode::Never,
+            bigtiff_threshold_bytes: u64::MAX,
+        },
+    );
+    let mut dec = Decoder::new(File::open(&zstd_path).unwrap()).unwrap();
+    assert_eq!(dec.get_tag_u32(Tag::Compression).unwrap(), 50_000);
+    assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap(), 3);
+    let strip_off = dec.get_tag_u32(Tag::StripOffsets).unwrap() as u64;
+    let strip_len = dec.get_tag_u32(Tag::StripByteCounts).unwrap() as usize;
+    let mut f = File::open(&zstd_path).unwrap();
+    f.seek(SeekFrom::Start(strip_off)).unwrap();
+    let mut comp = vec![0u8; strip_len];
+    f.read_exact(&mut comp).unwrap();
+    let mut restored = mzstd::Decompressor::default().decompress(&comp).unwrap();
+    let restored_f32 = undo_fp_predictor_f32(&mut restored, w, h);
+    assert_f32_slice_eq_with_nan(&restored_f32, &f32_expected, "zstd_f32");
+}
+
+#[test]
+fn test_scene_render_single_bands_float32_and_gray8() {
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let w = 48u16;
+    let h = 48u16;
+    let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
+    pixels[0] = 65534; // Space Mask
+
+    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
+
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let b13_hdr = scene.dataset().band(satrs_core::BandId::B13).unwrap().first_header().clone();
+    let b13_cal = satrs_core::Calibrator::from_header(&b13_hdr, satrs_core::CalibMode::Nominal).unwrap();
+    let expected_bt_b13 = b13_cal.calibrate_pixel_exact(1000);
+
+    // Tiled Float32 for B07,B13
+    let requests = vec![
+        CompositeRequest::new("B07", out_dir.join("B07_f32.tif")),
+        CompositeRequest::new("B13", out_dir.join("B13_f32.tif")),
+    ];
+    let reports = scene
+        .render_many(
+            &requests,
+            &RenderOptions {
+                layout: TiffLayout::Tiled {
+                    tile_width: 32,
+                    tile_height: 32,
+                },
+                compression: Compression::Deflate,
+                format: PixelFormat::Float32,
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(reports.len(), 2);
+
+    let mut dec = Decoder::new(File::open(&reports[1].output_path).unwrap()).unwrap();
+    match dec.read_image().unwrap() {
+        DecodingResult::F32(vals) => {
+            assert_eq!(vals.len(), (w as usize) * (h as usize));
+            assert!(vals[0].is_nan(), "space mask pixel must be NaN");
+            assert!(
+                (vals[1] - expected_bt_b13).abs() < 1e-4,
+                "expected {expected_bt_b13}, got {}",
+                vals[1]
+            );
+        }
+        other => panic!("expected F32 image, got {other:?}"),
+    }
+
+    // NativeStreaming stripped Float32 for B13
+    let stream_out = out_dir.join("B13_stream_f32.tif");
+    let stream_rep = scene
+        .render_composite(
+            &CompositeRequest::new("B13", &stream_out),
+            &RenderOptions {
+                layout: TiffLayout::Stripped { rows_per_strip: 16 },
+                compression: Compression::Deflate,
+                format: PixelFormat::Float32,
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(stream_rep.stats.used_native_streaming);
+    let mut dec = Decoder::new(File::open(&stream_out).unwrap()).unwrap();
+    match dec.read_image().unwrap() {
+        DecodingResult::F32(vals) => {
+            assert!(vals[0].is_nan());
+            assert!((vals[1] - expected_bt_b13).abs() < 1e-4);
+        }
+        other => panic!("expected F32 image, got {other:?}"),
+    }
+
+    // Gray8 for B13
+    let gray_out = out_dir.join("B13_gray8.tif");
+    scene
+        .render_composite(
+            &CompositeRequest::new("B13", &gray_out),
+            &RenderOptions {
+                layout: TiffLayout::Tiled {
+                    tile_width: 32,
+                    tile_height: 32,
+                },
+                compression: Compression::Deflate,
+                format: PixelFormat::Gray8 { nodata: 0 },
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gray = decode_with_tiff_crate(&gray_out);
+    assert_eq!(gray.len(), (w as usize) * (h as usize));
+    assert_eq!(gray[0], 0);
+    assert!(gray[1] > 0);
+
+    // RGB composites must reject single-band formats without creating output files.
+    for fmt in [PixelFormat::Float32, PixelFormat::Gray8 { nodata: 0 }] {
+        let bad_out = out_dir.join(format!("bad_dust_{fmt:?}.tif").replace(['{', '}', ':', ' '], "_"));
+        let err = scene
+            .render_composite(
+                &CompositeRequest::new("dust", &bad_out),
+                &RenderOptions {
+                    format: fmt,
+                    ..Default::default()
+                },
+            )
+            .expect_err("multi-band composite must reject single-band format");
+        assert!(matches!(err, satrs_core::SatrsError::Recipe(_)));
+        assert!(!bad_out.exists(), "output file must not be created on error");
+    }
 }

@@ -44,6 +44,17 @@ impl Compression {
             Self::Deflate | Self::Lzw | Self::Zstd => 2,
         }
     }
+
+    #[inline]
+    pub const fn predictor_tag_value_for(self, format: PixelFormat) -> u16 {
+        match self {
+            Self::None => 1,
+            Self::Deflate | Self::Lzw | Self::Zstd => match format {
+                PixelFormat::Float32 => 3,
+                _ => 2,
+            },
+        }
+    }
 }
 
 /// Physical block layout of the output GeoTIFF.
@@ -231,10 +242,10 @@ impl GeoTiffEncoder {
             }
         };
 
-        let spp = format.samples_per_pixel() as u64;
+        let bpp = format.bytes_per_pixel() as u64;
         let est_uncompressed = (width as u64)
             .saturating_mul(height as u64)
-            .saturating_mul(spp);
+            .saturating_mul(bpp);
         let bigtiff = match bigtiff_mode {
             BigTiffMode::Always => true,
             BigTiffMode::Never => false,
@@ -303,10 +314,11 @@ impl GeoTiffEncoder {
             )));
         }
         let spp = self.format.samples_per_pixel();
-        let expected_in = w * h * spp;
+        let bpp = self.format.bytes_per_pixel();
+        let expected_in = w * h * bpp;
         if raw_bytes.len() != expected_in {
             return Err(SatrsError::Writer(format!(
-                "block byte length {} != {w}x{h}x{spp} ({expected_in})",
+                "block byte length {} != {w}x{h}x{bpp} ({expected_in})",
                 raw_bytes.len()
             )));
         }
@@ -333,11 +345,11 @@ impl GeoTiffEncoder {
                             "tile {w}x{h} exceeds configured {tile_width}x{tile_height}"
                         )));
                     }
-                    let full_len = tile_width * tile_height * spp;
+                    let full_len = tile_width * tile_height * bpp;
                     self.pad_buf.clear();
                     self.pad_buf.resize(full_len, 0);
-                    let src_stride = w * spp;
-                    let dst_stride = tile_width * spp;
+                    let src_stride = w * bpp;
+                    let dst_stride = tile_width * bpp;
                     for row in 0..h {
                         let s0 = row * src_stride;
                         let d0 = row * dst_stride;
@@ -353,7 +365,22 @@ impl GeoTiffEncoder {
         let payload = if self.compression == Compression::None {
             src_slice
         } else {
-            apply_horizontal_predictor_u8(src_slice, enc_width, enc_height, spp, &mut self.pred_buf);
+            if matches!(self.format, PixelFormat::Float32) {
+                apply_floating_point_predictor_f32(
+                    src_slice,
+                    enc_width,
+                    enc_height,
+                    &mut self.pred_buf,
+                );
+            } else {
+                apply_horizontal_predictor_u8(
+                    src_slice,
+                    enc_width,
+                    enc_height,
+                    spp,
+                    &mut self.pred_buf,
+                );
+            }
             compress_block(self.compression, &self.pred_buf, &mut self.comp_buf)?;
             self.comp_buf.as_slice()
         };
@@ -367,18 +394,31 @@ impl GeoTiffEncoder {
 
     pub fn finish(mut self) -> Result<()> {
         let spp = self.format.samples_per_pixel() as u16;
-        let bits = vec![8u16; spp as usize];
-        let sample_formats = vec![1u16; spp as usize];
+        let bits = vec![self.format.bits_per_sample(); spp as usize];
+        let sample_fmt = if matches!(self.format, PixelFormat::Float32) {
+            3u16
+        } else {
+            1u16
+        };
+        let sample_formats = vec![sample_fmt; spp as usize];
+        let photometric = if self.format.is_single_band() {
+            1u16 // MinIsBlack
+        } else {
+            2u16 // RGB
+        };
 
         let mut entries = Vec::with_capacity(24);
         entries.push(IfdEntry::long(256, self.width as u32));
         entries.push(IfdEntry::long(257, self.height as u32));
         entries.push(IfdEntry::shorts(258, &bits));
         entries.push(IfdEntry::short(259, self.compression.tiff_tag_value()));
-        entries.push(IfdEntry::short(262, 2)); // RGB
+        entries.push(IfdEntry::short(262, photometric));
         entries.push(IfdEntry::short(277, spp));
         entries.push(IfdEntry::short(284, 1)); // Chunky
-        entries.push(IfdEntry::short(317, self.compression.predictor_tag_value()));
+        entries.push(IfdEntry::short(
+            317,
+            self.compression.predictor_tag_value_for(self.format),
+        ));
         if matches!(self.format, PixelFormat::Rgba8) {
             entries.push(IfdEntry::short(338, 2)); // EXTRASAMPLE_UNASSALPHA
         }
@@ -439,10 +479,16 @@ impl GeoTiffEncoder {
         if let Some(ref ascii) = self.geotiff.geo_ascii_params {
             entries.push(IfdEntry::ascii(TAG_GEO_ASCII_PARAMS, ascii.clone()));
         }
-        if let PixelFormat::Rgb8 { nodata } = self.format {
-            let mut s = nodata.to_string().into_bytes();
-            s.push(0);
-            entries.push(IfdEntry::ascii(TAG_GDAL_NODATA, s));
+        match self.format {
+            PixelFormat::Rgb8 { nodata } | PixelFormat::Gray8 { nodata } => {
+                let mut s = nodata.to_string().into_bytes();
+                s.push(0);
+                entries.push(IfdEntry::ascii(TAG_GDAL_NODATA, s));
+            }
+            PixelFormat::Float32 => {
+                entries.push(IfdEntry::ascii(TAG_GDAL_NODATA, b"nan\0".to_vec()));
+            }
+            PixelFormat::Rgba8 => {}
         }
 
         // TIFF spec requires IFD entries sorted by ascending tag number.
@@ -558,6 +604,36 @@ fn apply_horizontal_predictor_u8(
         d[..spp].copy_from_slice(&s[..spp]);
         for i in spp..row_stride {
             d[i] = s[i].wrapping_sub(s[i - spp]);
+        }
+    }
+}
+
+/// Apply TIFF Tech Note 3 floating-point predictor (`Predictor = 3`) for 1-channel LE `f32`:
+/// scatter bytes into 4 big-endian byte planes (MSB first) then apply horizontal byte differencing.
+fn apply_floating_point_predictor_f32(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    let row_stride = width * 4;
+    dst.resize(row_stride * height, 0);
+    for row in 0..height {
+        let off = row * row_stride;
+        let s = &src[off..off + row_stride];
+        let d = &mut dst[off..off + row_stride];
+        for x in 0..width {
+            let b0 = s[x * 4];
+            let b1 = s[x * 4 + 1];
+            let b2 = s[x * 4 + 2];
+            let b3 = s[x * 4 + 3];
+            d[x] = b3;
+            d[width + x] = b2;
+            d[2 * width + x] = b1;
+            d[3 * width + x] = b0;
+        }
+        for i in (1..row_stride).rev() {
+            d[i] = d[i].wrapping_sub(d[i - 1]);
         }
     }
 }

@@ -19,9 +19,9 @@ pub use compositor::{
 };
 pub use enhancer::{
     apply_enhancement_in_place, cira_stretch_pixel, encode_colorized_tile, encode_rgb_tile,
-    encode_rgb_tile_enhanced, encode_unit_rgb_tile, quantize_unit_to_u8, ChannelStretch,
-    ColorStop, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, PixelFormat, RgbEnhancement,
-    CIRA_MIN_REFLECTANCE,
+    encode_rgb_tile_enhanced, encode_single_band_tile, encode_unit_rgb_tile, quantize_unit_to_u8,
+    ChannelStretch, ColorStop, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, PixelFormat,
+    RgbEnhancement, CIRA_MIN_REFLECTANCE,
 };
 pub use error::{Result, SatrsError};
 pub use geo::{

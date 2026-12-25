@@ -240,8 +240,8 @@ impl TileScheduler {
         }
         let num_inv_groups = inv_group_ids.len();
 
-        let spp = options.format.samples_per_pixel();
-        let max_tile_bytes = max_tile_pixels.saturating_mul(spp).max(1);
+        let bpp = options.format.bytes_per_pixel();
+        let max_tile_bytes = max_tile_pixels.saturating_mul(bpp).max(1);
         let channel_cap = ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2));
         let (tx, rx) = bounded::<RenderedTile>(channel_cap);
         let rayleigh_ref = rayleigh_set.as_ref();
@@ -355,7 +355,7 @@ impl TileScheduler {
                                 nir_wavelength_um,
                             };
 
-                            let mut out_bytes = vec![0u8; px_count * spp];
+                            let mut out_bytes = vec![0u8; px_count * bpp];
                             evaluate_composite_tile_with_context(
                                 recipe,
                                 &tile_map,
@@ -422,7 +422,7 @@ impl TileScheduler {
     ) -> Result<RenderStats> {
         let width = target_area.width();
         let height = target_area.height();
-        let spp = options.format.samples_per_pixel();
+        let bpp = options.format.bytes_per_pixel();
         let calib_target = recipe.calibration_target();
 
         let mut streams = Vec::with_capacity(required_bands.len());
@@ -512,7 +512,7 @@ impl TileScheduler {
                 nir_wavelength_um,
             };
 
-            out_bytes.resize(px_count * spp, 0);
+            out_bytes.resize(px_count * bpp, 0);
             evaluate_composite_tile_with_context(
                 recipe,
                 &tile_map,
