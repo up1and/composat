@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
-use crate::band::BandId;
+use crate::band::BandKey;
 
 pub type Result<T> = std::result::Result<T, SatrsError>;
 
@@ -24,11 +24,11 @@ pub enum SatrsError {
     InvalidHeaderLength { path: PathBuf, message: String },
 
     #[error("Band {0} not found in dataset")]
-    BandNotFound(BandId),
+    BandNotFound(BandKey),
 
     #[error("Incomplete segments for band {band}: found {found}/{expected} (missing: {missing:?})")]
     IncompleteSegments {
-        band: BandId,
+        band: BandKey,
         found: usize,
         expected: usize,
         missing: Vec<u8>,
@@ -36,7 +36,7 @@ pub enum SatrsError {
 
     #[error("Invalid row range for band {band}: start={start}, count={count}, height={height}")]
     InvalidRowRange {
-        band: BandId,
+        band: BandKey,
         start: usize,
         count: usize,
         height: usize,
@@ -44,7 +44,7 @@ pub enum SatrsError {
 
     #[error("Invalid rect for band {band}: x={x}, y={y}, w={w}, h={h} (dims {width}x{height})")]
     InvalidRect {
-        band: BandId,
+        band: BandKey,
         x: usize,
         y: usize,
         w: usize,
@@ -54,7 +54,7 @@ pub enum SatrsError {
     },
 
     #[error("Calibration error for band {band}: {message}")]
-    Calibration { band: BandId, message: String },
+    Calibration { band: BandKey, message: String },
 
     #[error("BandStore error: {0}")]
     Store(String),

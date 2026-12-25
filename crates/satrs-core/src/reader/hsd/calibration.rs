@@ -1,26 +1,7 @@
-use crate::band::{BandId, PhysicalQuantity};
+use crate::band::{BandId, BandKey, PhysicalQuantity};
+pub use crate::band::{CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::{Result, SatrsError};
 use crate::reader::hsd::header::{BandCalibrationHeader, CalibrationInfo, HsdHeader};
-
-/// Radiometric calibration coefficient mode.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum CalibMode {
-    /// Use Block #5 nominal `gain` and `offset` (default nominal calibration mode).
-    #[default]
-    Nominal,
-    /// For VNIR bands, use `cali_gain`/`cali_offset` when `coeff_update_time_mjd` is valid.
-    Update,
-}
-
-/// Radiometric calibration output quantity selector.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CalibrationTarget {
-    /// Default physical unit (`%` reflectance for VNIR, `K` brightness temperature for IR).
-    #[default]
-    Physical,
-    /// Spectral radiance (`W m^-2 sr^-1 um^-1`).
-    Radiance,
-}
 
 /// Radiometric calibrator converting raw `u16` counts into physical units.
 #[derive(Clone, Debug)]
@@ -64,7 +45,7 @@ impl Calibrator {
         let band = header
             .band_id()
             .ok_or_else(|| SatrsError::Calibration {
-                band: BandId::B01,
+                band: BandKey::from(format!("band_{}", header.calib.band_number)),
                 message: format!("invalid band number {}", header.calib.band_number),
             })?;
         Self::from_calib_info_with_target(band, &header.calib, mode, target)
@@ -108,7 +89,7 @@ impl Calibrator {
                 let wavelength_m = calib.central_wavelength_um * 1e-6;
                 if !wavelength_m.is_finite() || wavelength_m <= 0.0 {
                     return Err(SatrsError::Calibration {
-                        band,
+                        band: BandKey::from(band),
                         message: format!(
                             "invalid central wavelength {} um",
                             calib.central_wavelength_um
@@ -213,49 +194,8 @@ impl Calibrator {
 
     /// Precompute a 256 KB exact lookup table covering all `0..=65535` counts.
     pub fn build_lut(&self) -> CalibrationLut {
-        let mut table = Box::new([0.0f32; 65_536]);
-        for (count, slot) in table.iter_mut().enumerate() {
-            *slot = self.calibrate_pixel_exact(count as u16);
-        }
-        CalibrationLut {
-            band: self.band,
-            quantity: self.quantity,
-            table,
-        }
-    }
-}
-
-/// Exact 65536-entry calibration lookup table (256 KB, L2-cache friendly).
-/// Matches `Calibrator::calibrate_pixel_exact` bit-for-bit on every `u16` input.
-#[derive(Clone)]
-pub struct CalibrationLut {
-    band: BandId,
-    quantity: PhysicalQuantity,
-    table: Box<[f32; 65_536]>,
-}
-
-impl CalibrationLut {
-    #[inline]
-    pub fn band(&self) -> BandId {
-        self.band
-    }
-
-    #[inline]
-    pub fn quantity(&self) -> PhysicalQuantity {
-        self.quantity
-    }
-
-    #[inline]
-    pub fn calibrate_pixel(&self, count: u16) -> f32 {
-        self.table[count as usize]
-    }
-
-    #[inline]
-    pub fn calibrate_slice(&self, counts: &[u16], out: &mut [f32]) {
-        debug_assert_eq!(counts.len(), out.len());
-        let table = &self.table;
-        for (&c, dst) in counts.iter().zip(out.iter_mut()) {
-            *dst = table[c as usize];
-        }
+        CalibrationLut::from_fn(BandKey::from(self.band), self.quantity, |c| {
+            self.calibrate_pixel_exact(c)
+        })
     }
 }

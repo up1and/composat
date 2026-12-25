@@ -1,4 +1,4 @@
-# Built-in reusable enhancement presets for Himawari AHI composites.
+# Built-in reusable enhancement presets shared across satellite sensors.
 
 [enhancements.default_ir_linear]
 min = 243.0

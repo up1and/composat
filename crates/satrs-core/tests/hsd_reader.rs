@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression;
@@ -8,8 +9,8 @@ use satrs_core::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
 use satrs_core::{
-    mjd_to_utc_string, BandId, BandStore, BandStoreMode, ByteOrder, CalibMode, Calibrator,
-    HsdDataset, SatrsError,
+    mjd_to_utc_string, BandId, BandKey, BandStore, BandStoreMode, ByteOrder, CalibMode,
+    Calibrator, HsdDataset, SatelliteDataset, SatrsError,
 };
 use tempfile::TempDir;
 
@@ -423,16 +424,20 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     // Ignore non-HSD files like manifest.json
     std::fs::write(dir.path().join("manifest.json"), "{}").unwrap();
 
-    let ds = HsdDataset::from_dir(dir.path()).unwrap();
+    let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
     let segs = ds.band(BandId::B13).unwrap();
     assert!(segs.is_complete());
     assert_eq!(segs.width(), width);
     assert_eq!(segs.height(), total_height);
 
+    let b13 = BandKey::from(BandId::B13);
+
+    let ds_dyn: Arc<dyn SatelliteDataset> = Arc::clone(&ds) as Arc<dyn SatelliteDataset>;
+
     // 1. NativeStreaming strip_rows across segment boundaries (strip=4 doesn't divide 5)
-    let stream_store = BandStore::new(ds.clone(), BandStoreMode::NativeStreaming);
+    let stream_store = BandStore::new(Arc::clone(&ds_dyn), BandStoreMode::NativeStreaming);
     let mut streamed = Vec::with_capacity(expected.len());
-    let mut stream = stream_store.stream_rows(BandId::B13, 4).unwrap();
+    let mut stream = stream_store.stream_rows(&b13, 4).unwrap();
     while let Some(strip) = stream.next_strip().unwrap() {
         streamed.extend_from_slice(strip.counts);
     }
@@ -441,13 +446,13 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     // Random read must fail in NativeStreaming mode
     let mut dummy = vec![0u16; width * 2];
     assert!(matches!(
-        stream_store.read_row_range(BandId::B13, 0, 2, &mut dummy),
+        stream_store.read_row_range(&b13, 0, 2, &mut dummy),
         Err(SatrsError::Store(_))
     ));
 
     // 2. SpillBacked: repeated reads must decompress each segment strictly once
     let spill_store = BandStore::new(
-        ds.clone(),
+        Arc::clone(&ds_dyn),
         BandStoreMode::SpillBacked {
             cache_dir: None,
             lru_budget_bytes: 1024,
@@ -455,15 +460,15 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     );
     let mut full = vec![0u16; expected.len()];
     spill_store
-        .read_row_range(BandId::B13, 0, total_height, &mut full)
+        .read_row_range(&b13, 0, total_height, &mut full)
         .unwrap();
     assert_eq!(full, expected);
     assert_eq!(spill_store.stats().segments_decompressed, 3);
 
     // Read arbitrary cross-segment rectangle twice
     let mut rect = vec![0u16; 7 * 8];
-    spill_store.read_rect(BandId::B13, 5, 3, 7, 8, &mut rect).unwrap();
-    spill_store.read_rect(BandId::B13, 5, 3, 7, 8, &mut rect).unwrap();
+    spill_store.read_rect(&b13, 5, 3, 7, 8, &mut rect).unwrap();
+    spill_store.read_rect(&b13, 5, 3, 7, 8, &mut rect).unwrap();
     assert_eq!(spill_store.stats().segments_decompressed, 3);
     for ry in 0..8 {
         for rx in 0..7 {
@@ -481,7 +486,7 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     );
     let mut mem_full = vec![0u16; expected.len()];
     mem_store
-        .read_row_range(BandId::B13, 0, total_height, &mut mem_full)
+        .read_row_range(&b13, 0, total_height, &mut mem_full)
         .unwrap();
     assert_eq!(mem_full, expected);
     let st = mem_store.stats();
@@ -515,14 +520,14 @@ fn test_incomplete_segments_detected() {
     });
     write_hsd(&dir.path().join("B03_S0102.DAT"), &raw, false);
 
-    let ds = HsdDataset::from_dir(dir.path()).unwrap();
+    let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
     let segs = ds.band(BandId::B03).unwrap();
     assert!(!segs.is_complete());
     assert_eq!(segs.missing_segments(), &[2]);
 
     let store = BandStore::new(ds, BandStoreMode::NativeStreaming);
     assert!(matches!(
-        store.stream_rows(BandId::B03, 2),
+        store.stream_rows(&BandKey::from(BandId::B03), 2),
         Err(SatrsError::IncompleteSegments { .. })
     ));
 }
@@ -573,10 +578,11 @@ fn test_multimember_bzip2_stream() {
     f.write_all(&part2).unwrap();
     drop(f);
 
-    let ds = HsdDataset::from_dir(dir.path()).unwrap();
-    let stream_store = BandStore::new(ds.clone(), BandStoreMode::NativeStreaming);
+    let ds: Arc<dyn SatelliteDataset> = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
+    let b13 = BandKey::from(BandId::B13);
+    let stream_store = BandStore::new(Arc::clone(&ds), BandStoreMode::NativeStreaming);
     let mut out = Vec::new();
-    let mut stream = stream_store.stream_rows(BandId::B13, 4).unwrap();
+    let mut stream = stream_store.stream_rows(&b13, 4).unwrap();
     while let Some(strip) = stream.next_strip().unwrap() {
         out.extend_from_slice(strip.counts);
     }
@@ -590,6 +596,6 @@ fn test_multimember_bzip2_stream() {
         },
     );
     let mut full = vec![0u16; pixels.len()];
-    spill_store.read_row_range(BandId::B13, 0, 6, &mut full).unwrap();
+    spill_store.read_row_range(&b13, 0, 6, &mut full).unwrap();
     assert_eq!(full, pixels);
 }

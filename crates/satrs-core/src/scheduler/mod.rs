@@ -1,11 +1,10 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
 
-use crate::band::BandId;
+use crate::band::{BandKey, CalibMode};
 use crate::compositor::{
     evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
     NightBackground,
@@ -17,7 +16,7 @@ use crate::geo::{
     TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
 use crate::modifier::{RayleighBandSet, RayleighMode};
-use crate::reader::hsd::{CalibMode, Calibrator};
+use crate::reader::BandAccessPattern;
 use crate::recipe::CompositeRecipe;
 use crate::resample::{
     BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy, TileCoordMap, TileRect,
@@ -116,12 +115,13 @@ impl TileScheduler {
 
         // Check whether all required bands are available and complete.
         let calib_target = recipe.calibration_target();
+        let dataset = store.dataset();
         let mut band_resamplers = Vec::with_capacity(required_bands.len());
         let mut wavelengths_um = Vec::with_capacity(required_bands.len());
-        for &band in &required_bands {
-            let segs = store.dataset().band(band)?;
-            segs.ensure_complete()?;
-            wavelengths_um.push((band, segs.first_header().calib.central_wavelength_um));
+        for band in &required_bands {
+            dataset.ensure_band_complete(band)?;
+            let meta = dataset.band_meta(band)?;
+            wavelengths_um.push((band.clone(), meta.central_wavelength_um));
             band_resamplers.push(BandResampler::new_with_target(
                 store,
                 band,
@@ -129,29 +129,15 @@ impl TileScheduler {
                 calib_target,
             )?);
         }
-        let nir_wavelength_um = wavelengths_um
-            .iter()
-            .find(|(b, _)| *b == BandId::B07)
-            .map(|(_, wl)| *wl)
+        let nir_wavelength_um = recipe
+            .nir_reflectance_band()
+            .and_then(|nir| dataset.band_meta(nir).ok().map(|m| m.central_wavelength_um))
             .unwrap_or(3.885);
 
         // Resolve solar/satellite geometry once if needed by modifiers.
         let sun_sat = if recipe.requires_angles() {
-            let first_hdr = store
-                .dataset()
-                .band(required_bands[0])?
-                .first_header();
-            let start = first_hdr.basic.observation_start_time_mjd;
-            let end = first_hdr.basic.observation_end_time_mjd;
-            let mjd = if end > start {
-                0.5 * (start + end)
-            } else {
-                start
-            };
-            Some((
-                solar_position_from_mjd(mjd),
-                SatellitePosition::from_hsd_header(first_hdr),
-            ))
+            let mjd = dataset.obs_time_midpoint_mjd();
+            Some((solar_position_from_mjd(mjd), dataset.satellite_position()))
         } else {
             None
         };
@@ -160,6 +146,7 @@ impl TileScheduler {
         let rayleigh_bands = recipe.rayleigh_bands();
         let rayleigh_set = if !rayleigh_bands.is_empty() {
             Some(RayleighBandSet::load_for_bands(
+                dataset.sensor(),
                 &rayleigh_bands,
                 recipe.atmosphere(),
                 options.rayleigh_mode,
@@ -182,7 +169,10 @@ impl TileScheduler {
             .iter()
             .all(|r| r.strategy_for(target_area) == ResampleStrategy::NativeDirect);
         if let TiffLayout::Stripped { rows_per_strip } = options.layout {
-            if all_native_direct && matches!(store.mode(), BandStoreMode::NativeStreaming) {
+            if all_native_direct
+                && matches!(store.mode(), BandStoreMode::NativeStreaming)
+                && dataset.access_pattern() == BandAccessPattern::SequentialSegments
+            {
                 let stats = Self::render_native_streaming(
                     store,
                     recipe,
@@ -224,21 +214,27 @@ impl TileScheduler {
             .max()
             .unwrap_or(1);
 
-        // Assign each band an inverse-projection grid group keyed by `(src_w, src_h)` so
-        // bands on the same source grid share a single `TileCoordMap` per tile.
-        let mut inv_group_ids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        // Assign each band an inverse-projection grid group by full grid equality
+        // so bands on the same source grid share a single `TileCoordMap` per tile.
+        let mut inv_group_areas: Vec<AreaDefinition> = Vec::new();
         let mut band_inv_group: Vec<Option<usize>> = Vec::with_capacity(band_resamplers.len());
         for r in &band_resamplers {
             if r.strategy_for(target_area) == ResampleStrategy::InverseProjection {
-                let key = (r.src_area().width(), r.src_area().height());
-                let next_id = inv_group_ids.len();
-                let gid = *inv_group_ids.entry(key).or_insert(next_id);
+                let area = r.src_area();
+                let gid = if let Some(idx) = inv_group_areas.iter().position(|g| g.is_same_grid(area))
+                {
+                    idx
+                } else {
+                    let idx = inv_group_areas.len();
+                    inv_group_areas.push(area.clone());
+                    idx
+                };
                 band_inv_group.push(Some(gid));
             } else {
                 band_inv_group.push(None);
             }
         }
-        let num_inv_groups = inv_group_ids.len();
+        let num_inv_groups = inv_group_areas.len();
 
         let bpp = options.format.bytes_per_pixel();
         let max_tile_bytes = max_tile_pixels.saturating_mul(bpp).max(1);
@@ -339,8 +335,8 @@ impl TileScheduler {
                             };
 
                             let mut tile_map = BandTileMap::new();
-                            for (bi, &band) in required_bands.iter().enumerate() {
-                                tile_map.insert(band, &band_planes[bi][..px_count]);
+                            for (bi, band) in required_bands.iter().enumerate() {
+                                tile_map.insert(band.clone(), &band_planes[bi][..px_count]);
                             }
 
                             let ctx = CompositeContext {
@@ -409,7 +405,7 @@ impl TileScheduler {
     fn render_native_streaming(
         store: &BandStore,
         recipe: &CompositeRecipe,
-        required_bands: &[BandId],
+        required_bands: &[BandKey],
         target_area: &AreaDefinition,
         rows_per_strip: usize,
         options: &ScheduleOptions,
@@ -427,14 +423,10 @@ impl TileScheduler {
 
         let mut streams = Vec::with_capacity(required_bands.len());
         let mut luts = Vec::with_capacity(required_bands.len());
-        for &band in required_bands {
-            let segs = store.dataset().band(band)?;
-            let cal = Calibrator::from_header_with_target(
-                segs.first_header(),
-                options.calib_mode,
-                calib_target,
-            )?;
-            luts.push(cal.build_lut());
+        for band in required_bands {
+            let source = store.open_band(band)?;
+            source.ensure_complete()?;
+            luts.push(source.build_calibrator(options.calib_mode, calib_target)?);
             streams.push(store.stream_rows(band, rows_per_strip)?);
         }
 
@@ -496,8 +488,8 @@ impl TileScheduler {
             };
 
             let mut tile_map = BandTileMap::new();
-            for (bi, &band) in required_bands.iter().enumerate() {
-                tile_map.insert(band, &band_planes[bi][..px_count]);
+            for (bi, band) in required_bands.iter().enumerate() {
+                tile_map.insert(band.clone(), &band_planes[bi][..px_count]);
             }
 
             let ctx = CompositeContext {

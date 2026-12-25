@@ -1,13 +1,14 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use satrs_core::{
     compute_tile_angles, mjd_to_utc_string, pixel_angles, read_hsd_header_from_path,
-    solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandId, BandResampler,
-    BandStore, BandStoreMode, BigTiffMode, CalibMode, Calibrator, CompositeRequest, Compression,
-    GeosProjection, HsdDataset, PixelFormat, Projection, RayleighMode, RecipeRegistry,
-    RenderOptions, ResampleMethod, ResampleScratch, SatellitePosition, Scene, TiffLayout, TileRect,
+    solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandKey, BandResampler,
+    BandStore, BandStoreMode, BigTiffMode, CalibMode, CompositeRequest, Compression, HsdDataset,
+    PixelFormat, Projection, RayleighMode, RecipeRegistry, RenderOptions, ResampleMethod,
+    ResampleScratch, SatelliteDataset, Scene, SensorKind, TiffLayout, TileRect,
     DEFAULT_ANGLE_COARSE_STEP, DEFAULT_LRU_BUDGET_BYTES,
 };
 
@@ -33,7 +34,7 @@ enum Commands {
         input: PathBuf,
         /// Band identifier (e.g. B01, B03, B13).
         #[arg(short, long)]
-        band: BandId,
+        band: BandKey,
         /// BandStore access mode.
         #[arg(long, value_enum, default_value_t = ReadMode::Streaming)]
         mode: ReadMode,
@@ -57,7 +58,7 @@ enum Commands {
         input: PathBuf,
         /// Band identifier (e.g. B01, B03, B13).
         #[arg(short, long, default_value = "B13")]
-        band: BandId,
+        band: BandKey,
         /// Optional target PROJ4 string or EPSG code (e.g. EPSG:4326, EPSG:3857, or +proj=lcc ...).
         #[arg(long, allow_hyphen_values = true)]
         proj: Option<String>,
@@ -76,6 +77,9 @@ enum Commands {
     },
     /// List all built-in and optional custom recipe composites.
     ListComposites {
+        /// Sensor family whose built-in composites should be listed (ahi, abi, fci, agri).
+        #[arg(long, default_value = "ahi")]
+        sensor: SensorKind,
         /// Optional external TOML/YAML recipe override file.
         #[arg(long)]
         recipe: Option<PathBuf>,
@@ -229,7 +233,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             size,
             method,
         } => cmd_verify_geo(&input, band, proj, extent, bbox, size, method)?,
-        Commands::ListComposites { recipe } => cmd_list_composites(recipe)?,
+        Commands::ListComposites { sensor, recipe } => cmd_list_composites(sensor, recipe)?,
         Commands::Render {
             input,
             composites,
@@ -391,7 +395,7 @@ fn cmd_inspect(input: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::too_many_arguments)]
 fn cmd_verify_read(
     input: &PathBuf,
-    band: BandId,
+    band: BandKey,
     mode: ReadMode,
     strip_rows: usize,
     memory_limit_mb: usize,
@@ -399,13 +403,10 @@ fn cmd_verify_read(
     repeat: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let ds = HsdDataset::from_dir(input)?;
-    let segs = ds.band(band)?;
-    let hdr = segs.first_header().clone();
-    let width = segs.width();
-    let height = segs.height();
-    let calib = Calibrator::from_header(&hdr, CalibMode::Nominal)?;
-    let lut = calib.build_lut();
+    let ds: Arc<dyn SatelliteDataset> = Scene::open(input)?.dataset_arc();
+    let meta = ds.band_meta(&band)?.clone();
+    let width = meta.area.width();
+    let height = meta.area.height();
 
     let budget_bytes = memory_limit_mb.saturating_mul(1024 * 1024);
     let store_mode = match mode {
@@ -425,6 +426,8 @@ fn cmd_verify_read(
     };
 
     let store = BandStore::new(ds, store_mode);
+    let band_src = store.open_band(&band)?;
+    let lut = band_src.build_calibrator(CalibMode::Nominal, satrs_core::CalibrationTarget::Physical)?;
     let passes = if repeat && !matches!(mode, ReadMode::Streaming) {
         2
     } else {
@@ -452,7 +455,7 @@ fn cmd_verify_read(
         let tp = Instant::now();
         match mode {
             ReadMode::Streaming => {
-                let mut stream = store.stream_rows(band, strip_rows)?;
+                let mut stream = store.stream_rows(&band, strip_rows)?;
                 while let Some(strip) = stream.next_strip()? {
                     let n = strip.counts.len();
                     phys_buf.resize(n, 0.0);
@@ -474,7 +477,7 @@ fn cmd_verify_read(
                     let rows = (height - y).min(strip_rows);
                     let n = width * rows;
                     raw_buf.resize(n, 0);
-                    store.read_row_range(band, y, rows, &mut raw_buf[..n])?;
+                    store.read_row_range(&band, y, rows, &mut raw_buf[..n])?;
                     phys_buf.resize(n, 0.0);
                     lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
                     accumulate_stats(
@@ -500,10 +503,10 @@ fn cmd_verify_read(
             "Pass {} ({:?}): band={} dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
             pass + 1,
             mode,
-            band.code(),
+            band,
             width,
             height,
-            band.quantity().unit(),
+            meta.quantity.unit(),
             total_pixels,
             valid_pixels,
             nan_pixels,
@@ -596,27 +599,26 @@ fn resolve_target_area_for_resolution(
 
 fn cmd_verify_geo(
     input: &PathBuf,
-    band: BandId,
+    band: BandKey,
     proj: Option<String>,
     extent: Option<String>,
     bbox: Option<String>,
     size: Option<String>,
     method: CliResampleMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ds = HsdDataset::from_dir(input)?;
-    let segs = ds.band(band)?;
-    segs.ensure_complete()?;
-    let hdr = segs.first_header().clone();
+    let ds: Arc<dyn SatelliteDataset> = Scene::open(input)?.dataset_arc();
+    ds.ensure_band_complete(&band)?;
+    let meta = ds.band_meta(&band)?.clone();
 
     println!("=== Native GEOS AreaDefinitions ===");
-    for b in [BandId::B01, BandId::B03, BandId::B13, band] {
-        if let Ok(s) = ds.band(b) {
-            if s.is_complete() {
-                let area = AreaDefinition::from_band_segments(s)?;
+    for b in ds.available_bands() {
+        if let Ok(m) = ds.band_meta(&b) {
+            if ds.ensure_band_complete(&b).is_ok() {
+                let area = &m.area;
                 let e = area.extent();
                 println!(
-                    "  {:<4} {:>5}x{:<5} extent=[{:.3}, {:.3}, {:.3}, {:.3}] px=({:.3}, {:.3}) m",
-                    b.code(),
+                    "  {:<8} {:>5}x{:<5} extent=[{:.3}, {:.3}, {:.3}, {:.3}] px=({:.3}, {:.3}) m",
+                    b.as_str(),
                     area.width(),
                     area.height(),
                     e[0],
@@ -630,8 +632,12 @@ fn cmd_verify_geo(
         }
     }
 
-    let geos = GeosProjection::from_header(&hdr)?;
-    let native_area = AreaDefinition::from_band_segments(segs)?;
+    let native_area = meta.area.clone();
+    let geos = native_area
+        .projection()
+        .as_geos()
+        .ok_or("expected GEOS native projection")?
+        .clone();
     let w = native_area.width();
     let h = native_area.height();
 
@@ -649,11 +655,13 @@ fn cmd_verify_geo(
     }
     println!();
     println!(
-        "=== GEOS Sanity Check ===\n  Space mask at (0,0): {corner_none} | Max round-trip err: {max_px_err:.3e} px"
+        "=== GEOS Sanity Check (sweep={}) ===\n  Space mask at (0,0): {corner_none} | Max round-trip err: {max_px_err:.3e} px",
+        geos.sweep().as_char()
     );
 
+    let sat = ds.satellite_position();
     let cities = [
-        ("Sub-satellite", hdr.proj.sub_lon, 0.0),
+        ("Sub-satellite", sat.lon_deg, 0.0),
         ("Tokyo", 139.69, 35.69),
         ("Beijing", 116.40, 39.90),
         ("Sydney", 151.21, -33.87),
@@ -670,12 +678,12 @@ fn cmd_verify_geo(
     }
 
     // Compare coarse-grid vs exact per-pixel angles on interior & limb 512x512 tiles.
-    let sun = solar_position_from_mjd(hdr.basic.observation_start_time_mjd);
-    let sat = SatellitePosition::from_hsd_header(&hdr);
+    let mjd = ds.obs_time_midpoint_mjd();
+    let sun = solar_position_from_mjd(mjd);
     println!();
     println!(
         "=== Observation Angles (UTC {}) ===",
-        mjd_to_utc_string(hdr.basic.observation_start_time_mjd)
+        mjd_to_utc_string(mjd)
     );
     println!(
         "  sub_solar_lon={:.3} deg | decl={:.3} deg | sat_lon={:.3} deg",
@@ -724,13 +732,14 @@ fn cmd_verify_geo(
         bbox.as_deref(),
         size.as_deref(),
         None,
-        band.nominal_resolution_m(),
+        meta.nominal_resolution_m,
     )? {
         Some(area) => area,
         None => {
-            if let Ok(b01) = ds.band(BandId::B01) {
-                if b01.is_complete() {
-                    AreaDefinition::from_band_segments(b01)?
+            let b01 = BandKey::new("B01");
+            if let Ok(m) = ds.band_meta(&b01) {
+                if ds.ensure_band_complete(&b01).is_ok() {
+                    m.area.clone()
                 } else {
                     native_area.clone()
                 }
@@ -746,7 +755,7 @@ fn cmd_verify_geo(
     };
 
     let store = BandStore::new(ds, BandStoreMode::Auto);
-    let resampler = BandResampler::new(&store, band, CalibMode::Nominal)?;
+    let resampler = BandResampler::new(&store, &band, CalibMode::Nominal)?;
     let strategy = resampler.strategy_for(&target_area);
 
     println!();
@@ -798,15 +807,18 @@ fn cmd_verify_geo(
     };
     println!(
         "  total={total_pixels} valid={valid_pixels} nan={nan_pixels} min={min_val:.4} max={max_val:.4} mean={mean:.4} {} | elapsed={:.2?} | stats={:?}",
-        band.quantity().unit(),
+        meta.quantity.unit(),
         tp.elapsed(),
         store.stats()
     );
     Ok(())
 }
 
-fn cmd_list_composites(recipe: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut reg = RecipeRegistry::builtin()?;
+fn cmd_list_composites(
+    sensor: SensorKind,
+    recipe: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reg = RecipeRegistry::builtin_for(sensor)?;
     if let Some(path) = recipe {
         reg.load_file(&path)?;
     }
@@ -816,11 +828,16 @@ fn cmd_list_composites(recipe: Option<PathBuf>) -> Result<(), Box<dyn std::error
     );
     println!("{}", "-".repeat(102));
     for comp in reg.list() {
-        let bands: Vec<&str> = comp.required_bands().iter().map(|b| b.code()).collect();
+        let req = comp.required_bands();
+        let bands: Vec<&str> = req.iter().map(BandKey::as_str).collect();
+        let res_str = comp
+            .default_native_resolution_m()
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "auto".to_string());
         println!(
             "{:<26} {:>7}  {:<28}  {}",
             comp.name,
-            comp.default_native_resolution_m(),
+            res_str,
             bands.join(","),
             comp.description
         );
@@ -897,7 +914,7 @@ fn cmd_render(
         (None, None) => BandStoreMode::Auto,
     };
 
-    let mut scene = Scene::from_hsd_dir(input)?.with_band_store(store_mode);
+    let mut scene = Scene::open(input)?.with_band_store(store_mode);
     if let Some(dir) = lut_dir {
         scene = scene.with_lut_dir(dir);
     }
@@ -919,8 +936,10 @@ fn cmd_render(
 
     let mut requests: Vec<CompositeRequest> = Vec::with_capacity(names.len());
     for (idx, name) in names.iter().enumerate() {
-        let resolved_recipe = scene.registry().resolve(name)?;
-        let default_res = resolved_recipe.default_native_resolution_m();
+        let resolved_recipe = scene
+            .registry()
+            .resolve_for_dataset(name, scene.dataset())?;
+        let default_res = resolved_recipe.default_native_resolution_m_for(scene.dataset());
         let req_area = resolve_target_area_for_resolution(
             proj.as_deref(),
             extent.as_deref(),
@@ -996,7 +1015,7 @@ fn cmd_render(
             "analytic"
         } else if scene
             .registry()
-            .resolve(&r.composite)
+            .resolve_for_dataset(&r.composite, scene.dataset())
             .map(|c| !c.rayleigh_bands().is_empty())
             .unwrap_or(false)
         {

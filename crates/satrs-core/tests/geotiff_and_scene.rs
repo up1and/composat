@@ -238,6 +238,42 @@ fn test_geotiff_tiled_stripped_compressions_and_geokeys_roundtrip() {
         }
     }
 
+    // Verify GeoTIFF tags for a sweep=x GEOS projection embed `+sweep=x`.
+    let goes_geos = GeosProjection::from_fixed_grid(
+        -75.2,
+        42_164.16,
+        6_378.137,
+        6_356.752_314_14,
+        -0.151_844,
+        0.151_844,
+        56.0e-6,
+        56.0e-6,
+        satrs_core::SweepAxis::X,
+    )
+    .unwrap();
+    let goes_area = AreaDefinition::from_geos_grid("goes_test", goes_geos, 32, 32, 0).unwrap();
+    let goes_path = tmp.path().join("goes_sweep_x.tif");
+    let goes_data = make_pattern_bytes(32, 32, 4);
+    write_pattern_geotiff(
+        &goes_path,
+        &goes_area,
+        &goes_data,
+        GeoTiffOptions {
+            layout: TiffLayout::Stripped { rows_per_strip: 16 },
+            compression: Compression::Deflate,
+            format: PixelFormat::Rgba8,
+            bigtiff: BigTiffMode::Never,
+            bigtiff_threshold_bytes: u64::MAX,
+        },
+    );
+    let mut dec = Decoder::new(File::open(&goes_path).unwrap()).unwrap();
+    let t_gap = Tag::from_u16(TAG_GEO_ASCII_PARAMS).unwrap();
+    let ascii = dec.get_tag_ascii_string(t_gap).unwrap();
+    assert!(
+        ascii.contains("+sweep=x"),
+        "expected +sweep=x in GeoAsciiParamsTag, got: {ascii}"
+    );
+
     // Verify Zstd compression tag (50000) and byte-for-byte decode via mzstd.
     let zstd_path = tmp.path().join("zstd_stripped.tif");
     let zstd_area = &areas[0].1;
@@ -694,9 +730,14 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
-    let b13_hdr = scene.dataset().band(satrs_core::BandId::B13).unwrap().first_header().clone();
-    let b13_cal = satrs_core::Calibrator::from_header(&b13_hdr, satrs_core::CalibMode::Nominal).unwrap();
-    let expected_bt_b13 = b13_cal.calibrate_pixel_exact(1000);
+    let b13_key = satrs_core::BandKey::from(satrs_core::BandId::B13);
+    let b13_src = satrs_core::BandStore::new(scene.dataset_arc(), satrs_core::BandStoreMode::Auto)
+        .open_band(&b13_key)
+        .unwrap();
+    let b13_lut = b13_src
+        .build_calibrator(satrs_core::CalibMode::Nominal, satrs_core::CalibrationTarget::Physical)
+        .unwrap();
+    let expected_bt_b13 = b13_lut.calibrate_pixel(1000);
 
     // Tiled Float32 for B07,B13
     let requests = vec![
@@ -815,10 +856,12 @@ fn test_scene_render_many_per_request_target_areas() {
     write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
-    let b13_segs = scene.dataset().band(satrs_core::BandId::B13).unwrap();
-    let native_b13 = AreaDefinition::from_band_segments(b13_segs).unwrap();
-    let geos: Arc<dyn satrs_core::Projection> =
-        Arc::new(GeosProjection::from_header(b13_segs.first_header()).unwrap());
+    let b13_meta = scene
+        .dataset()
+        .band_meta(&satrs_core::BandKey::from(satrs_core::BandId::B13))
+        .unwrap();
+    let native_b13 = b13_meta.area.clone();
+    let geos = native_b13.projection_arc();
     let ext = native_b13.extent();
     let area_hi = AreaDefinition::new(
         "hi",

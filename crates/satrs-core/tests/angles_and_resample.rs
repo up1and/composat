@@ -8,9 +8,9 @@ use satrs_core::reader::hsd::header::{
 };
 use satrs_core::{
     compute_tile_angles, detect_strategy, pixel_angles, relative_azimuth_deg, satellite_angles,
-    solar_angles, solar_position_from_mjd, AreaDefinition, BandId, BandResampler, BandStore,
-    BandStoreMode, CalibMode, GeosProjection, HsdDataset, ResampleMethod, ResampleScratch,
-    ResampleStrategy, SatellitePosition, SolarPosition, TileCoordMap, TileRect,
+    solar_angles, solar_position_from_mjd, AreaDefinition, BandId, BandKey, BandResampler,
+    BandStore, BandStoreMode, CalibMode, GeosProjection, HsdDataset, ResampleMethod,
+    ResampleScratch, ResampleStrategy, SatellitePosition, SolarPosition, TileCoordMap, TileRect,
     DEFAULT_ANGLE_COARSE_STEP,
 };
 use tempfile::TempDir;
@@ -309,11 +309,13 @@ fn test_native_multires_resample_parity_and_nan_safety() {
     write_synth_geos_band(tmp.path(), "B05_2KM.DAT", 5, sw as u16, sw as u16, cfac_s, coff_s, &src_px);
     write_synth_geos_band(tmp.path(), "B01_1KM.DAT", 1, dw as u16, dw as u16, cfac_d, coff_d, &dst_px);
 
-    let ds = HsdDataset::from_dir(tmp.path()).unwrap();
+    let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
     let store = BandStore::new(ds, BandStoreMode::Auto);
 
-    let coarse = BandResampler::new(&store, BandId::B05, CalibMode::Nominal).unwrap();
-    let fine = BandResampler::new(&store, BandId::B01, CalibMode::Nominal).unwrap();
+    let b05 = BandKey::from(BandId::B05);
+    let b01 = BandKey::from(BandId::B01);
+    let coarse = BandResampler::new(&store, &b05, CalibMode::Nominal).unwrap();
+    let fine = BandResampler::new(&store, &b01, CalibMode::Nominal).unwrap();
 
     assert_eq!(
         detect_strategy(coarse.src_area(), coarse.src_area()),
@@ -436,10 +438,12 @@ fn test_cross_projection_resample_4326_and_lcc_minimal_io() {
     write_synth_geos_band(tmp.path(), "B01.DAT", 1, dim as u16, dim as u16, cfac, coff, &px_b1);
     write_synth_geos_band(tmp.path(), "B02.DAT", 2, dim as u16, dim as u16, cfac, coff, &px_b2);
 
-    let ds = HsdDataset::from_dir(tmp.path()).unwrap();
+    let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
     let store = BandStore::new(ds, BandStoreMode::Auto);
-    let r1 = BandResampler::new(&store, BandId::B01, CalibMode::Nominal).unwrap();
-    let r2 = BandResampler::new(&store, BandId::B02, CalibMode::Nominal).unwrap();
+    let b01 = BandKey::from(BandId::B01);
+    let b02 = BandKey::from(BandId::B02);
+    let r1 = BandResampler::new(&store, &b01, CalibMode::Nominal).unwrap();
+    let r2 = BandResampler::new(&store, &b02, CalibMode::Nominal).unwrap();
 
     // Resample to East Asia EPSG:4326 and reuse TileCoordMap across B01 & B02.
     let area_4326 =

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crate::error::{Result, SatrsError};
 use crate::geo::geos::GeosProjection;
 use crate::geo::projection::{CrsDescriptor, Proj4Projection, Projection};
-use crate::reader::hsd::BandSegments;
 
 /// Raster grid definition describing projection, extent, and raster shape.
 ///
@@ -122,15 +121,15 @@ impl AreaDefinition {
         Self::new(name, Arc::new(proj), width, height, extent)
     }
 
-    /// Derive the exact native GEOS `AreaDefinition` for a discovered HSD band.
-    pub fn from_band_segments(segs: &BandSegments) -> Result<Self> {
-        let hdr = segs.first_header();
-        let geos = GeosProjection::from_header(hdr)?;
-        let first_line_0 = (hdr.segment.first_line_no as usize).saturating_sub(1);
-        let width = segs.width();
-        let height = segs.height();
+    /// Build a sensor-agnostic native GEOS `AreaDefinition` from a `GeosProjection`.
+    pub fn from_geos_grid(
+        name: impl Into<String>,
+        geos: GeosProjection,
+        width: usize,
+        height: usize,
+        first_line_0: usize,
+    ) -> Result<Self> {
         let extent = geos.band_extent(width, height, first_line_0);
-        let name = format!("himawari_geos_{width}x{height}");
         Self::new(name, Arc::new(geos), width, height, extent)
     }
 

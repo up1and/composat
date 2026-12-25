@@ -1,10 +1,22 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::band::BandId;
+use crate::band::{BandId, BandKey, BandMeta, SensorKind};
 use crate::error::{Result, SatrsError};
+use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition};
 use crate::reader::hsd::header::{is_bzip2_file, read_hsd_header_from_path, HsdHeader};
+use crate::reader::hsd::source::HsdBandSource;
+use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
+use crate::store::BandStoreContext;
+
+impl AreaDefinition {
+    /// Derive the exact native GEOS `AreaDefinition` for a discovered HSD band.
+    pub fn from_band_segments(segs: &BandSegments) -> Result<Self> {
+        segs.area_definition()
+    }
+}
 
 /// A single discovered HSD segment file with its parsed header.
 #[derive(Clone, Debug)]
@@ -28,7 +40,7 @@ pub struct BandSegments {
 impl BandSegments {
     fn from_segments(band: BandId, mut segments: Vec<HsdSegmentFile>) -> Result<Self> {
         if segments.is_empty() {
-            return Err(SatrsError::BandNotFound(band));
+            return Err(SatrsError::BandNotFound(BandKey::from(band)));
         }
 
         segments.sort_by_key(|s| s.header.segment.segment_seq_no);
@@ -160,10 +172,19 @@ impl BandSegments {
         &self.segments
     }
 
+    /// Derive the exact native GEOS `AreaDefinition` for this band.
+    pub fn area_definition(&self) -> Result<AreaDefinition> {
+        let hdr = self.first_header();
+        let geos = GeosProjection::from_header(hdr)?;
+        let first_line_0 = (hdr.segment.first_line_no as usize).saturating_sub(1);
+        let name = format!("himawari_geos_{}x{}", self.width, self.height);
+        AreaDefinition::from_geos_grid(name, geos, self.width, self.height, first_line_0)
+    }
+
     pub fn ensure_complete(&self) -> Result<()> {
         if !self.is_complete() {
             return Err(SatrsError::IncompleteSegments {
-                band: self.band,
+                band: BandKey::from(self.band),
                 found: self.segments.len(),
                 expected: self.expected_segments,
                 missing: self.missing_segments.clone(),
@@ -177,6 +198,10 @@ impl BandSegments {
 #[derive(Clone, Debug)]
 pub struct HsdDataset {
     bands: BTreeMap<BandId, BandSegments>,
+    metas: BTreeMap<BandKey, BandMeta>,
+    platform: String,
+    obs_time_midpoint_mjd: f64,
+    satellite_position: SatellitePosition,
 }
 
 impl HsdDataset {
@@ -214,11 +239,60 @@ impl HsdDataset {
         }
 
         let mut bands = BTreeMap::new();
+        let mut metas = BTreeMap::new();
         for (band, segs) in grouped {
-            bands.insert(band, BandSegments::from_segments(band, segs)?);
+            let bs = BandSegments::from_segments(band, segs)?;
+            let area = bs.area_definition()?;
+            let key = BandKey::from(band);
+            let meta = BandMeta {
+                key: key.clone(),
+                area,
+                central_wavelength_um: bs.first_header().calib.central_wavelength_um,
+                nominal_resolution_m: band.nominal_resolution_m(),
+                quantity: band.quantity(),
+            };
+            metas.insert(key, meta);
+            bands.insert(band, bs);
         }
 
-        Ok(Self { bands })
+        let (platform, obs_time_midpoint_mjd, satellite_position) =
+            if let Some(hdr) = bands.values().next().map(|b| b.first_header()) {
+                let start = hdr.basic.observation_start_time_mjd;
+                let end = hdr.basic.observation_end_time_mjd;
+                let midpoint = if end > start {
+                    0.5 * (start + end)
+                } else {
+                    start
+                };
+                let sat = SatellitePosition {
+                    lon_deg: hdr.proj.sub_lon,
+                    lat_deg: 0.0,
+                    r_s_km: hdr.proj.distance_from_earth_center,
+                    r_eq_km: hdr.proj.earth_equatorial_radius,
+                    r_pol_km: hdr.proj.earth_polar_radius,
+                };
+                (hdr.basic.satellite_name.clone(), midpoint, sat)
+            } else {
+                (
+                    "Himawari".to_string(),
+                    0.0,
+                    SatellitePosition {
+                        lon_deg: 140.7,
+                        lat_deg: 0.0,
+                        r_s_km: 42164.0,
+                        r_eq_km: 6378.137,
+                        r_pol_km: 6356.7523,
+                    },
+                )
+            };
+
+        Ok(Self {
+            bands,
+            metas,
+            platform,
+            obs_time_midpoint_mjd,
+            satellite_position,
+        })
     }
 
     #[inline]
@@ -228,7 +302,9 @@ impl HsdDataset {
 
     #[inline]
     pub fn band(&self, band: BandId) -> Result<&BandSegments> {
-        self.bands.get(&band).ok_or(SatrsError::BandNotFound(band))
+        self.bands
+            .get(&band)
+            .ok_or_else(|| SatrsError::BandNotFound(BandKey::from(band)))
     }
 
     #[inline]
@@ -240,6 +316,75 @@ impl HsdDataset {
     pub fn first_header(&self) -> Option<&HsdHeader> {
         self.bands.values().next().map(|b| b.first_header())
     }
+}
+
+impl SatelliteDataset for HsdDataset {
+    #[inline]
+    fn sensor(&self) -> SensorKind {
+        SensorKind::Ahi
+    }
+
+    #[inline]
+    fn platform(&self) -> &str {
+        &self.platform
+    }
+
+    #[inline]
+    fn obs_time_midpoint_mjd(&self) -> f64 {
+        self.obs_time_midpoint_mjd
+    }
+
+    #[inline]
+    fn satellite_position(&self) -> SatellitePosition {
+        self.satellite_position
+    }
+
+    fn available_bands(&self) -> Vec<BandKey> {
+        self.metas.keys().cloned().collect()
+    }
+
+    fn band_meta(&self, band: &BandKey) -> Result<&BandMeta> {
+        self.metas
+            .get(band)
+            .ok_or_else(|| SatrsError::BandNotFound(band.clone()))
+    }
+
+    fn ensure_band_complete(&self, band: &BandKey) -> Result<()> {
+        let id = band
+            .as_str()
+            .parse::<BandId>()
+            .map_err(|_| SatrsError::BandNotFound(band.clone()))?;
+        self.band(id)?.ensure_complete()
+    }
+
+    #[inline]
+    fn access_pattern(&self) -> BandAccessPattern {
+        BandAccessPattern::SequentialSegments
+    }
+
+    fn open_band(
+        &self,
+        band: &BandKey,
+        store_ctx: &BandStoreContext,
+    ) -> Result<Arc<dyn BandSource>> {
+        let meta = self.band_meta(band)?.clone();
+        let id = band
+            .as_str()
+            .parse::<BandId>()
+            .map_err(|_| SatrsError::BandNotFound(band.clone()))?;
+        let segs = self.band(id)?.clone();
+        Ok(Arc::new(HsdBandSource::new(meta, segs, store_ctx)))
+    }
+}
+
+/// Quick check whether a directory contains candidate HSD `.DAT` / `.DAT.bz2` files.
+pub fn is_hsd_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| e.path().is_file() && is_hsd_candidate_path(&e.path()))
 }
 
 fn is_hsd_candidate_path(path: &Path) -> bool {

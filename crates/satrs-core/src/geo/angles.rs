@@ -1,7 +1,6 @@
 use crate::geo::area::AreaDefinition;
 use crate::geo::geos::GeosProjection;
 use crate::geo::projection::wrap_lon_180;
-use crate::reader::hsd::HsdHeader;
 use crate::resample::TileRect;
 
 /// Default coarse-grid stride (pixels) for per-tile observation angle interpolation.
@@ -26,17 +25,6 @@ pub struct SatellitePosition {
 }
 
 impl SatellitePosition {
-    /// Construct nominal satellite geometry from HSD Block #3 projection parameters.
-    pub fn from_hsd_header(hdr: &HsdHeader) -> Self {
-        Self {
-            lon_deg: hdr.proj.sub_lon,
-            lat_deg: 0.0,
-            r_s_km: hdr.proj.distance_from_earth_center,
-            r_eq_km: hdr.proj.earth_equatorial_radius,
-            r_pol_km: hdr.proj.earth_polar_radius,
-        }
-    }
-
     pub fn from_geos(geos: &GeosProjection) -> Self {
         Self {
             lon_deg: geos.sub_lon_deg(),

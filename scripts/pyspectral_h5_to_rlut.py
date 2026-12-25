@@ -262,7 +262,10 @@ def main() -> int:
     sunz_sec, satz_sec, azi = extract_lut_axes(ray)
     print(f"Using native HDF5 axes from {ray.reflectance_lut_filename} ({args.aerosol_type})")
 
-    bands = [b.strip().upper() for b in args.bands.split(",") if b.strip()]
+    if args.sensor.lower() in ("ahi", "abi"):
+        bands = [b.strip().upper() for b in args.bands.split(",") if b.strip()]
+    else:
+        bands = [b.strip() for b in args.bands.split(",") if b.strip()]
     rng = np.random.default_rng(42)
 
     for band in bands:

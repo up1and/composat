@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
-use crate::band::BandId;
+use crate::band::{BandId, BandKey, BandMeta, CalibrationTarget, PhysicalQuantity, SensorKind};
 use crate::enhancer::{
     ChannelStretch, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, RgbEnhancement,
 };
@@ -14,27 +14,27 @@ use crate::modifier::{
     NirReflectanceConfig, RayleighConfig, SunZenithConfig, SunZenithReducerConfig,
     DEFAULT_ATMOSPHERE,
 };
-use crate::reader::hsd::CalibrationTarget;
+use crate::reader::SatelliteDataset;
 
 pub const BUILTIN_ENHANCEMENTS_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/ahi_enhancements.toml"));
-pub const BUILTIN_COMPOSITES_TOML: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/enhancements.toml"));
+pub const BUILTIN_AHI_COMPOSITES_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/ahi_composites.toml"));
 
-/// Parsed arithmetic channel expression over calibrated AHI bands.
+/// Parsed arithmetic channel expression over calibrated satellite bands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChannelExpr {
     /// Single band value.
-    Band(BandId),
+    Band(BandKey),
     /// Difference `a - b`.
-    Difference(BandId, BandId),
+    Difference(BandKey, BandKey),
     /// General weighted linear combination `sum(weight * band)`.
-    Linear(Vec<(f32, BandId)>),
+    Linear(Vec<(f32, BandKey)>),
     /// Daytime solar reflective component (%) of a 3.7–3.9 um NIR band.
     NirReflectance {
-        nir_band: BandId,
-        thermal_band: BandId,
-        co2_band: Option<BandId>,
+        nir_band: BandKey,
+        thermal_band: BandKey,
+        co2_band: Option<BandKey>,
         config: NirReflectanceConfig,
     },
 }
@@ -50,7 +50,7 @@ impl ChannelExpr {
 
         // Tokenize signed additive terms split by '+' or '-'.
         let bytes = s.as_bytes();
-        let mut terms: Vec<(f32, BandId)> = Vec::new();
+        let mut terms: Vec<(f32, BandKey)> = Vec::new();
         let mut pos = 0usize;
         let mut next_sign = 1.0f32;
         let mut expect_term = true;
@@ -124,12 +124,12 @@ impl ChannelExpr {
                         "non-finite weight in expression '{input}'"
                     )));
                 }
-                let b = BandId::from_str(rhs.trim()).map_err(|e| {
+                let b = BandKey::parse_ident(rhs.trim()).map_err(|e| {
                     SatrsError::Recipe(format!("invalid band in expression '{input}': {e}"))
                 })?;
                 (next_sign * w, b)
             } else {
-                let b = BandId::from_str(raw_term).map_err(|e| {
+                let b = BandKey::parse_ident(raw_term).map_err(|e| {
                     SatrsError::Recipe(format!("invalid band in expression '{input}': {e}"))
                 })?;
                 (next_sign, b)
@@ -146,30 +146,30 @@ impl ChannelExpr {
         }
 
         match terms.as_slice() {
-            [(w, b)] if (*w - 1.0).abs() <= f32::EPSILON => Ok(Self::Band(*b)),
+            [(w, b)] if (*w - 1.0).abs() <= f32::EPSILON => Ok(Self::Band(b.clone())),
             [(w1, b1), (w2, b2)]
                 if (*w1 - 1.0).abs() <= f32::EPSILON && (*w2 + 1.0).abs() <= f32::EPSILON =>
             {
-                Ok(Self::Difference(*b1, *b2))
+                Ok(Self::Difference(b1.clone(), b2.clone()))
             }
             _ => Ok(Self::Linear(terms)),
         }
     }
 
     /// Return deduplicated list of bands referenced by this expression.
-    pub fn required_bands(&self) -> Vec<BandId> {
+    pub fn required_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
         match self {
             Self::Band(b) => {
-                set.insert(*b);
+                set.insert(b.clone());
             }
             Self::Difference(a, b) => {
-                set.insert(*a);
-                set.insert(*b);
+                set.insert(a.clone());
+                set.insert(b.clone());
             }
             Self::Linear(terms) => {
-                for &(_, b) in terms {
-                    set.insert(b);
+                for (_, b) in terms {
+                    set.insert(b.clone());
                 }
             }
             Self::NirReflectance {
@@ -178,10 +178,10 @@ impl ChannelExpr {
                 co2_band,
                 ..
             } => {
-                set.insert(*nir_band);
-                set.insert(*thermal_band);
+                set.insert(nir_band.clone());
+                set.insert(thermal_band.clone());
                 if let Some(co2) = co2_band {
-                    set.insert(*co2);
+                    set.insert(co2.clone());
                 }
             }
         }
@@ -213,37 +213,46 @@ pub enum ModifierKind {
 /// Single band + modifier chain inside a `true_color` composite.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrueColorBandSpec {
-    pub band: BandId,
+    pub band: BandKey,
     pub modifiers: Vec<ModifierKind>,
 }
 
-/// Green channel specification for `true_color` (`Single`, `HybridGreen`, or `NdviHybridGreen`).
+/// Green channel specification for `true_color` (`Single`, `HybridGreen`, `NdviHybridGreen`, or `SyntheticGreen`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrueColorGreenSpec {
     Single(TrueColorBandSpec),
     HybridGreen {
-        base: BandId,
-        nir: BandId,
+        base: BandKey,
+        nir: BandKey,
         fraction: f32,
         modifiers: Vec<ModifierKind>,
     },
     NdviHybridGreen {
-        base: BandId,
-        red: BandId,
-        nir: BandId,
+        base: BandKey,
+        red: BandKey,
+        nir: BandKey,
         ndvi_min: f32,
         ndvi_max: f32,
         limits: [f32; 2],
         strength: f32,
         modifiers: Vec<ModifierKind>,
     },
+    /// Three-band synthetic green for sensors without a native ~0.51 um green band (ABI, AGRI).
+    /// `weights` are ordered `[w_red, w_nir, w_blue]`.
+    SyntheticGreen {
+        red: BandKey,
+        blue: BandKey,
+        nir: BandKey,
+        weights: [f32; 3],
+        modifiers: Vec<ModifierKind>,
+    },
 }
 
-/// Configuration for optional 500 m `RatioSharpenedRGB` spatial sharpening.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Configuration for optional high-resolution `RatioSharpenedRGB` spatial sharpening.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SharpenSpec {
     pub enabled: bool,
-    pub high_res_band: BandId,
+    pub high_res_band: BandKey,
     pub max_ratio: f32,
     pub min_ratio: f32,
     pub min_low_res_refl: f32,
@@ -252,8 +261,8 @@ pub struct SharpenSpec {
 impl Default for SharpenSpec {
     fn default() -> Self {
         Self {
-            enabled: true,
-            high_res_band: BandId::B03,
+            enabled: false,
+            high_res_band: BandKey::new(""),
             max_ratio: 1.5,
             min_ratio: 0.0,
             min_low_res_refl: 1e-3,
@@ -289,7 +298,7 @@ pub struct NightIrAlphaSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeoColorNightSpec {
     pub low_btd: ChannelExpr,
-    pub window_band: BandId,
+    pub window_band: BandKey,
     pub low_range: [f32; 2],
     pub low_gamma: f32,
     pub low_min_bt_k: f32,
@@ -311,7 +320,7 @@ pub enum NightLayerSpec {
 }
 
 impl NightLayerSpec {
-    pub fn required_bands(&self) -> Vec<BandId> {
+    pub fn required_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
         match self {
             Self::NightIrAlpha(spec) => {
@@ -325,7 +334,7 @@ impl NightLayerSpec {
                 for b in spec.low_btd.required_bands() {
                     set.insert(b);
                 }
-                set.insert(spec.window_band);
+                set.insert(spec.window_band.clone());
             }
         }
         set.into_iter().collect()
@@ -377,6 +386,43 @@ impl CompositeRecipe {
         matches!(self.kind, CompositeKind::SingleBand { .. })
     }
 
+    /// Build a single-band recipe for any discovered satellite band using its `BandMeta`.
+    pub fn for_band_meta(meta: &BandMeta) -> Self {
+        let (min, max) = match meta.quantity {
+            PhysicalQuantity::ReflectancePercent => (0.0, 100.0),
+            PhysicalQuantity::Radiance => (0.0, 100.0),
+            PhysicalQuantity::BrightnessTemperatureK => {
+                let wl = meta.central_wavelength_um;
+                if (3.0..5.0).contains(&wl) {
+                    (330.0, 200.0)
+                } else if (5.5..6.6).contains(&wl) {
+                    (260.0, 195.0)
+                } else if (6.6..7.1).contains(&wl) {
+                    (275.0, 200.0)
+                } else if (7.1..8.0).contains(&wl) {
+                    (285.0, 205.0)
+                } else if (9.0..10.0).contains(&wl) || wl >= 12.8 {
+                    (290.0, 195.0)
+                } else {
+                    (320.0, 190.0)
+                }
+            }
+        };
+        Self {
+            name: meta.key.as_str().to_string(),
+            description: format!("Single-band {} ({})", meta.key, meta.quantity),
+            native_resolution_m: Some(meta.nominal_resolution_m),
+            calibration: CalibrationTarget::Physical,
+            kind: CompositeKind::SingleBand {
+                channel: ChannelSpec {
+                    expr: ChannelExpr::Band(meta.key.clone()),
+                    modifiers: Vec::new(),
+                    stretch: ChannelStretch::new(min, max, 1.0),
+                },
+            },
+        }
+    }
+
     /// Build a single-band recipe for a raw calibrated AHI band (`B01..B16`).
     ///
     /// Default stretch bounds apply to `gray8`/`rgba8`/`rgb8` output; `float32` ignores stretch
@@ -396,6 +442,7 @@ impl CompositeRecipe {
             BandId::B12 | BandId::B16 => (290.0, 195.0),
             BandId::B11 | BandId::B13 | BandId::B14 | BandId::B15 => (320.0, 190.0),
         };
+        let key = BandKey::from(band);
         Self {
             name: band.code().to_string(),
             description: format!("Single-band AHI {} ({})", band.code(), band.quantity()),
@@ -403,7 +450,7 @@ impl CompositeRecipe {
             calibration: CalibrationTarget::Physical,
             kind: CompositeKind::SingleBand {
                 channel: ChannelSpec {
-                    expr: ChannelExpr::Band(band),
+                    expr: ChannelExpr::Band(key),
                     modifiers: Vec::new(),
                     stretch: ChannelStretch::new(min, max, 1.0),
                 },
@@ -412,27 +459,32 @@ impl CompositeRecipe {
     }
 
     /// Sorted, deduplicated list of all input bands required by this composite.
-    pub fn required_bands(&self) -> Vec<BandId> {
+    pub fn required_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
-        fn insert_tc_bands(spec: &TrueColorSpec, set: &mut BTreeSet<BandId>) {
-            set.insert(spec.red.band);
+        fn insert_tc_bands(spec: &TrueColorSpec, set: &mut BTreeSet<BandKey>) {
+            set.insert(spec.red.band.clone());
             match &spec.green {
                 TrueColorGreenSpec::Single(ch) => {
-                    set.insert(ch.band);
+                    set.insert(ch.band.clone());
                 }
                 TrueColorGreenSpec::HybridGreen { base, nir, .. } => {
-                    set.insert(*base);
-                    set.insert(*nir);
+                    set.insert(base.clone());
+                    set.insert(nir.clone());
                 }
                 TrueColorGreenSpec::NdviHybridGreen { base, red, nir, .. } => {
-                    set.insert(*base);
-                    set.insert(*red);
-                    set.insert(*nir);
+                    set.insert(base.clone());
+                    set.insert(red.clone());
+                    set.insert(nir.clone());
+                }
+                TrueColorGreenSpec::SyntheticGreen { red, blue, nir, .. } => {
+                    set.insert(red.clone());
+                    set.insert(blue.clone());
+                    set.insert(nir.clone());
                 }
             }
-            set.insert(spec.blue.band);
+            set.insert(spec.blue.band.clone());
             if spec.sharpen.enabled {
-                set.insert(spec.sharpen.high_res_band);
+                set.insert(spec.sharpen.high_res_band.clone());
             }
         }
         match &self.kind {
@@ -466,6 +518,24 @@ impl CompositeRecipe {
         set.into_iter().collect()
     }
 
+    /// Return the 3.7–3.9 um NIR band referenced by a `NirReflectance` channel expression, if any.
+    pub fn nir_reflectance_band(&self) -> Option<&BandKey> {
+        fn find_in_expr(expr: &ChannelExpr) -> Option<&BandKey> {
+            match expr {
+                ChannelExpr::NirReflectance { nir_band, .. } => Some(nir_band),
+                _ => None,
+            }
+        }
+        match &self.kind {
+            CompositeKind::RgbDiff { red, green, blue } => find_in_expr(&red.expr)
+                .or_else(|| find_in_expr(&green.expr))
+                .or_else(|| find_in_expr(&blue.expr)),
+            CompositeKind::SingleBand { channel } => find_in_expr(&channel.expr),
+            CompositeKind::ColorizedBand { expr, .. } => find_in_expr(expr),
+            CompositeKind::TrueColor(_) | CompositeKind::DayNight(_) => None,
+        }
+    }
+
     /// Calibration target (`Physical` by default, `Radiance` for e.g. `fire_temperature`).
     pub fn calibration_target(&self) -> CalibrationTarget {
         self.calibration
@@ -489,7 +559,8 @@ impl CompositeRecipe {
                     || match &spec.green {
                         TrueColorGreenSpec::Single(ch) => !ch.modifiers.is_empty(),
                         TrueColorGreenSpec::HybridGreen { modifiers, .. }
-                        | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } => {
+                        | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
+                        | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => {
                             !modifiers.is_empty()
                         }
                     }
@@ -504,7 +575,7 @@ impl CompositeRecipe {
     }
 
     /// Sorted, deduplicated list of bands requiring Rayleigh scattering correction.
-    pub fn rayleigh_bands(&self) -> Vec<BandId> {
+    pub fn rayleigh_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
         let tc = match &self.kind {
             CompositeKind::TrueColor(spec) => Some(spec),
@@ -513,19 +584,19 @@ impl CompositeRecipe {
         };
         if let Some(spec) = tc {
             if spec.red.modifiers.contains(&ModifierKind::RayleighCorrected) {
-                set.insert(spec.red.band);
+                set.insert(spec.red.band.clone());
             }
             match &spec.green {
                 TrueColorGreenSpec::Single(ch) => {
                     if ch.modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(ch.band);
+                        set.insert(ch.band.clone());
                     }
                 }
                 TrueColorGreenSpec::HybridGreen {
                     base, modifiers, ..
                 } => {
                     if modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(*base);
+                        set.insert(base.clone());
                     }
                 }
                 TrueColorGreenSpec::NdviHybridGreen {
@@ -535,13 +606,25 @@ impl CompositeRecipe {
                     ..
                 } => {
                     if modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(*base);
-                        set.insert(*red);
+                        set.insert(base.clone());
+                        set.insert(red.clone());
+                    }
+                }
+                TrueColorGreenSpec::SyntheticGreen {
+                    red,
+                    blue,
+                    modifiers,
+                    ..
+                } => {
+                    // Rayleigh applies to red and blue only, never to the NIR band.
+                    if modifiers.contains(&ModifierKind::RayleighCorrected) {
+                        set.insert(red.clone());
+                        set.insert(blue.clone());
                     }
                 }
             }
             if spec.blue.modifiers.contains(&ModifierKind::RayleighCorrected) {
-                set.insert(spec.blue.band);
+                set.insert(spec.blue.band.clone());
             }
         }
         set.into_iter().collect()
@@ -565,18 +648,35 @@ impl CompositeRecipe {
         }
     }
 
-    /// Resolve the default native output resolution in meters when no target area is specified.
-    /// Uses explicit `native_resolution_m` if set, otherwise the finest (minimum) nominal
-    /// resolution among `required_bands()`.
-    pub fn default_native_resolution_m(&self) -> u32 {
+    /// Resolve the default native output resolution in meters using metadata from `dataset`.
+    pub fn default_native_resolution_m_for(&self, dataset: &dyn SatelliteDataset) -> u32 {
         if let Some(res) = self.native_resolution_m {
             return res;
         }
         self.required_bands()
-            .into_iter()
-            .map(BandId::nominal_resolution_m)
+            .iter()
+            .filter_map(|b| dataset.band_meta(b).ok().map(|m| m.nominal_resolution_m))
             .min()
             .unwrap_or(2000)
+    }
+
+    /// Resolve the default native output resolution when no dataset is attached:
+    /// returns explicit `native_resolution_m` if set, or infers AHI resolution when all
+    /// required bands are AHI `BandId` codes.
+    pub fn default_native_resolution_m(&self) -> Option<u32> {
+        if let Some(res) = self.native_resolution_m {
+            return Some(res);
+        }
+        let bands = self.required_bands();
+        if bands.is_empty() {
+            return None;
+        }
+        let mut min_res = u32::MAX;
+        for b in &bands {
+            let id = BandId::from_str(b.as_str()).ok()?;
+            min_res = min_res.min(id.nominal_resolution_m());
+        }
+        Some(min_res)
     }
 }
 
@@ -686,9 +786,11 @@ struct RawChannelSpec {
     kind: Option<String>,
     base: Option<String>,
     red: Option<String>,
+    blue: Option<String>,
     nir: Option<String>,
     thermal: Option<String>,
     co2: Option<String>,
+    weights: Option<[f32; 3]>,
     sunz_threshold: Option<f32>,
     masking_limit: Option<f32>,
     fraction: Option<f32>,
@@ -730,19 +832,51 @@ fn validate_stretch(label: &str, stretch: ChannelStretch) -> Result<ChannelStret
 }
 
 /// Registry holding built-in and user-supplied composite recipes and enhancement presets.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RecipeRegistry {
+    sensor: SensorKind,
     enhancements: BTreeMap<String, ChannelStretch>,
     composites: BTreeMap<String, CompositeRecipe>,
 }
 
+impl Default for RecipeRegistry {
+    fn default() -> Self {
+        Self {
+            sensor: SensorKind::Ahi,
+            enhancements: BTreeMap::new(),
+            composites: BTreeMap::new(),
+        }
+    }
+}
+
 impl RecipeRegistry {
+    /// Load built-in enhancements and sensor-specific composite recipes.
+    pub fn builtin_for(sensor: SensorKind) -> Result<Self> {
+        let mut reg = Self {
+            sensor,
+            enhancements: BTreeMap::new(),
+            composites: BTreeMap::new(),
+        };
+        reg.load_toml_str(BUILTIN_ENHANCEMENTS_TOML)?;
+        match sensor {
+            SensorKind::Ahi => {
+                reg.load_toml_str(BUILTIN_AHI_COMPOSITES_TOML)?;
+            }
+            SensorKind::Abi | SensorKind::Fci | SensorKind::Agri => {
+                // Sensor-specific composite TOMLs will be added alongside each reader.
+            }
+        }
+        Ok(reg)
+    }
+
     /// Load the embedded default Himawari AHI enhancements and meteorological RGB recipes.
     pub fn builtin() -> Result<Self> {
-        let mut reg = Self::default();
-        reg.load_toml_str(BUILTIN_ENHANCEMENTS_TOML)?;
-        reg.load_toml_str(BUILTIN_COMPOSITES_TOML)?;
-        Ok(reg)
+        Self::builtin_for(SensorKind::Ahi)
+    }
+
+    #[inline]
+    pub fn sensor(&self) -> SensorKind {
+        self.sensor
     }
 
     /// Merge enhancements and composites from a TOML string (overriding matching names).
@@ -875,8 +1009,8 @@ impl RecipeRegistry {
         comp_name: &str,
         raw: &RawCompositeSpec,
     ) -> Result<TrueColorSpec> {
-        let parse_band = |label: &str, s: &str| -> Result<BandId> {
-            BandId::from_str(s.trim()).map_err(|e| {
+        let parse_band = |label: &str, s: &str| -> Result<BandKey> {
+            BandKey::parse_ident(s.trim()).map_err(|e| {
                 SatrsError::Recipe(format!("{label}: invalid band '{s}': {e}"))
             })
         };
@@ -995,9 +1129,37 @@ impl RecipeRegistry {
                     modifiers,
                 }
             }
+            Some("synthetic_green") => {
+                let red_str = raw_g.red.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: synthetic_green requires 'red' band"))
+                })?;
+                let nir_str = raw_g.nir.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: synthetic_green requires 'nir' band"))
+                })?;
+                let blue_str = raw_g.blue.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: synthetic_green requires 'blue' band"))
+                })?;
+                let red_b = parse_band(&g_label, red_str)?;
+                let nir = parse_band(&g_label, nir_str)?;
+                let blue_b = parse_band(&g_label, blue_str)?;
+                let weights = raw_g.weights.unwrap_or([0.45, 0.10, 0.45]);
+                if !weights.iter().all(|w| w.is_finite()) {
+                    return Err(SatrsError::Recipe(format!(
+                        "{g_label}: synthetic_green weights must be finite (got {weights:?})"
+                    )));
+                }
+                let modifiers = parse_mods(&g_label, raw_g.modifiers.as_deref())?;
+                TrueColorGreenSpec::SyntheticGreen {
+                    red: red_b,
+                    blue: blue_b,
+                    nir,
+                    weights,
+                    modifiers,
+                }
+            }
             Some(other) => {
                 return Err(SatrsError::Recipe(format!(
-                    "{g_label}: unsupported green channel kind '{other}' (expected 'hybrid_green' or 'ndvi_hybrid_green')"
+                    "{g_label}: unsupported green channel kind '{other}' (expected 'hybrid_green', 'ndvi_hybrid_green', or 'synthetic_green')"
                 )));
             }
             None => TrueColorGreenSpec::Single(parse_single_tc("green", Some(raw_g))?),
@@ -1056,7 +1218,7 @@ impl RecipeRegistry {
             Some(s) => {
                 let high_res_band = match s.high_res_band.as_deref() {
                     Some(b) => parse_band(&format!("composite '{comp_name}.sharpen'"), b)?,
-                    None => red.band,
+                    None => red.band.clone(),
                 };
                 let max_ratio = s.max_ratio.unwrap_or(1.5);
                 let min_ratio = s.min_ratio.unwrap_or(0.0);
@@ -1085,7 +1247,7 @@ impl RecipeRegistry {
             }
             None => SharpenSpec {
                 enabled: false,
-                high_res_band: red.band,
+                high_res_band: red.band.clone(),
                 ..SharpenSpec::default()
             },
         };
@@ -1197,12 +1359,16 @@ impl RecipeRegistry {
                 })
             }
             "geo_color_night" => {
-                let btd_str = raw_night.low_btd.as_deref().unwrap_or("B13 - B07");
+                let btd_str = raw_night.low_btd.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{n_label}: geo_color_night requires 'low_btd'"))
+                })?;
                 let low_btd = ChannelExpr::parse(btd_str).map_err(|e| {
                     SatrsError::Recipe(format!("{n_label}.low_btd: {e}"))
                 })?;
-                let win_str = raw_night.window_band.as_deref().unwrap_or("B13");
-                let window_band = BandId::from_str(win_str.trim()).map_err(|e| {
+                let win_str = raw_night.window_band.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{n_label}: geo_color_night requires 'window_band'"))
+                })?;
+                let window_band = BandKey::parse_ident(win_str.trim()).map_err(|e| {
                     SatrsError::Recipe(format!("{n_label}.window_band: invalid band '{win_str}': {e}"))
                 })?;
                 let low_range = raw_night.low_range.unwrap_or([0.0, 4.0]);
@@ -1316,14 +1482,14 @@ impl RecipeRegistry {
                             "{label}: nir_reflectance requires 'thermal' band"
                         ))
                     })?;
-                    let nir_band = BandId::from_str(nir_s.trim()).map_err(|e| {
+                    let nir_band = BandKey::parse_ident(nir_s.trim()).map_err(|e| {
                         SatrsError::Recipe(format!("{label}: invalid nir band '{nir_s}': {e}"))
                     })?;
-                    let thermal_band = BandId::from_str(th_s.trim()).map_err(|e| {
+                    let thermal_band = BandKey::parse_ident(th_s.trim()).map_err(|e| {
                         SatrsError::Recipe(format!("{label}: invalid thermal band '{th_s}': {e}"))
                     })?;
                     let co2_band = match raw.co2.as_deref() {
-                        Some(s) => Some(BandId::from_str(s.trim()).map_err(|e| {
+                        Some(s) => Some(BandKey::parse_ident(s.trim()).map_err(|e| {
                             SatrsError::Recipe(format!("{label}: invalid co2 band '{s}': {e}"))
                         })?),
                         None => None,
@@ -1437,16 +1603,38 @@ impl RecipeRegistry {
             .ok_or_else(|| SatrsError::CompositeNotFound(name.to_string()))
     }
 
-    /// Resolve a registered composite by name, or fall back to a single-band recipe when `name`
-    /// is an AHI band code (`B01`..`B16`, case-insensitive). Registered recipes take precedence.
-    pub fn resolve(&self, name: &str) -> Result<CompositeRecipe> {
+    /// Resolve a registered composite by name, or fall back to a single-band recipe matching
+    /// any available band in `dataset` (case-insensitive). Registered recipes take precedence.
+    pub fn resolve_for_dataset(
+        &self,
+        name: &str,
+        dataset: &dyn SatelliteDataset,
+    ) -> Result<CompositeRecipe> {
         if let Some(recipe) = self.composites.get(name) {
             return Ok(recipe.clone());
         }
         let trimmed = name.trim();
-        if trimmed.starts_with('B') || trimmed.starts_with('b') {
-            if let Ok(band) = BandId::from_str(trimmed) {
-                return Ok(CompositeRecipe::for_band(band));
+        for key in dataset.available_bands() {
+            if key.as_str().eq_ignore_ascii_case(trimmed) {
+                let meta = dataset.band_meta(&key)?;
+                return Ok(CompositeRecipe::for_band_meta(meta));
+            }
+        }
+        Err(SatrsError::CompositeNotFound(name.to_string()))
+    }
+
+    /// Resolve a registered composite by name, or fall back to a single-band AHI recipe when
+    /// `self.sensor == SensorKind::Ahi` and `name` is an AHI band code (`B01`..`B16`).
+    pub fn resolve(&self, name: &str) -> Result<CompositeRecipe> {
+        if let Some(recipe) = self.composites.get(name) {
+            return Ok(recipe.clone());
+        }
+        if self.sensor == SensorKind::Ahi {
+            let trimmed = name.trim();
+            if trimmed.starts_with('B') || trimmed.starts_with('b') {
+                if let Ok(band) = BandId::from_str(trimmed) {
+                    return Ok(CompositeRecipe::for_band(band));
+                }
             }
         }
         Err(SatrsError::CompositeNotFound(name.to_string()))

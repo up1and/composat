@@ -12,7 +12,10 @@ pub mod scheduler;
 pub mod store;
 pub mod writer;
 
-pub use band::{BandId, ByteOrder, PhysicalQuantity};
+pub use band::{
+    BandId, BandKey, BandMeta, ByteOrder, CalibMode, CalibrationLut, CalibrationTarget,
+    PhysicalQuantity, SensorKind,
+};
 pub use compositor::{
     eval_channel_expr, evaluate_composite_tile, evaluate_composite_tile_with_context, BandTileMap,
     CompositeContext, CompositeScratch, NightBackground,
@@ -28,7 +31,7 @@ pub use geo::{
     compute_tile_angles, fill_tile_angles, pixel_angles, project_lonlat_bbox, relative_azimuth_deg,
     satellite_angles, solar_angles, solar_position_from_mjd, wrap_lon_180, AreaDefinition,
     CrsDescriptor, GeosProjection, PixelAngles, Proj4Projection, Projection, SatellitePosition,
-    SolarPosition, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
+    SolarPosition, SweepAxis, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
 pub use modifier::{
     analytic_rayleigh_optical_depth, cloud_attenuation_weight, crc32_ieee,
@@ -40,11 +43,12 @@ pub use modifier::{
     RLUT_FLAG_HAS_CRC32, RLUT_MAGIC, RLUT_VERSION,
 };
 pub use reader::hsd::{
-    mjd_to_utc_string, parse_hsd_header, read_hsd_header_from_path, BandCalibrationHeader,
-    BandSegments, BasicInfo, CalibMode, CalibrationInfo, CalibrationLut, CalibrationTarget,
-    Calibrator, DataInfo, HsdDataset, HsdHeader, HsdSegmentFile, IrCalibration, NavigationInfo,
-    ProjectionInfo, SegmentInfo, VnirCalibration,
+    is_hsd_dir, mjd_to_utc_string, parse_hsd_header, read_hsd_header_from_path,
+    BandCalibrationHeader, BandSegments, BasicInfo, CalibrationInfo, Calibrator, DataInfo,
+    HsdBandSource, HsdDataset, HsdHeader, HsdSegmentFile, HsdStripStream, IrCalibration,
+    NavigationInfo, ProjectionInfo, SegmentInfo, VnirCalibration,
 };
+pub use reader::{BandAccessPattern, BandSource, RowStripStream, SatelliteDataset, StripRef};
 pub use recipe::{
     ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, DayNightSpec, GeoColorNightSpec,
     ModifierKind, NightIrAlphaSpec, NightLayerSpec, RecipeRegistry, SharpenSpec, TrueColorBandSpec,
@@ -57,8 +61,8 @@ pub use resample::{
 pub use scene::{CompositeRequest, RenderOptions, RenderReport, Scene};
 pub use scheduler::{target_pixel_size_m, RenderStats, ScheduleOptions, TileScheduler};
 pub use store::{
-    BandStore, BandStoreMode, BandStripStream, StoreStats, StripRef, CACHE_BLOCK_ROWS,
-    DEFAULT_LRU_BUDGET_BYTES,
+    AtomicStoreStats, BandStore, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
+    StoreStats, CACHE_BLOCK_ROWS, DEFAULT_LRU_BUDGET_BYTES,
 };
 pub use writer::{
     BigTiffMode, Compression, GeoTiffMetadata, GeoTiffOptions, GeoTiffWriter, ImageWriter,

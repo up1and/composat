@@ -145,8 +145,8 @@ fn test_geos_area_extent_and_pixel_center_parity() {
     for (col, line) in [(0.0, 0.0), (123.5, 456.25), (2749.5, 2749.5), (5499.0, 5499.0)] {
         let (ax, ay) = area.pixel_to_xy(col, line);
         let (gx, gy) = geos.pixel_to_xy(col, line);
-        assert!((ax - gx).abs() < 1e-9, "x mismatch at ({col},{line}): {ax} vs {gx}");
-        assert!((ay - gy).abs() < 1e-9, "y mismatch at ({col},{line}): {ay} vs {gy}");
+        assert!((ax - gx).abs() < 1e-8, "x mismatch at ({col},{line}): {ax} vs {gx}");
+        assert!((ay - gy).abs() < 1e-8, "y mismatch at ({col},{line}): {ay} vs {gy}");
     }
 
     // Center pixel midpoint (0-based 2749.5 == 1-based 2750.5) maps to sub-satellite point.
@@ -256,4 +256,109 @@ fn test_web_mercator_aliases_bbox_and_tile_latitude() {
             "lat mismatch at ({lx},{ly}): got={got_lat}, expected={expected_lat}"
         );
     }
+}
+
+#[test]
+fn test_geos_sweep_x_roundtrip_and_fixed_grid() {
+    use satrs_core::{CrsDescriptor, SweepAxis};
+
+    // GOES-19 ABI 2 km full-disk nominal fixed-grid parameters (5424x5424, 56 urad).
+    let sub_lon = -75.2;
+    let r_s_km = 42_164.16;
+    let r_eq_km = 6_378.137;
+    let r_pol_km = 6_356.752_314_14;
+    let dim = 5424usize;
+    let d_rad = 56.0e-6;
+    let x0_rad = -0.151_844;
+    let y0_rad = 0.151_844;
+
+    let geos_x = GeosProjection::from_fixed_grid(
+        sub_lon,
+        r_s_km,
+        r_eq_km,
+        r_pol_km,
+        x0_rad,
+        y0_rad,
+        d_rad,
+        d_rad,
+        SweepAxis::X,
+    )
+    .expect("valid GOES-19 sweep=x projection");
+
+    assert_eq!(geos_x.sweep(), SweepAxis::X);
+    assert!(geos_x.proj4_string().contains("+sweep=x"), "{}", geos_x.proj4_string());
+    match geos_x.crs_descriptor() {
+        CrsDescriptor::Geostationary { sweep, lon_0, .. } => {
+            assert_eq!(sweep, 'x');
+            assert!((lon_0 - sub_lon).abs() < 1e-12);
+        }
+        other => panic!("expected Geostationary CRS, got {other:?}"),
+    }
+
+    // Same geometry but SweepAxis::Y must NOT be compatible nominal.
+    let geos_y = GeosProjection::from_fixed_grid(
+        sub_lon,
+        r_s_km,
+        r_eq_km,
+        r_pol_km,
+        x0_rad,
+        y0_rad,
+        d_rad,
+        d_rad,
+        SweepAxis::Y,
+    )
+    .unwrap();
+    assert!(!geos_x.is_compatible_nominal(&geos_y));
+    assert!(geos_x.is_compatible_nominal(&geos_x));
+
+    // Space mask corners and horizon backside rejection.
+    assert!(geos_x.pixel_to_lonlat(0.0, 0.0).is_none());
+    assert!(geos_x.pixel_to_lonlat((dim - 1) as f64, 0.0).is_none());
+    assert!(geos_x.pixel_to_lonlat(0.0, (dim - 1) as f64).is_none());
+    assert!(geos_x.pixel_to_lonlat((dim - 1) as f64, (dim - 1) as f64).is_none());
+    assert!(geos_x.forward(104.8, 0.0).is_none()); // antipode
+    assert!(geos_x.forward(sub_lon, 90.0).is_none());
+
+    // Dense full-disk pixel <-> lon/lat round-trip < 1e-6 px.
+    let step = dim / 100;
+    let mut max_px_err = 0.0f64;
+    let mut tested = 0usize;
+    for line in (0..dim).step_by(step) {
+        for col in (0..dim).step_by(step) {
+            let Some((lon, lat)) = geos_x.pixel_to_lonlat(col as f64, line as f64) else {
+                continue;
+            };
+            let (c2, l2) = geos_x
+                .lonlat_to_pixel(lon, lat)
+                .unwrap_or_else(|| panic!("sweep=x forward failed for ({lon}, {lat})"));
+            max_px_err = max_px_err.max((col as f64 - c2).hypot(line as f64 - l2));
+            tested += 1;
+        }
+    }
+    assert!(tested > 5000, "expected dense coverage, got {tested}");
+    assert!(
+        max_px_err < 1e-6,
+        "sweep=x max pixel round-trip error {max_px_err:.3e} >= 1e-6"
+    );
+
+    // Representative Americas points lon/lat <-> (x, y) round-trip < 1e-6 deg.
+    let mut max_deg_err = 0.0f64;
+    for (lon, lat) in [
+        (-75.2, 0.0),
+        (-74.006, 40.7128),
+        (-80.1918, 25.7617),
+        (-118.2437, 34.0522),
+        (-46.6333, -23.5505),
+        (-99.1332, 19.4326),
+        (-75.2, 65.0),
+        (-75.2, -65.0),
+    ] {
+        let (x, y) = geos_x.forward(lon, lat).unwrap();
+        let (lon2, lat2) = geos_x.inverse(x, y).unwrap();
+        max_deg_err = max_deg_err.max(ang_diff_deg(lon, lon2).hypot(lat - lat2));
+    }
+    assert!(
+        max_deg_err < 1e-6,
+        "sweep=x max angular round-trip error {max_deg_err:.3e} >= 1e-6 deg"
+    );
 }

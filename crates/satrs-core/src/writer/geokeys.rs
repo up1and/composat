@@ -132,11 +132,23 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
             kb.set_short(KEY_PROJECTED_CS_TYPE, PCS_WEB_MERCATOR);
             kb.set_short(KEY_PROJ_LINEAR_UNITS, LINEAR_METER);
         }
-        CrsDescriptor::Geostationary { lon_0, h, a, b, .. } => {
+        CrsDescriptor::Geostationary {
+            lon_0,
+            h,
+            a,
+            b,
+            sweep,
+        } => {
             let proj4 = area.projection().proj4_string();
+            let inv_f = if a > b {
+                a / (a - b)
+            } else {
+                298.257_223_563
+            };
             let pe_string = format!(
-                "ESRI PE String = PROJCS[\"Himawari_GEOS\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Geostationary_Satellite\"],PARAMETER[\"central_meridian\",{lon_0}],PARAMETER[\"satellite_height\",{h}],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],EXTENSION[\"PROJ4\",\"{proj4}\"]]"
+                "ESRI PE String = PROJCS[\"Geostationary_Satellite\",GEOGCS[\"Custom_GEOGCS\",DATUM[\"Custom_Datum\",SPHEROID[\"Custom_Spheroid\",{a},{inv_f}]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Geostationary_Satellite\"],PARAMETER[\"central_meridian\",{lon_0}],PARAMETER[\"satellite_height\",{h}],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],EXTENSION[\"PROJ4\",\"{proj4}\"]]"
             );
+            let _ = sweep; // Included in EXTENSION["PROJ4", "..."] via GeosProjection::proj4_string().
             kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
             kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
             kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, a);

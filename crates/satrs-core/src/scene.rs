@@ -2,13 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::band::BandId;
+use crate::band::{BandKey, CalibMode};
 use crate::compositor::NightBackground;
 use crate::enhancer::PixelFormat;
-use crate::error::Result;
+use crate::error::{Result, SatrsError};
 use crate::geo::AreaDefinition;
 use crate::modifier::{RayleighBandSet, RayleighMode};
-use crate::reader::hsd::{CalibMode, HsdDataset};
+use crate::reader::hsd::{is_hsd_dir, HsdDataset};
+use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
 use crate::scheduler::{RenderStats, ScheduleOptions, TileScheduler};
@@ -98,7 +99,7 @@ pub struct RenderReport {
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
 /// adaptive `BandStore` mode selection, and sequential multi-composite rendering.
 pub struct Scene {
-    dataset: HsdDataset,
+    dataset: Arc<dyn SatelliteDataset>,
     store_mode: BandStoreMode,
     lut_dir: Option<PathBuf>,
     night_background: Option<Arc<NightBackground>>,
@@ -106,13 +107,25 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Auto-detect satellite dataset format at `path` and construct a `Scene`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if p.is_dir() && is_hsd_dir(p) {
+            return Self::from_hsd_dir(p);
+        }
+        Err(SatrsError::Store(format!(
+            "unsupported or unrecognized satellite dataset path '{}'",
+            p.display()
+        )))
+    }
+
     pub fn from_hsd_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let dataset = HsdDataset::from_dir(dir)?;
+        let dataset = Arc::new(HsdDataset::from_dir(dir)?);
         Self::from_dataset(dataset)
     }
 
-    pub fn from_dataset(dataset: HsdDataset) -> Result<Self> {
-        let registry = RecipeRegistry::builtin()?;
+    pub fn from_dataset(dataset: Arc<dyn SatelliteDataset>) -> Result<Self> {
+        let registry = RecipeRegistry::builtin_for(dataset.sensor())?;
         Ok(Self {
             dataset,
             store_mode: BandStoreMode::Auto,
@@ -143,8 +156,13 @@ impl Scene {
     }
 
     #[inline]
-    pub fn dataset(&self) -> &HsdDataset {
-        &self.dataset
+    pub fn dataset(&self) -> &dyn SatelliteDataset {
+        self.dataset.as_ref()
+    }
+
+    #[inline]
+    pub fn dataset_arc(&self) -> Arc<dyn SatelliteDataset> {
+        Arc::clone(&self.dataset)
     }
 
     #[inline]
@@ -177,23 +195,26 @@ impl Scene {
         let mut resolved: Vec<(&CompositeRequest, CompositeRecipe, AreaDefinition)> =
             Vec::with_capacity(requests.len());
         for req in requests {
-            let recipe = self.registry.resolve(&req.composite)?;
+            let recipe = self
+                .registry
+                .resolve_for_dataset(&req.composite, self.dataset.as_ref())?;
             if options.format.is_single_band() && !recipe.is_single_band() {
-                return Err(crate::error::SatrsError::Recipe(format!(
+                return Err(SatrsError::Recipe(format!(
                     "composite '{}' is multi-band and cannot be rendered as {:?}",
                     req.composite, options.format
                 )));
             }
             let req_bands = recipe.required_bands();
             let mut wavelengths_um = Vec::with_capacity(req_bands.len());
-            for &band in &req_bands {
-                let segs = self.dataset.band(band)?;
-                segs.ensure_complete()?;
-                wavelengths_um.push((band, segs.first_header().calib.central_wavelength_um));
+            for band in &req_bands {
+                self.dataset.ensure_band_complete(band)?;
+                let meta = self.dataset.band_meta(band)?;
+                wavelengths_um.push((band.clone(), meta.central_wavelength_um));
             }
             let ray_bands = recipe.rayleigh_bands();
             if !ray_bands.is_empty() {
                 let _ = RayleighBandSet::load_for_bands(
+                    self.dataset.sensor(),
                     &ray_bands,
                     recipe.atmosphere(),
                     options.rayleigh_mode,
@@ -203,45 +224,50 @@ impl Scene {
             }
             let target_area = match req.target_area.as_ref().or(options.target_area.as_ref()) {
                 Some(area) => area.clone(),
-                None => self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
+                None => {
+                    self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?
+                }
             };
             resolved.push((req, recipe, target_area));
         }
 
-        // Resolve adaptive BandStoreMode.
+        // Resolve adaptive BandStoreMode based on dataset access pattern.
         let effective_mode = match &self.store_mode {
-            BandStoreMode::Auto => {
-                let can_stream = resolved.len() == 1
-                    && resolved[0].0.target_area.is_none()
-                    && options.target_area.is_none()
-                    && matches!(options.layout, TiffLayout::Stripped { .. })
-                    && {
-                        let (_, ref recipe, ref target_area) = resolved[0];
-                        recipe.required_bands().into_iter().all(|b| {
-                            self.dataset
-                                .band(b)
-                                .ok()
-                                .and_then(|s| AreaDefinition::from_band_segments(s).ok())
-                                .map(|src| {
-                                    detect_strategy(&src, target_area)
-                                        == ResampleStrategy::NativeDirect
-                                })
-                                .unwrap_or(false)
-                        })
-                    };
-                if can_stream {
-                    BandStoreMode::NativeStreaming
-                } else {
-                    BandStoreMode::SpillBacked {
-                        cache_dir: None,
-                        lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+            BandStoreMode::Auto => match self.dataset.access_pattern() {
+                BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
+                    lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                },
+                BandAccessPattern::SequentialSegments => {
+                    let can_stream = resolved.len() == 1
+                        && resolved[0].0.target_area.is_none()
+                        && options.target_area.is_none()
+                        && matches!(options.layout, TiffLayout::Stripped { .. })
+                        && {
+                            let (_, ref recipe, ref target_area) = resolved[0];
+                            recipe.required_bands().into_iter().all(|b| {
+                                self.dataset
+                                    .band_meta(&b)
+                                    .map(|m| {
+                                        detect_strategy(&m.area, target_area)
+                                            == ResampleStrategy::NativeDirect
+                                    })
+                                    .unwrap_or(false)
+                            })
+                        };
+                    if can_stream {
+                        BandStoreMode::NativeStreaming
+                    } else {
+                        BandStoreMode::SpillBacked {
+                            cache_dir: None,
+                            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                        }
                     }
                 }
-            }
+            },
             other => other.clone(),
         };
 
-        let store = BandStore::new(self.dataset.clone(), effective_mode);
+        let store = BandStore::new(Arc::clone(&self.dataset), effective_mode);
         let sched_opts = ScheduleOptions {
             layout: options.layout,
             resample_method: options.resample_method,
@@ -295,24 +321,30 @@ impl Scene {
     fn resolve_native_area(
         &self,
         recipe: &CompositeRecipe,
-        required_bands: &[BandId],
+        required_bands: &[BandKey],
         resolution_override_m: Option<u32>,
     ) -> Result<AreaDefinition> {
-        let target_res = resolution_override_m.unwrap_or_else(|| recipe.default_native_resolution_m());
+        let target_res = resolution_override_m
+            .unwrap_or_else(|| recipe.default_native_resolution_m_for(self.dataset.as_ref()));
         // Prefer a required band whose nominal resolution matches `target_res`.
-        if let Some(&b) = required_bands
-            .iter()
-            .find(|b| b.nominal_resolution_m() == target_res)
-        {
-            return AreaDefinition::from_band_segments(self.dataset.band(b)?);
+        for band in required_bands {
+            if let Ok(meta) = self.dataset.band_meta(band) {
+                if meta.nominal_resolution_m == target_res {
+                    return Ok(meta.area.clone());
+                }
+            }
         }
-        // Otherwise look for any band in the dataset at `target_res` (if complete).
-        for segs in self.dataset.bands().values() {
-            if segs.band().nominal_resolution_m() == target_res && segs.is_complete() {
-                return AreaDefinition::from_band_segments(segs);
+        // Otherwise look for any complete band in the dataset at `target_res`.
+        for band in self.dataset.available_bands() {
+            if let Ok(meta) = self.dataset.band_meta(&band) {
+                if meta.nominal_resolution_m == target_res
+                    && self.dataset.ensure_band_complete(&band).is_ok()
+                {
+                    return Ok(meta.area.clone());
+                }
             }
         }
         // Fallback: use the first required band.
-        AreaDefinition::from_band_segments(self.dataset.band(required_bands[0])?)
+        Ok(self.dataset.band_meta(&required_bands[0])?.area.clone())
     }
 }

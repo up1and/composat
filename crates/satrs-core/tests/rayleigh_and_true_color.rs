@@ -9,9 +9,9 @@ use satrs_core::reader::hsd::header::{
 };
 use satrs_core::{
     analytic_rayleigh_optical_depth, cira_stretch_pixel, cloud_attenuation_weight,
-    high_zenith_reduction, sunz_correct_pixel, BandId, CompositeKind, CompositeRequest,
+    high_zenith_reduction, sunz_correct_pixel, BandId, BandKey, CompositeKind, CompositeRequest,
     Compression, PiecewiseLinearStretch, PixelFormat, RayleighBandSet, RayleighConfig,
-    RayleighLut, RayleighMode, RecipeRegistry, RenderOptions, SatrsError, Scene,
+    RayleighLut, RayleighMode, RecipeRegistry, RenderOptions, SatrsError, Scene, SensorKind,
     SunZenithConfig, TiffLayout,
 };
 use tempfile::TempDir;
@@ -272,37 +272,44 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     let tau_r = analytic_rayleigh_optical_depth(0.6391);
     assert!(tau_b > tau_g && tau_g > tau_r && tau_r > 0.0);
 
+    let b01 = BandKey::from(BandId::B01);
+    let b02 = BandKey::from(BandId::B02);
+    let b03 = BandKey::from(BandId::B03);
+
     // Missing LUT must fail cleanly in LutRequired mode with actionable instructions.
     let empty_dir = TempDir::new().unwrap();
     let err = RayleighBandSet::load_for_bands(
-        &[BandId::B01, BandId::B02, BandId::B03],
+        SensorKind::Ahi,
+        &[b01.clone(), b02.clone(), b03.clone()],
         "nonexistent-atm-test",
         RayleighMode::LutRequired,
         Some(empty_dir.path()),
-        &[(BandId::B01, 0.4706), (BandId::B02, 0.5100), (BandId::B03, 0.6391)],
+        &[(b01.clone(), 0.4706), (b02.clone(), 0.5100), (b03.clone(), 0.6391)],
     )
     .expect_err("must fail when LUT missing");
     let msg = err.to_string();
     assert!(msg.contains("pyspectral_h5_to_rlut.py"), "msg={msg}");
+    assert!(msg.contains("--sensor ahi"), "msg={msg}");
     assert!(msg.contains("--rayleigh-fallback analytic"), "msg={msg}");
 
     // Analytic fallback succeeds.
     let fallback = RayleighBandSet::load_for_bands(
-        &[BandId::B01, BandId::B02, BandId::B03],
+        SensorKind::Ahi,
+        &[b01.clone(), b02.clone(), b03.clone()],
         "nonexistent-atm-test",
         RayleighMode::LutOrAnalytic,
         Some(empty_dir.path()),
-        &[(BandId::B01, 0.4706), (BandId::B02, 0.5100), (BandId::B03, 0.6391)],
+        &[(b01.clone(), 0.4706), (b02.clone(), 0.5100), (b03.clone(), 0.6391)],
     )
     .unwrap();
     assert!(fallback.used_analytic_fallback());
-    let rb = fallback.get(BandId::B01).unwrap().reflectance_pct(30.0, 20.0, 90.0);
-    let rr = fallback.get(BandId::B03).unwrap().reflectance_pct(30.0, 20.0, 90.0);
+    let rb = fallback.get(&b01).unwrap().reflectance_pct(30.0, 20.0, 90.0);
+    let rr = fallback.get(&b03).unwrap().reflectance_pct(30.0, 20.0, 90.0);
     assert!(rb > rr && rr > 0.0 && rb < 30.0);
 
     // Analytic fallback must also stay continuous across 90 deg.
-    let a_pre = fallback.get(BandId::B01).unwrap().reflectance_pct(89.9, 20.0, 90.0);
-    let a_post = fallback.get(BandId::B01).unwrap().reflectance_pct(90.1, 20.0, 90.0);
+    let a_pre = fallback.get(&b01).unwrap().reflectance_pct(89.9, 20.0, 90.0);
+    let a_post = fallback.get(&b01).unwrap().reflectance_pct(90.1, 20.0, 90.0);
     assert!((a_pre - a_post).abs() < 1e-4);
 }
 
@@ -334,11 +341,20 @@ fn test_cira_and_piecewise_linear_stretches() {
     let tc = reg.get("true_color").unwrap();
     assert_eq!(
         tc.required_bands(),
-        vec![BandId::B01, BandId::B02, BandId::B03, BandId::B04]
+        vec!["B01", "B02", "B03", "B04"]
+            .into_iter()
+            .map(BandKey::from)
+            .collect::<Vec<_>>()
     );
     assert!(tc.requires_angles());
     assert!(tc.sharpen_enabled());
-    assert_eq!(tc.rayleigh_bands(), vec![BandId::B01, BandId::B02, BandId::B03]);
+    assert_eq!(
+        tc.rayleigh_bands(),
+        vec!["B01", "B02", "B03"]
+            .into_iter()
+            .map(BandKey::from)
+            .collect::<Vec<_>>()
+    );
     assert!(matches!(tc.kind, CompositeKind::TrueColor(_)));
 
     reg.load_toml_str(
@@ -614,13 +630,13 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
     let b15 = [283.0f32, 283.0, 200.0, f32::NAN];
 
     let mut map = BandTileMap::new();
-    map.insert(BandId::B01, &b01);
-    map.insert(BandId::B02, &b02);
-    map.insert(BandId::B03, &b03);
-    map.insert(BandId::B04, &b04);
-    map.insert(BandId::B07, &b07);
-    map.insert(BandId::B13, &b13);
-    map.insert(BandId::B15, &b15);
+    map.insert(BandKey::from(BandId::B01), &b01);
+    map.insert(BandKey::from(BandId::B02), &b02);
+    map.insert(BandKey::from(BandId::B03), &b03);
+    map.insert(BandKey::from(BandId::B04), &b04);
+    map.insert(BandKey::from(BandId::B07), &b07);
+    map.insert(BandKey::from(BandId::B13), &b13);
+    map.insert(BandKey::from(BandId::B15), &b15);
 
     let angles = TileAngles {
         width: 4,
@@ -631,15 +647,19 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
         latitude: vec![20.0, 20.0, 20.0, f32::NAN],
     };
 
+    let b01_k = BandKey::from(BandId::B01);
+    let b02_k = BandKey::from(BandId::B02);
+    let b03_k = BandKey::from(BandId::B03);
     let ray = RayleighBandSet::load_for_bands(
-        &[BandId::B01, BandId::B02, BandId::B03],
+        SensorKind::Ahi,
+        &[b01_k.clone(), b02_k.clone(), b03_k.clone()],
         "us-standard",
         RayleighMode::LutOrAnalytic,
         None,
         &[
-            (BandId::B01, 0.4706),
-            (BandId::B02, 0.5100),
-            (BandId::B03, 0.6391),
+            (b01_k, 0.4706),
+            (b02_k, 0.5100),
+            (b03_k, 0.6391),
         ],
     )
     .unwrap();
@@ -739,4 +759,103 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
     // rad = 2.5, physical albedo % = 250.0.
     assert!((cal_rad.calibrate_pixel_exact(250) - 2.5).abs() < 1e-5);
     assert!((cal_phys.calibrate_pixel_exact(250) - 250.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_synthetic_green_recipe_and_compositor() {
+    use satrs_core::{
+        evaluate_composite_tile_with_context, quantize_unit_to_u8, BandTileMap, CompositeContext,
+        CompositeScratch, TileAngles,
+    };
+
+    let mut reg = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.true_color]
+type = "true_color"
+description = "GOES ABI synthetic green true color"
+atmosphere = "us-standard"
+red   = { band = "C02", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+green = { kind = "synthetic_green", red = "C02", nir = "C03", blue = "C01", weights = [0.45, 0.10, 0.45], modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+blue  = { band = "C01", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+sharpen = { enabled = false, high_res_band = "C02" }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+"#,
+    )
+    .unwrap();
+
+    let tc = reg.get("true_color").unwrap();
+    let c01 = BandKey::new("C01");
+    let c02 = BandKey::new("C02");
+    let c03 = BandKey::new("C03");
+    assert_eq!(tc.required_bands(), vec![c01.clone(), c02.clone(), c03.clone()]);
+    // NIR band C03 must NOT require Rayleigh LUT.
+    assert_eq!(tc.rayleigh_bands(), vec![c01.clone(), c02.clone()]);
+
+    // Write ABI-prefixed .rlut files and verify RayleighBandSet::load_for_bands(SensorKind::Abi, ...).
+    let tmp = TempDir::new().unwrap();
+    for (band, val) in [("C01", 4.0f32), ("C02", 2.0f32)] {
+        let lut = RayleighLut::new(
+            "us-standard",
+            "abi",
+            band,
+            0,
+            vec![1.0, 5.0],
+            vec![1.0, 5.0],
+            vec![0.0, 180.0],
+            vec![val; 8],
+        )
+        .unwrap();
+        lut.write_to_file(tmp.path().join(format!("abi_{band}_us-standard.rlut")))
+            .unwrap();
+    }
+    let ray = RayleighBandSet::load_for_bands(
+        SensorKind::Abi,
+        &[c01.clone(), c02.clone()],
+        "us-standard",
+        RayleighMode::LutRequired,
+        Some(tmp.path()),
+        &[(c01.clone(), 0.470), (c02.clone(), 0.640)],
+    )
+    .unwrap();
+    assert!(!ray.used_analytic_fallback());
+
+    // SunZ = 0 deg -> cos(sunz) = 1.0; R=20 (ray=2 -> 18), B=16 (ray=4 -> 12), NIR=50 (no ray -> 50).
+    // Synthetic green = 0.45 * 18 + 0.10 * 50 + 0.45 * 12 = 8.1 + 5.0 + 5.4 = 18.5.
+    let c01_px = [16.0f32];
+    let c02_px = [20.0f32];
+    let c03_px = [50.0f32];
+    let mut map = BandTileMap::new();
+    map.insert(c01, &c01_px);
+    map.insert(c02, &c02_px);
+    map.insert(c03, &c03_px);
+
+    let angles = TileAngles {
+        width: 1,
+        height: 1,
+        sun_zenith: vec![0.0],
+        sat_zenith: vec![0.0],
+        relative_azimuth: vec![0.0],
+        latitude: vec![0.0],
+    };
+    let ctx = CompositeContext {
+        tile_width: 1,
+        tile_height: 1,
+        angles: Some(&angles),
+        rayleigh: Some(&ray),
+        enable_sharpen: false,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.9,
+    };
+    let mut scratch = CompositeScratch::new();
+    let mut out = [0u8; 4];
+    evaluate_composite_tile_with_context(tc, &map, ctx, PixelFormat::Rgba8, &mut scratch, &mut out)
+        .unwrap();
+
+    assert_eq!(out[0], quantize_unit_to_u8(18.0 / 100.0));
+    assert_eq!(out[1], quantize_unit_to_u8(18.5 / 100.0));
+    assert_eq!(out[2], quantize_unit_to_u8(12.0 / 100.0));
+    assert_eq!(out[3], 255);
 }

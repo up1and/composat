@@ -1,9 +1,17 @@
 use satrs_core::{
     encode_colorized_tile, encode_rgb_tile, encode_single_band_tile, evaluate_composite_tile,
-    BandId, BandTileMap, CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind,
+    BandKey, BandTileMap, CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind,
     CompositeScratch, PixelFormat, RecipeRegistry, SatrsError,
 };
 use tempfile::TempDir;
+
+fn bk(s: &str) -> BandKey {
+    BandKey::new(s)
+}
+
+fn bks(items: &[&str]) -> Vec<BandKey> {
+    items.iter().map(|s| BandKey::new(s)).collect()
+}
 
 #[test]
 fn test_builtin_recipes_load_and_validate() {
@@ -48,16 +56,13 @@ fn test_builtin_recipes_load_and_validate() {
     }
 
     let fog = reg.get("fog").unwrap();
-    assert_eq!(
-        fog.required_bands(),
-        vec![BandId::B11, BandId::B13, BandId::B14, BandId::B15]
-    );
+    assert_eq!(fog.required_bands(), bks(&["B11", "B13", "B14", "B15"]));
     if let CompositeKind::RgbDiff { red, green, blue } = &fog.kind {
-        assert_eq!(red.expr, ChannelExpr::Difference(BandId::B15, BandId::B13));
+        assert_eq!(red.expr, ChannelExpr::Difference(bk("B15"), bk("B13")));
         assert_eq!((red.stretch.min, red.stretch.max), (-4.0, 2.0));
-        assert_eq!(green.expr, ChannelExpr::Difference(BandId::B14, BandId::B11));
+        assert_eq!(green.expr, ChannelExpr::Difference(bk("B14"), bk("B11")));
         assert_eq!((green.stretch.min, green.stretch.max), (0.0, 6.0));
-        assert_eq!(blue.expr, ChannelExpr::Band(BandId::B13));
+        assert_eq!(blue.expr, ChannelExpr::Band(bk("B13")));
         assert_eq!((blue.stretch.min, blue.stretch.max), (243.0, 283.0));
     } else {
         panic!("expected fog to be RgbDiff");
@@ -67,7 +72,7 @@ fn test_builtin_recipes_load_and_validate() {
     assert!(dm.requires_angles());
     assert_eq!(
         dm.required_bands(),
-        vec![BandId::B04, BandId::B07, BandId::B13, BandId::B14, BandId::B16]
+        bks(&["B04", "B07", "B13", "B14", "B16"])
     );
     if let CompositeKind::RgbDiff { green, blue, .. } = &dm.kind {
         assert!(matches!(green.expr, ChannelExpr::NirReflectance { .. }));
@@ -79,28 +84,16 @@ fn test_builtin_recipes_load_and_validate() {
 
     let fire = reg.get("fire_temperature").unwrap();
     assert_eq!(fire.calibration_target(), CalibrationTarget::Radiance);
-    assert_eq!(
-        fire.required_bands(),
-        vec![BandId::B05, BandId::B06, BandId::B07]
-    );
+    assert_eq!(fire.required_bands(), bks(&["B05", "B06", "B07"]));
 
     let cpd = reg.get("cloud_phase_distinction").unwrap();
-    assert_eq!(
-        cpd.required_bands(),
-        vec![BandId::B03, BandId::B05, BandId::B13]
-    );
+    assert_eq!(cpd.required_bands(), bks(&["B03", "B05", "B13"]));
 
     let ct = reg.get("cloudtop").unwrap();
-    assert_eq!(
-        ct.required_bands(),
-        vec![BandId::B07, BandId::B14, BandId::B15]
-    );
+    assert_eq!(ct.required_bands(), bks(&["B07", "B14", "B15"]));
 
     let swv = reg.get("simple_water_vapor").unwrap();
-    assert_eq!(
-        swv.required_bands(),
-        vec![BandId::B08, BandId::B10, BandId::B13]
-    );
+    assert_eq!(swv.required_bands(), bks(&["B08", "B10", "B13"]));
     if let CompositeKind::RgbDiff { red, green, blue } = &swv.kind {
         assert!((red.stretch.min - 278.96).abs() < 1e-4 && (red.stretch.max - 202.29).abs() < 1e-4);
         assert!((red.stretch.gamma - 10.0).abs() < 1e-5);
@@ -111,9 +104,9 @@ fn test_builtin_recipes_load_and_validate() {
     }
 
     let dwv = reg.get("differential_water_vapor").unwrap();
-    assert_eq!(dwv.required_bands(), vec![BandId::B08, BandId::B10]);
+    assert_eq!(dwv.required_bands(), bks(&["B08", "B10"]));
     if let CompositeKind::RgbDiff { red, green, blue } = &dwv.kind {
-        assert_eq!(red.expr, ChannelExpr::Difference(BandId::B10, BandId::B08));
+        assert_eq!(red.expr, ChannelExpr::Difference(bk("B10"), bk("B08")));
         assert_eq!((red.stretch.min, red.stretch.max), (30.0, -3.0));
         assert!((red.stretch.gamma - 3.5).abs() < 1e-5);
         assert!((green.stretch.gamma - 2.5).abs() < 1e-5);
@@ -126,7 +119,7 @@ fn test_builtin_recipes_load_and_validate() {
     assert!(snow.requires_angles());
     assert_eq!(
         snow.required_bands(),
-        vec![BandId::B04, BandId::B05, BandId::B07, BandId::B14, BandId::B16]
+        bks(&["B04", "B05", "B07", "B14", "B16"])
     );
     if let CompositeKind::RgbDiff { red, green, blue } = &snow.kind {
         assert!(matches!(blue.expr, ChannelExpr::NirReflectance { .. }));
@@ -138,31 +131,28 @@ fn test_builtin_recipes_load_and_validate() {
     }
 
     let cir = reg.get("colorized_ir_clouds").unwrap();
-    assert_eq!(cir.required_bands(), vec![BandId::B13]);
+    assert_eq!(cir.required_bands(), bks(&["B13"]));
     assert!(matches!(cir.kind, CompositeKind::ColorizedBand { .. }));
 
     let nat = reg.get("natural_color").unwrap();
-    assert_eq!(nat.required_bands(), vec![BandId::B03, BandId::B04, BandId::B05]);
+    assert_eq!(nat.required_bands(), bks(&["B03", "B04", "B05"]));
     assert!(nat.rayleigh_bands().is_empty());
     assert!(nat.sharpen_enabled());
 
     let tcn = reg.get("true_color_with_night_ir").unwrap();
     assert!(tcn.requires_angles() && tcn.uses_night_background());
-    assert_eq!(tcn.rayleigh_bands(), vec![BandId::B01, BandId::B02, BandId::B03]);
+    assert_eq!(tcn.rayleigh_bands(), bks(&["B01", "B02", "B03"]));
 
     let gc = reg.get("geo_color").unwrap();
     assert!(gc.requires_angles() && gc.uses_night_background());
-    assert_eq!(gc.rayleigh_bands(), vec![BandId::B01, BandId::B02, BandId::B03]);
+    assert_eq!(gc.rayleigh_bands(), bks(&["B01", "B02", "B03"]));
 
     let dust = reg.get("dust").unwrap();
-    assert_eq!(
-        dust.required_bands(),
-        vec![BandId::B11, BandId::B13, BandId::B15]
-    );
+    assert_eq!(dust.required_bands(), bks(&["B11", "B13", "B15"]));
     if let CompositeKind::RgbDiff { red, green, blue } = &dust.kind {
-        assert_eq!(red.expr, ChannelExpr::Difference(BandId::B15, BandId::B13));
-        assert_eq!(green.expr, ChannelExpr::Difference(BandId::B13, BandId::B11));
-        assert_eq!(blue.expr, ChannelExpr::Band(BandId::B13));
+        assert_eq!(red.expr, ChannelExpr::Difference(bk("B15"), bk("B13")));
+        assert_eq!(green.expr, ChannelExpr::Difference(bk("B13"), bk("B11")));
+        assert_eq!(blue.expr, ChannelExpr::Band(bk("B13")));
         assert!((green.stretch.gamma - 2.5).abs() < 1e-6);
     } else {
         panic!("expected dust to be RgbDiff");
@@ -178,17 +168,10 @@ fn test_builtin_recipes_load_and_validate() {
 
     let conv = reg.get("convection").unwrap();
     assert_eq!(conv.native_resolution_m, None);
-    assert_eq!(conv.default_native_resolution_m(), 500);
+    assert_eq!(conv.default_native_resolution_m(), Some(500));
     assert_eq!(
         conv.required_bands(),
-        vec![
-            BandId::B03,
-            BandId::B05,
-            BandId::B07,
-            BandId::B08,
-            BandId::B10,
-            BandId::B13
-        ]
+        bks(&["B03", "B05", "B07", "B08", "B10", "B13"])
     );
 
     // Built-in composites default to each composite's finest band resolution.
@@ -216,7 +199,7 @@ fn test_builtin_recipes_load_and_validate() {
         assert_eq!(comp.native_resolution_m, None, "{name} should not hardcode native_resolution_m");
         assert_eq!(
             comp.default_native_resolution_m(),
-            expected_res,
+            Some(expected_res),
             "{name} expected finest resolution {expected_res}"
         );
     }
@@ -249,7 +232,7 @@ blue  = { expr = "B01", min = 0.0, max = 100.0 }
     }
     let hybrid = reg.get("hybrid_test").unwrap();
     assert_eq!(hybrid.native_resolution_m, Some(2000));
-    assert_eq!(hybrid.default_native_resolution_m(), 2000);
+    assert_eq!(hybrid.default_native_resolution_m(), Some(2000));
     if let CompositeKind::RgbDiff { green, .. } = &hybrid.kind {
         assert!(matches!(green.expr, ChannelExpr::Linear(_)));
     }
@@ -272,14 +255,14 @@ composites:
     )
     .unwrap();
     reg.load_file(&yaml_path).unwrap();
-    assert_eq!(reg.get("ir_gray").unwrap().required_bands(), vec![BandId::B13]);
+    assert_eq!(reg.get("ir_gray").unwrap().required_bands(), bks(&["B13"]));
 
-    // Validation errors.
+    // Validation errors (syntactically invalid band identifiers and bad ranges/gammas/exprs).
     for bad_toml in [
         r#"
 [composites.bad_band]
 type = "single_band"
-channel = { expr = "B99", min = 0.0, max = 1.0 }
+channel = { expr = "123bad", min = 0.0, max = 1.0 }
 "#,
         r#"
 [composites.bad_range]
@@ -370,14 +353,14 @@ fn test_single_band_resolve_and_encode() {
     assert_eq!(reg.list().len(), 18);
 
     for (query, expected_band, expected_res) in [
-        ("B13", BandId::B13, 2000),
-        ("b07", BandId::B07, 2000),
-        ("B03", BandId::B03, 500),
+        ("B13", "B13", 2000),
+        ("b07", "B07", 2000),
+        ("B03", "B03", 500),
     ] {
         let recipe = reg.resolve(query).unwrap();
         assert!(recipe.is_single_band());
-        assert_eq!(recipe.required_bands(), vec![expected_band]);
-        assert_eq!(recipe.default_native_resolution_m(), expected_res);
+        assert_eq!(recipe.required_bands(), bks(&[expected_band]));
+        assert_eq!(recipe.default_native_resolution_m(), Some(expected_res));
         assert_eq!(recipe.calibration_target(), CalibrationTarget::Physical);
     }
     assert!(reg.resolve("nonexistent_band").is_err());
@@ -404,12 +387,35 @@ fn test_single_band_resolve_and_encode() {
     let dust = reg.get("dust").unwrap();
     let b = [280.0f32];
     let mut map = BandTileMap::new();
-    map.insert(BandId::B11, &b);
-    map.insert(BandId::B13, &b);
-    map.insert(BandId::B15, &b);
+    map.insert(bk("B11"), &b);
+    map.insert(bk("B13"), &b);
+    map.insert(bk("B15"), &b);
     let mut scratch = CompositeScratch::new();
     let mut out = vec![0u8; 4];
     let err = evaluate_composite_tile(dust, &map, PixelFormat::Float32, &mut scratch, &mut out)
         .expect_err("RGB composite must reject Float32");
     assert!(matches!(err, SatrsError::Recipe(_)));
+}
+
+#[test]
+fn test_unknown_band_rejected_at_dataset_boundary() {
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.uses_missing_band]
+type = "single_band"
+channel = { expr = "B99", min = 0.0, max = 1.0 }
+"#,
+    )
+    .unwrap();
+    let recipe = reg.get("uses_missing_band").unwrap();
+    assert_eq!(recipe.required_bands(), bks(&["B99"]));
+
+    // Evaluating against a BandTileMap without B99 fails cleanly with BandNotFound("B99").
+    let map = BandTileMap::new();
+    let mut scratch = CompositeScratch::new();
+    let mut out = vec![0u8; 4];
+    let err = evaluate_composite_tile(recipe, &map, PixelFormat::Rgba8, &mut scratch, &mut out)
+        .expect_err("missing band B99 must fail");
+    assert!(matches!(err, SatrsError::BandNotFound(ref k) if k == "B99"));
 }

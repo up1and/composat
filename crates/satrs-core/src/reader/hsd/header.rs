@@ -6,6 +6,29 @@ use bzip2::read::MultiBzDecoder;
 
 use crate::band::{BandId, ByteOrder};
 use crate::error::{Result, SatrsError};
+use crate::geo::{GeosProjection, SweepAxis};
+
+impl GeosProjection {
+    /// Construct a `GeosProjection` directly from JMA HSD Block #3 metadata (`+sweep=y`).
+    pub fn from_hsd_projection(proj: &ProjectionInfo) -> Result<Self> {
+        Self::from_cgms(
+            proj.sub_lon,
+            proj.distance_from_earth_center,
+            proj.earth_equatorial_radius,
+            proj.earth_polar_radius,
+            proj.cfac,
+            proj.lfac,
+            proj.coff as f64,
+            proj.loff as f64,
+            SweepAxis::Y,
+        )
+    }
+
+    /// Construct a `GeosProjection` from an `HsdHeader`.
+    pub fn from_header(hdr: &HsdHeader) -> Result<Self> {
+        Self::from_hsd_projection(&hdr.proj)
+    }
+}
 
 pub const BLOCK1_LEN: usize = 282;
 pub const BLOCK2_LEN: usize = 50;

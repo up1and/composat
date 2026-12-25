@@ -1,7 +1,9 @@
-use crate::band::BandId;
+use std::sync::Arc;
+
+use crate::band::{BandKey, CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::{Result, SatrsError};
 use crate::geo::area::AreaDefinition;
-use crate::reader::hsd::{CalibMode, CalibrationLut, CalibrationTarget, Calibrator};
+use crate::reader::BandSource;
 use crate::store::BandStore;
 
 /// Axis-aligned pixel rectangle within a source or destination raster grid.
@@ -250,42 +252,41 @@ impl ResampleScratch {
     }
 }
 
-/// Low-memory band resampler reading minimal source windows from `BandStore`
+/// Low-memory band resampler reading minimal source windows from a `BandSource`
 /// and calibrating inline via `CalibrationLut`.
-pub struct BandResampler<'a> {
-    store: &'a BandStore,
-    band: BandId,
+pub struct BandResampler {
+    source: Arc<dyn BandSource>,
+    band: BandKey,
     src_area: AreaDefinition,
     lut: CalibrationLut,
 }
 
-impl<'a> BandResampler<'a> {
-    pub fn new(store: &'a BandStore, band: BandId, calib_mode: CalibMode) -> Result<Self> {
+impl BandResampler {
+    pub fn new(store: &BandStore, band: &BandKey, calib_mode: CalibMode) -> Result<Self> {
         Self::new_with_target(store, band, calib_mode, CalibrationTarget::Physical)
     }
 
     pub fn new_with_target(
-        store: &'a BandStore,
-        band: BandId,
+        store: &BandStore,
+        band: &BandKey,
         calib_mode: CalibMode,
         target: CalibrationTarget,
     ) -> Result<Self> {
-        let segs = store.dataset().band(band)?;
-        segs.ensure_complete()?;
-        let src_area = AreaDefinition::from_band_segments(segs)?;
-        let calibrator = Calibrator::from_header_with_target(segs.first_header(), calib_mode, target)?;
-        let lut = calibrator.build_lut();
+        let source = store.open_band(band)?;
+        source.ensure_complete()?;
+        let src_area = source.meta().area.clone();
+        let lut = source.build_calibrator(calib_mode, target)?;
         Ok(Self {
-            store,
-            band,
+            source,
+            band: band.clone(),
             src_area,
             lut,
         })
     }
 
     #[inline]
-    pub fn band(&self) -> BandId {
-        self.band
+    pub fn band(&self) -> &BandKey {
+        &self.band
     }
 
     #[inline]
@@ -322,8 +323,7 @@ impl<'a> BandResampler<'a> {
         match self.strategy_for(dst_area) {
             ResampleStrategy::NativeDirect => {
                 scratch.raw_u16.resize(expected, 0);
-                self.store.read_rect(
-                    self.band,
+                self.source.read_rect_raw(
                     tile.x,
                     tile.y,
                     tile.width,
@@ -372,8 +372,7 @@ impl<'a> BandResampler<'a> {
 
         let raw_len = bounds.pixel_count();
         scratch.raw_u16.resize(raw_len, 0);
-        self.store.read_rect(
-            self.band,
+        self.source.read_rect_raw(
             bounds.x,
             bounds.y,
             bounds.width,
@@ -490,8 +489,8 @@ impl<'a> BandResampler<'a> {
         let bh = sy1 - sy0 + 1;
         let raw_len = bw * bh;
         scratch.raw_u16.resize(raw_len, 0);
-        self.store
-            .read_rect(self.band, sx0, sy0, bw, bh, &mut scratch.raw_u16[..raw_len])?;
+        self.source
+            .read_rect_raw(sx0, sy0, bw, bh, &mut scratch.raw_u16[..raw_len])?;
         let raw = &scratch.raw_u16[..raw_len];
 
         match method {

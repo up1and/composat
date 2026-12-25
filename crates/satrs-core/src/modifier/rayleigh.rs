@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::band::BandId;
+use crate::band::{BandKey, SensorKind};
 use crate::error::{Result, SatrsError};
 use crate::geo::TileAngles;
 
@@ -599,10 +599,10 @@ pub fn default_lut_search_dirs(explicit: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Loaded Rayleigh scattering sources indexed by AHI `BandId`.
+/// Loaded Rayleigh scattering sources indexed by `BandKey`.
 #[derive(Clone, Debug, Default)]
 pub struct RayleighBandSet {
-    slots: [Option<RayleighSource>; 16],
+    entries: Vec<(BandKey, RayleighSource)>,
     used_analytic_fallback: bool,
 }
 
@@ -611,16 +611,23 @@ impl RayleighBandSet {
         Self::default()
     }
 
-    pub fn insert(&mut self, band: BandId, source: RayleighSource) {
+    pub fn insert(&mut self, band: BandKey, source: RayleighSource) {
         if source.is_analytic() {
             self.used_analytic_fallback = true;
         }
-        self.slots[(band.number() as usize) - 1] = Some(source);
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &band) {
+            *existing = source;
+        } else {
+            self.entries.push((band, source));
+        }
     }
 
     #[inline]
-    pub fn get(&self, band: BandId) -> Option<&RayleighSource> {
-        self.slots[(band.number() as usize) - 1].as_ref()
+    pub fn get(&self, band: &BandKey) -> Option<&RayleighSource> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == band)
+            .map(|(_, src)| src)
     }
 
     #[inline]
@@ -628,47 +635,36 @@ impl RayleighBandSet {
         self.used_analytic_fallback
     }
 
-    /// Resolve Rayleigh LUTs (or analytic fallback) for all requested bands.
+    /// Resolve Rayleigh LUTs (or analytic fallback) for all requested bands of `sensor`.
     pub fn load_for_bands(
-        bands: &[BandId],
+        sensor: SensorKind,
+        bands: &[BandKey],
         atmosphere: &str,
         mode: RayleighMode,
         lut_dir: Option<&Path>,
-        wavelengths_um: &[(BandId, f64)],
+        wavelengths_um: &[(BandKey, f64)],
     ) -> Result<Self> {
         let mut set = Self::new();
         let search_dirs = default_lut_search_dirs(lut_dir);
+        let prefix = sensor.lut_prefix();
 
-        let wavelength_for = |band: BandId| -> f64 {
+        let wavelength_for = |band: &BandKey| -> Result<f64> {
             wavelengths_um
                 .iter()
-                .find(|(b, _)| *b == band)
+                .find(|(b, _)| b == band)
                 .map(|(_, wl)| *wl)
-                .unwrap_or_else(|| match band {
-                    BandId::B01 => 0.4706,
-                    BandId::B02 => 0.5100,
-                    BandId::B03 => 0.6391,
-                    BandId::B04 => 0.8639,
-                    BandId::B05 => 1.6098,
-                    BandId::B06 => 2.2568,
-                    BandId::B07 => 3.8853,
-                    BandId::B08 => 6.2429,
-                    BandId::B09 => 6.9410,
-                    BandId::B10 => 7.3467,
-                    BandId::B11 => 8.5926,
-                    BandId::B12 => 9.6372,
-                    BandId::B13 => 10.4073,
-                    BandId::B14 => 11.2395,
-                    BandId::B15 => 12.3806,
-                    BandId::B16 => 13.2807,
+                .ok_or_else(|| {
+                    SatrsError::Modifier(format!(
+                        "missing central wavelength metadata for {sensor} band '{band}' required for analytic Rayleigh fallback"
+                    ))
                 })
         };
 
-        for &band in bands {
+        for band in bands {
             if mode == RayleighMode::AnalyticOnly {
-                let wl = wavelength_for(band);
+                let wl = wavelength_for(band)?;
                 set.insert(
-                    band,
+                    band.clone(),
                     RayleighSource::Analytic {
                         optical_depth: analytic_rayleigh_optical_depth(wl),
                     },
@@ -676,12 +672,12 @@ impl RayleighBandSet {
                 continue;
             }
 
-            let code = band.code();
+            let code = band.as_str();
             let code_lower = code.to_ascii_lowercase();
             let candidates = [
-                format!("ahi_{code}_{atmosphere}.rlut"),
-                format!("ahi_{code_lower}_{atmosphere}.rlut"),
-                format!("ahi_{code}.rlut"),
+                format!("{prefix}_{code}_{atmosphere}.rlut"),
+                format!("{prefix}_{code_lower}_{atmosphere}.rlut"),
+                format!("{prefix}_{code}.rlut"),
                 format!("{code}.rlut"),
             ];
 
@@ -698,7 +694,7 @@ impl RayleighBandSet {
 
             if let Some(path) = found_path {
                 let lut = RayleighLut::from_file(&path)?;
-                set.insert(band, RayleighSource::Lut(Arc::new(lut)));
+                set.insert(band.clone(), RayleighSource::Lut(Arc::new(lut)));
             } else {
                 match mode {
                     RayleighMode::LutRequired => {
@@ -716,21 +712,21 @@ impl RayleighBandSet {
                             .map(|d| d.display().to_string())
                             .unwrap_or_else(|| "./luts".to_string());
                         return Err(SatrsError::Modifier(format!(
-                            "missing Rayleigh LUT for band {code} (atmosphere='{atmosphere}'); \
+                            "missing Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}'); \
                              searched [{searched}] for {:?}. Generate it with: \
-                             `python scripts/pyspectral_h5_to_rlut.py --atmosphere {atmosphere} --out-dir {hint_dir}` \
+                             `python scripts/pyspectral_h5_to_rlut.py --sensor {prefix} --atmosphere {atmosphere} --out-dir {hint_dir}` \
                              or pass `--rayleigh-fallback analytic` to use the single-scattering approximation.",
                             candidates
                         )));
                     }
                     RayleighMode::LutOrAnalytic => {
-                        let wl = wavelength_for(band);
+                        let wl = wavelength_for(band)?;
                         tracing::warn!(
-                            "Rayleigh LUT for band {code} (atmosphere='{atmosphere}') not found; \
+                            "Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}') not found; \
                              falling back to analytic single-scattering approximation (lambda={wl:.4} um)"
                         );
                         set.insert(
-                            band,
+                            band.clone(),
                             RayleighSource::Analytic {
                                 optical_depth: analytic_rayleigh_optical_depth(wl),
                             },

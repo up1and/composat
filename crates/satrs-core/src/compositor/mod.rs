@@ -2,7 +2,7 @@ pub mod background;
 
 pub use background::NightBackground;
 
-use crate::band::BandId;
+use crate::band::BandKey;
 use crate::enhancer::{
     apply_enhancement_in_place, encode_colorized_tile, encode_rgb_tile, encode_rgb_tile_enhanced,
     encode_single_band_tile, encode_unit_rgb_tile, PixelFormat,
@@ -18,10 +18,11 @@ use crate::recipe::{
     ModifierKind, NightIrAlphaSpec, NightLayerSpec, TrueColorGreenSpec, TrueColorSpec,
 };
 
-/// Lightweight borrowed lookup of calibrated `f32` tile planes indexed by `BandId`.
+/// Lightweight borrowed lookup of calibrated `f32` tile planes keyed by `BandKey`.
+/// Composite recipes typically reference 1–8 bands, so linear scan stays in L1 cache.
 #[derive(Clone, Debug, Default)]
 pub struct BandTileMap<'a> {
-    slots: [Option<&'a [f32]>; 16],
+    entries: Vec<(BandKey, &'a [f32])>,
 }
 
 impl<'a> BandTileMap<'a> {
@@ -30,13 +31,21 @@ impl<'a> BandTileMap<'a> {
     }
 
     #[inline]
-    pub fn insert(&mut self, band: BandId, data: &'a [f32]) {
-        self.slots[(band.number() as usize) - 1] = Some(data);
+    pub fn insert(&mut self, band: BandKey, data: &'a [f32]) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &band) {
+            *existing = data;
+        } else {
+            self.entries.push((band, data));
+        }
     }
 
     #[inline]
-    pub fn get(&self, band: BandId) -> Result<&'a [f32]> {
-        self.slots[(band.number() as usize) - 1].ok_or(SatrsError::BandNotFound(band))
+    pub fn get(&self, band: &BandKey) -> Result<&'a [f32]> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == band)
+            .map(|(_, data)| *data)
+            .ok_or_else(|| SatrsError::BandNotFound(band.clone()))
     }
 }
 
@@ -82,7 +91,7 @@ pub fn eval_channel_expr(
     let n = out.len();
     match expr {
         ChannelExpr::Band(b) => {
-            let src = bands.get(*b)?;
+            let src = bands.get(b)?;
             if src.len() != n {
                 return Err(SatrsError::Resample(format!(
                     "band {b} tile length {} != output length {n}",
@@ -92,8 +101,8 @@ pub fn eval_channel_expr(
             out.copy_from_slice(src);
         }
         ChannelExpr::Difference(a, b) => {
-            let sa = bands.get(*a)?;
-            let sb = bands.get(*b)?;
+            let sa = bands.get(a)?;
+            let sb = bands.get(b)?;
             if sa.len() != n || sb.len() != n {
                 return Err(SatrsError::Resample(format!(
                     "difference {a}-{b} tile length mismatch (expected {n})"
@@ -105,7 +114,7 @@ pub fn eval_channel_expr(
         }
         ChannelExpr::Linear(terms) => {
             out.fill(0.0);
-            for &(w, b) in terms {
+            for (w, b) in terms {
                 let src = bands.get(b)?;
                 if src.len() != n {
                     return Err(SatrsError::Resample(format!(
@@ -114,7 +123,7 @@ pub fn eval_channel_expr(
                     )));
                 }
                 for i in 0..n {
-                    out[i] += w * src[i];
+                    out[i] += *w * src[i];
                 }
             }
         }
@@ -142,10 +151,10 @@ fn eval_channel_expr_with_context(
             config,
         } => {
             let angles = require_angles(ctx, n)?;
-            let tb_nir = require_band_plane(bands, *nir_band, n)?;
-            let tb_th = require_band_plane(bands, *thermal_band, n)?;
+            let tb_nir = require_band_plane(bands, nir_band, n)?;
+            let tb_th = require_band_plane(bands, thermal_band, n)?;
             let tb_co2 = match co2_band {
-                Some(b) => Some(require_band_plane(bands, *b, n)?),
+                Some(b) => Some(require_band_plane(bands, b, n)?),
                 None => None,
             };
             nir_reflectance_slice(
@@ -364,7 +373,7 @@ fn require_angles<'a>(ctx: CompositeContext<'a>, pixel_count: usize) -> Result<&
     Ok(angles)
 }
 
-fn require_band_plane<'a>(bands: &BandTileMap<'a>, band: BandId, n: usize) -> Result<&'a [f32]> {
+fn require_band_plane<'a>(bands: &BandTileMap<'a>, band: &BandKey, n: usize) -> Result<&'a [f32]> {
     let src = bands.get(band)?;
     if src.len() != n {
         return Err(SatrsError::Resample(format!(
@@ -378,7 +387,7 @@ fn require_band_plane<'a>(bands: &BandTileMap<'a>, band: BandId, n: usize) -> Re
 #[allow(clippy::too_many_arguments)]
 fn apply_solar_modifiers(
     raw: &[f32],
-    band: BandId,
+    band: &BandKey,
     modifiers: &[ModifierKind],
     spec: &TrueColorSpec,
     angles: Option<&TileAngles>,
@@ -429,7 +438,8 @@ fn eval_true_color_planes(
         || match &spec.green {
             TrueColorGreenSpec::Single(ch) => !ch.modifiers.is_empty(),
             TrueColorGreenSpec::HybridGreen { modifiers, .. }
-            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } => !modifiers.is_empty(),
+            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => !modifiers.is_empty(),
         };
     let angles = if needs_angles {
         Some(require_angles(ctx, pixel_count)?)
@@ -438,7 +448,7 @@ fn eval_true_color_planes(
     };
 
     // 1. Red channel: SunZ -> aux_red_sunz (kept un-reduced for Rayleigh cloud attenuation).
-    let raw_r = require_band_plane(bands, spec.red.band, pixel_count)?;
+    let raw_r = require_band_plane(bands, &spec.red.band, pixel_count)?;
     if has_mod(&spec.red.modifiers, ModifierKind::SunzCorrected) {
         let ang = angles.expect("validated above");
         sunz_correct_slice(
@@ -458,7 +468,7 @@ fn eval_true_color_planes(
                 spec.red.band
             ))
         })?;
-        let ray_src = ray_set.get(spec.red.band).ok_or_else(|| {
+        let ray_src = ray_set.get(&spec.red.band).ok_or_else(|| {
             SatrsError::Modifier(format!(
                 "missing Rayleigh LUT/source for red band {}",
                 spec.red.band
@@ -485,10 +495,10 @@ fn eval_true_color_planes(
     }
 
     // 2. Blue channel: SunZ -> Rayleigh (attenuated by aux_red_sunz) -> optional SunZ reduce.
-    let raw_b = require_band_plane(bands, spec.blue.band, pixel_count)?;
+    let raw_b = require_band_plane(bands, &spec.blue.band, pixel_count)?;
     apply_solar_modifiers(
         raw_b,
-        spec.blue.band,
+        &spec.blue.band,
         &spec.blue.modifiers,
         spec,
         angles,
@@ -498,13 +508,13 @@ fn eval_true_color_planes(
         &mut scratch.b[..pixel_count],
     )?;
 
-    // 3. Green channel (Single, HybridGreen, or NdviHybridGreen).
+    // 3. Green channel (Single, HybridGreen, NdviHybridGreen, or SyntheticGreen).
     match &spec.green {
         TrueColorGreenSpec::Single(ch) => {
-            let raw_g = require_band_plane(bands, ch.band, pixel_count)?;
+            let raw_g = require_band_plane(bands, &ch.band, pixel_count)?;
             apply_solar_modifiers(
                 raw_g,
-                ch.band,
+                &ch.band,
                 &ch.modifiers,
                 spec,
                 angles,
@@ -520,10 +530,10 @@ fn eval_true_color_planes(
             fraction,
             modifiers,
         } => {
-            let raw_base = require_band_plane(bands, *base, pixel_count)?;
+            let raw_base = require_band_plane(bands, base, pixel_count)?;
             apply_solar_modifiers(
                 raw_base,
-                *base,
+                base,
                 modifiers,
                 spec,
                 angles,
@@ -534,7 +544,7 @@ fn eval_true_color_planes(
             )?;
 
             // NIR receives SunZ correction (and optional SunZ reduction), no Rayleigh scattering.
-            let raw_nir = require_band_plane(bands, *nir, pixel_count)?;
+            let raw_nir = require_band_plane(bands, nir, pixel_count)?;
             if has_mod(modifiers, ModifierKind::SunzCorrected) {
                 let ang = angles.expect("validated above");
                 sunz_correct_slice(
@@ -571,10 +581,10 @@ fn eval_true_color_planes(
             strength,
             modifiers,
         } => {
-            let raw_base = require_band_plane(bands, *base, pixel_count)?;
+            let raw_base = require_band_plane(bands, base, pixel_count)?;
             apply_solar_modifiers(
                 raw_base,
-                *base,
+                base,
                 modifiers,
                 spec,
                 angles,
@@ -584,7 +594,7 @@ fn eval_true_color_planes(
                 &mut scratch.g[..pixel_count],
             )?;
 
-            let raw_nir = require_band_plane(bands, *nir, pixel_count)?;
+            let raw_nir = require_band_plane(bands, nir, pixel_count)?;
             if has_mod(modifiers, ModifierKind::SunzCorrected) {
                 let ang = angles.expect("validated above");
                 sunz_correct_slice(
@@ -606,16 +616,16 @@ fn eval_true_color_planes(
             }
 
             // Reuse corrected red plane when `red == spec.red.band`, otherwise compute separately.
-            let red_plane: &[f32] = if *red == spec.red.band {
+            let red_plane: &[f32] = if red == &spec.red.band {
                 &scratch.r[..pixel_count]
             } else {
-                let raw_ndvi_red = require_band_plane(bands, *red, pixel_count)?;
+                let raw_ndvi_red = require_band_plane(bands, red, pixel_count)?;
                 scratch.aux_ndvi_red.resize(pixel_count, 0.0);
                 // Reuse `guide_low` temporarily as staging buffer.
                 scratch.guide_low.resize(pixel_count, 0.0);
                 apply_solar_modifiers(
                     raw_ndvi_red,
-                    *red,
+                    red,
                     modifiers,
                     spec,
                     angles,
@@ -658,9 +668,84 @@ fn eval_true_color_planes(
                 scratch.g[i] = (1.0 - f) * gb + f * nv;
             }
         }
+        TrueColorGreenSpec::SyntheticGreen {
+            red,
+            blue,
+            nir,
+            weights,
+            modifiers,
+        } => {
+            // Reuse already-corrected red & blue planes when matching `spec.red`/`spec.blue`.
+            let red_plane: &[f32] = if red == &spec.red.band {
+                &scratch.r[..pixel_count]
+            } else {
+                let raw_syn_red = require_band_plane(bands, red, pixel_count)?;
+                scratch.aux_ndvi_red.resize(pixel_count, 0.0);
+                scratch.guide_low.resize(pixel_count, 0.0);
+                apply_solar_modifiers(
+                    raw_syn_red,
+                    red,
+                    modifiers,
+                    spec,
+                    angles,
+                    ctx.rayleigh,
+                    Some(&scratch.aux_red_sunz[..pixel_count]),
+                    &mut scratch.guide_low[..pixel_count],
+                    &mut scratch.aux_ndvi_red[..pixel_count],
+                )?;
+                &scratch.aux_ndvi_red[..pixel_count]
+            };
+
+            let blue_plane: &[f32] = if blue == &spec.blue.band {
+                &scratch.b[..pixel_count]
+            } else {
+                let raw_syn_blue = require_band_plane(bands, blue, pixel_count)?;
+                scratch.night_r.resize(pixel_count, 0.0);
+                scratch.guide_low.resize(pixel_count, 0.0);
+                apply_solar_modifiers(
+                    raw_syn_blue,
+                    blue,
+                    modifiers,
+                    spec,
+                    angles,
+                    ctx.rayleigh,
+                    Some(&scratch.aux_red_sunz[..pixel_count]),
+                    &mut scratch.guide_low[..pixel_count],
+                    &mut scratch.night_r[..pixel_count],
+                )?;
+                &scratch.night_r[..pixel_count]
+            };
+
+            // NIR receives SunZ correction (and optional SunZ reduction), NO Rayleigh scattering.
+            let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+            if has_mod(modifiers, ModifierKind::SunzCorrected) {
+                let ang = angles.expect("validated above");
+                sunz_correct_slice(
+                    raw_nir,
+                    &ang.sun_zenith[..pixel_count],
+                    spec.sunz,
+                    &mut scratch.aux_nir[..pixel_count],
+                );
+            } else {
+                scratch.aux_nir[..pixel_count].copy_from_slice(raw_nir);
+            }
+            if has_mod(modifiers, ModifierKind::SunzReduced) {
+                let ang = angles.expect("validated above");
+                sunz_reduce_in_place(
+                    &mut scratch.aux_nir[..pixel_count],
+                    &ang.sun_zenith[..pixel_count],
+                    spec.sunz_reducer,
+                );
+            }
+
+            let [w_r, w_nir, w_b] = *weights;
+            for i in 0..pixel_count {
+                scratch.g[i] = w_r * red_plane[i] + w_nir * scratch.aux_nir[i] + w_b * blue_plane[i];
+            }
+        }
     }
 
-    // 4. Optional 500 m RatioSharpenedRGB using 2x2 box-mean of high-res guide band.
+    // 4. Optional high-res RatioSharpenedRGB using 2x2 box-mean of high-res guide band.
     if ctx.enable_sharpen && spec.sharpen.enabled {
         let tw = ctx.tile_width;
         let th = ctx.tile_height;
@@ -669,12 +754,12 @@ fn eval_true_color_planes(
                 "RatioSharpenedRGB tile dims {tw}x{th} do not match pixel count {pixel_count}"
             )));
         }
-        let guide_band = spec.sharpen.high_res_band;
-        let guide_channel = if guide_band == spec.red.band {
+        let guide_band = &spec.sharpen.high_res_band;
+        let guide_channel = if guide_band == &spec.red.band {
             GuideChannel::Red
-        } else if guide_band == spec.blue.band {
+        } else if guide_band == &spec.blue.band {
             GuideChannel::Blue
-        } else if matches!(&spec.green, TrueColorGreenSpec::Single(ch) if ch.band == guide_band) {
+        } else if matches!(&spec.green, TrueColorGreenSpec::Single(ch) if &ch.band == guide_band) {
             GuideChannel::Green
         } else {
             GuideChannel::External
@@ -869,7 +954,7 @@ fn eval_geo_color_night(
         )));
     }
     eval_channel_expr(&spec.low_btd, bands, &mut scratch.night_aux[..pixel_count])?;
-    let win = require_band_plane(bands, spec.window_band, pixel_count)?;
+    let win = require_band_plane(bands, &spec.window_band, pixel_count)?;
 
     let low_inv_span = 1.0 / (spec.low_range[1] - spec.low_range[0]);
     let use_low_gamma = (spec.low_gamma - 1.0).abs() > 1e-6;
