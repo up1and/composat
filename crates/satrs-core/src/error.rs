@@ -71,6 +71,9 @@ pub enum SatrsError {
     #[error("Recipe error: {0}")]
     Recipe(String),
 
+    #[error("Modifier error: {0}")]
+    Modifier(String),
+
     #[error("Composite '{0}' not found in recipe registry")]
     CompositeNotFound(String),
 

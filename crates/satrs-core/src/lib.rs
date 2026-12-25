@@ -3,6 +3,7 @@ pub mod compositor;
 pub mod enhancer;
 pub mod error;
 pub mod geo;
+pub mod modifier;
 pub mod reader;
 pub mod recipe;
 pub mod resample;
@@ -12,8 +13,14 @@ pub mod store;
 pub mod writer;
 
 pub use band::{BandId, ByteOrder, PhysicalQuantity};
-pub use compositor::{eval_channel_expr, evaluate_composite_tile, BandTileMap, CompositeScratch};
-pub use enhancer::{encode_rgb_tile, quantize_unit_to_u8, ChannelStretch, PixelFormat};
+pub use compositor::{
+    eval_channel_expr, evaluate_composite_tile, evaluate_composite_tile_with_context, BandTileMap,
+    CompositeContext, CompositeScratch,
+};
+pub use enhancer::{
+    cira_stretch_pixel, encode_rgb_tile, encode_rgb_tile_enhanced, quantize_unit_to_u8,
+    ChannelStretch, PiecewiseLinearStretch, PixelFormat, RgbEnhancement, CIRA_MIN_REFLECTANCE,
+};
 pub use error::{Result, SatrsError};
 pub use geo::{
     compute_tile_angles, fill_tile_angles, pixel_angles, relative_azimuth_deg, satellite_angles,
@@ -21,19 +28,28 @@ pub use geo::{
     GeosProjection, PixelAngles, Proj4Projection, Projection, SatellitePosition, SolarPosition,
     TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
+pub use modifier::{
+    analytic_rayleigh_optical_depth, cloud_attenuation_weight, crc32_ieee,
+    default_lut_search_dirs, high_zenith_reduction, rayleigh_correct_slice, sunz_correct_pixel,
+    sunz_correct_slice, RayleighBandSet, RayleighConfig, RayleighLut, RayleighMode, RayleighSource,
+    SunZenithConfig, DEFAULT_ATMOSPHERE, RLUT_FLAG_HAS_CRC32, RLUT_MAGIC, RLUT_VERSION,
+};
 pub use reader::hsd::{
     mjd_to_utc_string, parse_hsd_header, read_hsd_header_from_path, BandCalibrationHeader,
     BandSegments, BasicInfo, CalibMode, CalibrationInfo, CalibrationLut, Calibrator, DataInfo,
     HsdDataset, HsdHeader, HsdSegmentFile, IrCalibration, NavigationInfo, ProjectionInfo,
     SegmentInfo, VnirCalibration,
 };
-pub use recipe::{ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, RecipeRegistry};
+pub use recipe::{
+    ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, ModifierKind, RecipeRegistry,
+    SharpenSpec, TrueColorBandSpec, TrueColorGreenSpec, TrueColorSpec,
+};
 pub use resample::{
     detect_strategy, BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy,
     TileCoordMap, TileRect,
 };
 pub use scene::{CompositeRequest, RenderOptions, RenderReport, Scene};
-pub use scheduler::{RenderStats, ScheduleOptions, TileScheduler};
+pub use scheduler::{target_pixel_size_m, RenderStats, ScheduleOptions, TileScheduler};
 pub use store::{
     BandStore, BandStoreMode, BandStripStream, StoreStats, StripRef, CACHE_BLOCK_ROWS,
     DEFAULT_LRU_BUDGET_BYTES,

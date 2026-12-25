@@ -6,8 +6,9 @@ use std::str::FromStr;
 use serde::Deserialize;
 
 use crate::band::BandId;
-use crate::enhancer::ChannelStretch;
+use crate::enhancer::{ChannelStretch, PiecewiseLinearStretch, RgbEnhancement};
 use crate::error::{Result, SatrsError};
+use crate::modifier::{RayleighConfig, SunZenithConfig, DEFAULT_ATMOSPHERE};
 
 pub const BUILTIN_ENHANCEMENTS_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/ahi_enhancements.toml"));
@@ -170,6 +171,67 @@ pub struct ChannelSpec {
     pub stretch: ChannelStretch,
 }
 
+/// Modifier applied to solar channels inside a `true_color` composite.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ModifierKind {
+    SunzCorrected,
+    RayleighCorrected,
+}
+
+/// Single band + modifier chain inside a `true_color` composite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrueColorBandSpec {
+    pub band: BandId,
+    pub modifiers: Vec<ModifierKind>,
+}
+
+/// Green channel specification for `true_color` (`Single` or AHI `HybridGreen`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrueColorGreenSpec {
+    Single(TrueColorBandSpec),
+    HybridGreen {
+        base: BandId,
+        nir: BandId,
+        fraction: f32,
+        modifiers: Vec<ModifierKind>,
+    },
+}
+
+/// Configuration for optional 500 m `RatioSharpenedRGB` spatial sharpening.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SharpenSpec {
+    pub enabled: bool,
+    pub high_res_band: BandId,
+    pub max_ratio: f32,
+    pub min_ratio: f32,
+    pub min_low_res_refl: f32,
+}
+
+impl Default for SharpenSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            high_res_band: BandId::B03,
+            max_ratio: 1.5,
+            min_ratio: 0.0,
+            min_low_res_refl: 1e-3,
+        }
+    }
+}
+
+/// Full specification for a physically corrected true-color composite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrueColorSpec {
+    pub red: TrueColorBandSpec,
+    pub green: TrueColorGreenSpec,
+    pub blue: TrueColorBandSpec,
+    pub atmosphere: String,
+    pub sunz: SunZenithConfig,
+    pub rayleigh: RayleighConfig,
+    pub sharpen: SharpenSpec,
+    pub enhancement: RgbEnhancement,
+}
+
 /// Strongly-typed composite recipe variants.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompositeKind {
@@ -181,6 +243,7 @@ pub enum CompositeKind {
     SingleBand {
         channel: ChannelSpec,
     },
+    TrueColor(TrueColorSpec),
 }
 
 /// Validated composite recipe ready for scheduling and evaluation.
@@ -209,8 +272,81 @@ impl CompositeRecipe {
                     set.insert(b);
                 }
             }
+            CompositeKind::TrueColor(spec) => {
+                set.insert(spec.red.band);
+                match &spec.green {
+                    TrueColorGreenSpec::Single(ch) => {
+                        set.insert(ch.band);
+                    }
+                    TrueColorGreenSpec::HybridGreen { base, nir, .. } => {
+                        set.insert(*base);
+                        set.insert(*nir);
+                    }
+                }
+                set.insert(spec.blue.band);
+                if spec.sharpen.enabled {
+                    set.insert(spec.sharpen.high_res_band);
+                }
+            }
         }
         set.into_iter().collect()
+    }
+
+    /// True if any modifier in this composite requires solar/satellite viewing angles.
+    pub fn requires_angles(&self) -> bool {
+        match &self.kind {
+            CompositeKind::TrueColor(spec) => {
+                !spec.red.modifiers.is_empty()
+                    || !spec.blue.modifiers.is_empty()
+                    || match &spec.green {
+                        TrueColorGreenSpec::Single(ch) => !ch.modifiers.is_empty(),
+                        TrueColorGreenSpec::HybridGreen { modifiers, .. } => !modifiers.is_empty(),
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Sorted, deduplicated list of bands requiring Rayleigh scattering correction.
+    pub fn rayleigh_bands(&self) -> Vec<BandId> {
+        let mut set = BTreeSet::new();
+        if let CompositeKind::TrueColor(spec) = &self.kind {
+            if spec.red.modifiers.contains(&ModifierKind::RayleighCorrected) {
+                set.insert(spec.red.band);
+            }
+            match &spec.green {
+                TrueColorGreenSpec::Single(ch) => {
+                    if ch.modifiers.contains(&ModifierKind::RayleighCorrected) {
+                        set.insert(ch.band);
+                    }
+                }
+                TrueColorGreenSpec::HybridGreen { base, modifiers, .. } => {
+                    if modifiers.contains(&ModifierKind::RayleighCorrected) {
+                        set.insert(*base);
+                    }
+                }
+            }
+            if spec.blue.modifiers.contains(&ModifierKind::RayleighCorrected) {
+                set.insert(spec.blue.band);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns the atmosphere identifier if this recipe uses Rayleigh correction.
+    pub fn atmosphere(&self) -> &str {
+        match &self.kind {
+            CompositeKind::TrueColor(spec) => &spec.atmosphere,
+            _ => DEFAULT_ATMOSPHERE,
+        }
+    }
+
+    /// True if this composite enables ratio sharpening when rendered at high resolution.
+    pub fn sharpen_enabled(&self) -> bool {
+        match &self.kind {
+            CompositeKind::TrueColor(spec) => spec.sharpen.enabled,
+            _ => false,
+        }
     }
 
     /// Resolve the default native output resolution in meters when no target area is specified.
@@ -244,6 +380,27 @@ struct RawEnhancementSpec {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawSharpenSpec {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    high_res_band: Option<String>,
+    max_ratio: Option<f32>,
+    min_ratio: Option<f32>,
+    min_low_res_refl: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompositeEnhancementSpec {
+    kind: String,
+    xp: Option<Vec<f32>>,
+    fp: Option<Vec<f32>>,
+    min: Option<f32>,
+    max: Option<f32>,
+    gamma: Option<f32>,
+    reference_scale_factor: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawCompositeSpec {
     #[serde(rename = "type")]
     kind: String,
@@ -254,19 +411,34 @@ struct RawCompositeSpec {
     green: Option<RawChannelSpec>,
     blue: Option<RawChannelSpec>,
     channel: Option<RawChannelSpec>,
+    atmosphere: Option<String>,
+    sharpen: Option<RawSharpenSpec>,
+    enhancement: Option<RawCompositeEnhancementSpec>,
+    sunz_correction_limit: Option<f32>,
+    sunz_max_sza: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawChannelSpec {
-    expr: String,
+    expr: Option<String>,
     enhancement: Option<String>,
     min: Option<f32>,
     max: Option<f32>,
     gamma: Option<f32>,
+    band: Option<String>,
+    kind: Option<String>,
+    base: Option<String>,
+    nir: Option<String>,
+    fraction: Option<f32>,
+    modifiers: Option<Vec<String>>,
 }
 
 fn default_gamma() -> f32 {
     1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn validate_stretch(label: &str, stretch: ChannelStretch) -> Result<ChannelStretch> {
@@ -372,9 +544,13 @@ impl RecipeRegistry {
                     let channel = self.resolve_channel(&name, "channel", raw.channel)?;
                     CompositeKind::SingleBand { channel }
                 }
+                "true_color" => {
+                    let spec = self.resolve_true_color(&name, &raw)?;
+                    CompositeKind::TrueColor(spec)
+                }
                 other => {
                     return Err(SatrsError::Recipe(format!(
-                        "composite '{name}': unsupported type '{other}' (expected 'rgb_diff' or 'single_band')"
+                        "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', or 'true_color')"
                     )));
                 }
             };
@@ -391,6 +567,208 @@ impl RecipeRegistry {
         Ok(())
     }
 
+    fn resolve_true_color(
+        &self,
+        comp_name: &str,
+        raw: &RawCompositeSpec,
+    ) -> Result<TrueColorSpec> {
+        let parse_band = |label: &str, s: &str| -> Result<BandId> {
+            BandId::from_str(s.trim()).map_err(|e| {
+                SatrsError::Recipe(format!("{label}: invalid band '{s}': {e}"))
+            })
+        };
+        let parse_mods = |label: &str, list: Option<&[String]>| -> Result<Vec<ModifierKind>> {
+            let Some(items) = list else {
+                return Ok(Vec::new());
+            };
+            let mut mods = Vec::with_capacity(items.len());
+            for item in items {
+                match item.trim() {
+                    "sunz_corrected" => mods.push(ModifierKind::SunzCorrected),
+                    "rayleigh_corrected" => mods.push(ModifierKind::RayleighCorrected),
+                    other => {
+                        return Err(SatrsError::Recipe(format!(
+                            "{label}: unknown modifier '{other}' (expected 'sunz_corrected' or 'rayleigh_corrected')"
+                        )));
+                    }
+                }
+            }
+            Ok(mods)
+        };
+        let parse_single_tc = |ch_name: &str, raw_ch: Option<&RawChannelSpec>| -> Result<TrueColorBandSpec> {
+            let ch = raw_ch.ok_or_else(|| {
+                SatrsError::Recipe(format!(
+                    "composite '{comp_name}': missing required channel '{ch_name}'"
+                ))
+            })?;
+            let label = format!("composite '{comp_name}.{ch_name}'");
+            let band_str = ch.band.as_deref().or(ch.expr.as_deref()).ok_or_else(|| {
+                SatrsError::Recipe(format!("{label}: missing 'band' field"))
+            })?;
+            let band = parse_band(&label, band_str)?;
+            let modifiers = parse_mods(&label, ch.modifiers.as_deref())?;
+            Ok(TrueColorBandSpec { band, modifiers })
+        };
+
+        let red = parse_single_tc("red", raw.red.as_ref())?;
+        let blue = parse_single_tc("blue", raw.blue.as_ref())?;
+
+        let raw_g = raw.green.as_ref().ok_or_else(|| {
+            SatrsError::Recipe(format!(
+                "composite '{comp_name}': missing required channel 'green'"
+            ))
+        })?;
+        let g_label = format!("composite '{comp_name}.green'");
+        let green = match raw_g.kind.as_deref() {
+            Some("hybrid_green") => {
+                let base_str = raw_g.base.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: hybrid_green requires 'base' band"))
+                })?;
+                let nir_str = raw_g.nir.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: hybrid_green requires 'nir' band"))
+                })?;
+                let base = parse_band(&g_label, base_str)?;
+                let nir = parse_band(&g_label, nir_str)?;
+                let fraction = raw_g.fraction.unwrap_or(0.15);
+                if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+                    return Err(SatrsError::Recipe(format!(
+                        "{g_label}: hybrid_green fraction must be in [0, 1] (got {fraction})"
+                    )));
+                }
+                let modifiers = parse_mods(&g_label, raw_g.modifiers.as_deref())?;
+                TrueColorGreenSpec::HybridGreen {
+                    base,
+                    nir,
+                    fraction,
+                    modifiers,
+                }
+            }
+            Some(other) => {
+                return Err(SatrsError::Recipe(format!(
+                    "{g_label}: unsupported green channel kind '{other}' (expected 'hybrid_green')"
+                )));
+            }
+            None => TrueColorGreenSpec::Single(parse_single_tc("green", Some(raw_g))?),
+        };
+
+        let atmosphere = raw
+            .atmosphere
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ATMOSPHERE.to_string());
+
+        let mut sunz = SunZenithConfig::default();
+        if let Some(lim) = raw.sunz_correction_limit {
+            if !lim.is_finite() || lim <= 0.0 || lim >= 90.0 {
+                return Err(SatrsError::Recipe(format!(
+                    "composite '{comp_name}': sunz_correction_limit must be in (0, 90) (got {lim})"
+                )));
+            }
+            sunz.correction_limit_deg = lim;
+        }
+        if let Some(max_sza) = raw.sunz_max_sza {
+            if !max_sza.is_finite() || max_sza <= sunz.correction_limit_deg {
+                return Err(SatrsError::Recipe(format!(
+                    "composite '{comp_name}': sunz_max_sza must be > sunz_correction_limit (got {max_sza})"
+                )));
+            }
+            sunz.max_sza_deg = Some(max_sza);
+        }
+
+        let sharpen = match &raw.sharpen {
+            Some(s) => {
+                let high_res_band = match s.high_res_band.as_deref() {
+                    Some(b) => parse_band(&format!("composite '{comp_name}.sharpen'"), b)?,
+                    None => red.band,
+                };
+                let max_ratio = s.max_ratio.unwrap_or(1.5);
+                let min_ratio = s.min_ratio.unwrap_or(0.0);
+                let min_low_res_refl = s.min_low_res_refl.unwrap_or(1e-3);
+                if !min_ratio.is_finite()
+                    || !max_ratio.is_finite()
+                    || min_ratio < 0.0
+                    || max_ratio <= min_ratio
+                {
+                    return Err(SatrsError::Recipe(format!(
+                        "composite '{comp_name}.sharpen': require 0 <= min_ratio < max_ratio (got {min_ratio}, {max_ratio})"
+                    )));
+                }
+                if !min_low_res_refl.is_finite() || min_low_res_refl < 0.0 {
+                    return Err(SatrsError::Recipe(format!(
+                        "composite '{comp_name}.sharpen': min_low_res_refl must be >= 0 (got {min_low_res_refl})"
+                    )));
+                }
+                SharpenSpec {
+                    enabled: s.enabled,
+                    high_res_band,
+                    max_ratio,
+                    min_ratio,
+                    min_low_res_refl,
+                }
+            }
+            None => SharpenSpec {
+                enabled: false,
+                high_res_band: red.band,
+                ..SharpenSpec::default()
+            },
+        };
+
+        let enhancement = match &raw.enhancement {
+            None => RgbEnhancement::CiraStretch,
+            Some(e) => match e.kind.trim() {
+                "cira_stretch" => RgbEnhancement::CiraStretch,
+                "piecewise_linear" => {
+                    let pw = match (&e.xp, &e.fp) {
+                        (Some(xp), Some(fp)) => PiecewiseLinearStretch::new(
+                            xp.clone(),
+                            fp.clone(),
+                            e.min.unwrap_or(0.0),
+                            e.max.unwrap_or(100.0),
+                            e.reference_scale_factor.unwrap_or(255.0),
+                        )?,
+                        (None, None) => PiecewiseLinearStretch::crefl_true_color(),
+                        _ => {
+                            return Err(SatrsError::Recipe(format!(
+                                "composite '{comp_name}.enhancement': piecewise_linear requires both 'xp' and 'fp' (or neither for default)"
+                            )));
+                        }
+                    };
+                    RgbEnhancement::PiecewiseLinear(pw)
+                }
+                "linear" => {
+                    let stretch = validate_stretch(
+                        &format!("composite '{comp_name}.enhancement'"),
+                        ChannelStretch {
+                            min: e.min.unwrap_or(0.0),
+                            max: e.max.unwrap_or(100.0),
+                            gamma: e.gamma.unwrap_or(1.0),
+                        },
+                    )?;
+                    RgbEnhancement::PerChannel {
+                        red: stretch,
+                        green: stretch,
+                        blue: stretch,
+                    }
+                }
+                other => {
+                    return Err(SatrsError::Recipe(format!(
+                        "composite '{comp_name}.enhancement': unknown kind '{other}' (expected 'cira_stretch', 'piecewise_linear', or 'linear')"
+                    )));
+                }
+            },
+        };
+
+        Ok(TrueColorSpec {
+            red,
+            green,
+            blue,
+            atmosphere,
+            sunz,
+            rayleigh: RayleighConfig::default(),
+            sharpen,
+            enhancement,
+        })
+    }
+
     fn resolve_channel(
         &self,
         comp_name: &str,
@@ -403,7 +781,11 @@ impl RecipeRegistry {
             ))
         })?;
         let label = format!("composite '{comp_name}.{ch_name}'");
-        let expr = ChannelExpr::parse(&raw.expr).map_err(|e| SatrsError::Recipe(format!("{label}: {e}")))?;
+        let expr_str = raw.expr.as_deref().ok_or_else(|| {
+            SatrsError::Recipe(format!("{label}: missing required 'expr' field"))
+        })?;
+        let expr = ChannelExpr::parse(expr_str)
+            .map_err(|e| SatrsError::Recipe(format!("{label}: {e}")))?;
 
         let base = if let Some(preset_name) = &raw.enhancement {
             *self.enhancements.get(preset_name).ok_or_else(|| {

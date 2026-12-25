@@ -5,6 +5,7 @@ use crate::band::BandId;
 use crate::enhancer::PixelFormat;
 use crate::error::Result;
 use crate::geo::AreaDefinition;
+use crate::modifier::{RayleighBandSet, RayleighMode};
 use crate::reader::hsd::{CalibMode, HsdDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
@@ -36,6 +37,9 @@ impl CompositeRequest {
 pub struct RenderOptions {
     /// Target projection/grid area. `None` uses each composite's native GEOS grid.
     pub target_area: Option<AreaDefinition>,
+    /// Optional native GEOS output resolution override in meters (e.g. `500`, `1000`, `2000`).
+    /// Ignored when `target_area` is `Some`.
+    pub native_resolution_m: Option<u32>,
     pub layout: TiffLayout,
     pub compression: Compression,
     pub format: PixelFormat,
@@ -43,6 +47,8 @@ pub struct RenderOptions {
     pub bigtiff_threshold_bytes: u64,
     pub resample_method: ResampleMethod,
     pub calib_mode: CalibMode,
+    pub rayleigh_mode: RayleighMode,
+    pub allow_sharpen: bool,
     /// Number of worker threads (`0` = auto).
     pub threads: usize,
 }
@@ -51,6 +57,7 @@ impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             target_area: None,
+            native_resolution_m: None,
             layout: TiffLayout::default(),
             compression: Compression::Deflate,
             format: PixelFormat::Rgba8,
@@ -58,6 +65,8 @@ impl Default for RenderOptions {
             bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
             resample_method: ResampleMethod::Bilinear,
             calib_mode: CalibMode::Nominal,
+            rayleigh_mode: RayleighMode::LutRequired,
+            allow_sharpen: true,
             threads: 0,
         }
     }
@@ -81,6 +90,7 @@ pub struct RenderReport {
 pub struct Scene {
     dataset: HsdDataset,
     store_mode: BandStoreMode,
+    lut_dir: Option<PathBuf>,
     registry: RecipeRegistry,
 }
 
@@ -95,12 +105,18 @@ impl Scene {
         Ok(Self {
             dataset,
             store_mode: BandStoreMode::Auto,
+            lut_dir: None,
             registry,
         })
     }
 
     pub fn with_band_store(mut self, mode: BandStoreMode) -> Self {
         self.store_mode = mode;
+        self
+    }
+
+    pub fn with_lut_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lut_dir = Some(dir.into());
         self
     }
 
@@ -139,18 +155,32 @@ impl Scene {
             return Ok(Vec::new());
         }
 
-        // Pre-validate all composites, required bands, and target areas before any I/O.
+        // Pre-validate all composites, required bands, target areas, and Rayleigh LUTs
+        // BEFORE opening any output GeoTIFF so missing LUTs leave no partial files on disk.
         let mut resolved: Vec<(&CompositeRequest, CompositeRecipe, AreaDefinition)> =
             Vec::with_capacity(requests.len());
         for req in requests {
             let recipe = self.registry.get(&req.composite)?.clone();
             let req_bands = recipe.required_bands();
+            let mut wavelengths_um = Vec::with_capacity(req_bands.len());
             for &band in &req_bands {
-                self.dataset.band(band)?.ensure_complete()?;
+                let segs = self.dataset.band(band)?;
+                segs.ensure_complete()?;
+                wavelengths_um.push((band, segs.first_header().calib.central_wavelength_um));
+            }
+            let ray_bands = recipe.rayleigh_bands();
+            if !ray_bands.is_empty() {
+                let _ = RayleighBandSet::load_for_bands(
+                    &ray_bands,
+                    recipe.atmosphere(),
+                    options.rayleigh_mode,
+                    self.lut_dir.as_deref(),
+                    &wavelengths_um,
+                )?;
             }
             let target_area = match &options.target_area {
                 Some(area) => area.clone(),
-                None => self.resolve_native_area(&recipe, &req_bands)?,
+                None => self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
             };
             resolved.push((req, recipe, target_area));
         }
@@ -194,6 +224,10 @@ impl Scene {
             format: options.format,
             threads: options.threads,
             calib_mode: options.calib_mode,
+            rayleigh_mode: options.rayleigh_mode,
+            lut_dir: self.lut_dir.clone(),
+            allow_sharpen: options.allow_sharpen,
+            angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
         };
 
         let mut reports = Vec::with_capacity(resolved.len());
@@ -216,7 +250,7 @@ impl Scene {
                 &recipe,
                 &target_area,
                 Box::new(writer),
-                sched_opts,
+                sched_opts.clone(),
             )?;
             reports.push(RenderReport {
                 composite: req.composite.clone(),
@@ -237,8 +271,9 @@ impl Scene {
         &self,
         recipe: &CompositeRecipe,
         required_bands: &[BandId],
+        resolution_override_m: Option<u32>,
     ) -> Result<AreaDefinition> {
-        let target_res = recipe.default_native_resolution_m();
+        let target_res = resolution_override_m.unwrap_or_else(|| recipe.default_native_resolution_m());
         // Prefer a required band whose nominal resolution matches `target_res`.
         if let Some(&b) = required_bands
             .iter()

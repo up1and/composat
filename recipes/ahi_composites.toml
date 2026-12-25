@@ -36,3 +36,25 @@ native_resolution_m = 2000
 red   = { expr = "B08 - B10", min = -30.0, max = 0.0,   gamma = 1.0 }
 green = { expr = "B07 - B13", min = 0.0,   max = 55.0,  gamma = 1.0 }
 blue  = { expr = "B05 - B03", min = -70.0, max = 20.0,  gamma = 1.0 }
+
+[composites.true_color]
+type = "true_color"
+description = "High-precision True Color RGB (SunZ + Rayleigh + HybridGreen + 500m RatioSharpened + CIRA)"
+native_resolution_m = 500
+atmosphere = "us-standard"
+red   = { band = "B03", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+green = { kind = "hybrid_green", base = "B02", nir = "B04", fraction = 0.15, modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+blue  = { band = "B01", modifiers = ["sunz_corrected", "rayleigh_corrected"] }
+sharpen = { enabled = true, high_res_band = "B03", max_ratio = 1.5, min_ratio = 0.0, min_low_res_refl = 0.001 }
+enhancement = { kind = "cira_stretch" }
+
+[composites.true_color_raw]
+type = "true_color"
+description = "Raw True Color RGB (SunZ corrected B03/B02/B01, linear [0, 100]%)"
+native_resolution_m = 1000
+atmosphere = "us-standard"
+red   = { band = "B03", modifiers = ["sunz_corrected"] }
+green = { band = "B02", modifiers = ["sunz_corrected"] }
+blue  = { band = "B01", modifiers = ["sunz_corrected"] }
+sharpen = { enabled = false, high_res_band = "B03" }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }

@@ -6,9 +6,9 @@ use satrs_core::{
     compute_tile_angles, mjd_to_utc_string, pixel_angles, read_hsd_header_from_path,
     solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandId, BandResampler,
     BandStore, BandStoreMode, BigTiffMode, CalibMode, Calibrator, CompositeRequest, Compression,
-    GeosProjection, HsdDataset, PixelFormat, RecipeRegistry, RenderOptions, ResampleMethod,
-    ResampleScratch, SatellitePosition, Scene, TiffLayout, TileRect, DEFAULT_ANGLE_COARSE_STEP,
-    DEFAULT_LRU_BUDGET_BYTES,
+    GeosProjection, HsdDataset, PixelFormat, RayleighMode, RecipeRegistry, RenderOptions,
+    ResampleMethod, ResampleScratch, SatellitePosition, Scene, TiffLayout, TileRect,
+    DEFAULT_ANGLE_COARSE_STEP, DEFAULT_LRU_BUDGET_BYTES,
 };
 
 #[derive(Parser)]
@@ -118,12 +118,24 @@ enum Commands {
         /// Resampling kernel.
         #[arg(long, value_enum, default_value_t = CliResampleMethod::Bilinear)]
         method: CliResampleMethod,
-        /// Memory budget (MiB) for `MemoryBounded` BandStore caching.
+        /// Memory budget (e.g. `512`, `512M`, `1G`) for `MemoryBounded` BandStore caching.
         #[arg(long)]
-        memory_limit: Option<usize>,
+        memory_limit: Option<String>,
         /// Optional directory for temporary spill files.
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Optional directory containing precomputed `.rlut` Rayleigh lookup tables.
+        #[arg(long)]
+        lut_dir: Option<PathBuf>,
+        /// Fallback policy when `.rlut` Rayleigh lookup tables are missing.
+        #[arg(long, value_enum, default_value_t = CliRayleighFallback::None)]
+        rayleigh_fallback: CliRayleighFallback,
+        /// Optional native GEOS output resolution in meters (500, 1000, 2000) when `--proj` is omitted.
+        #[arg(long)]
+        resolution: Option<u32>,
+        /// Disable 500 m RatioSharpenedRGB sharpening for `true_color`.
+        #[arg(long, default_value_t = false)]
+        no_sharpen: bool,
         /// Optional external TOML/YAML recipe override file.
         #[arg(long)]
         recipe: Option<PathBuf>,
@@ -131,6 +143,12 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliRayleighFallback {
+    None,
+    Analytic,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -216,6 +234,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             method,
             memory_limit,
             cache_dir,
+            lut_dir,
+            rayleigh_fallback,
+            resolution,
+            no_sharpen,
             recipe,
             threads,
         } => cmd_render(
@@ -234,6 +256,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             method,
             memory_limit,
             cache_dir,
+            lut_dir,
+            rayleigh_fallback,
+            resolution,
+            no_sharpen,
             recipe,
             threads,
         )?,
@@ -733,6 +759,28 @@ fn cmd_list_composites(recipe: Option<PathBuf>) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+fn parse_memory_limit_bytes(s: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("empty --memory-limit value".into());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (num_str, mult): (&str, usize) = if let Some(n) = upper.strip_suffix("GIB").or_else(|| upper.strip_suffix('G')) {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("MIB").or_else(|| upper.strip_suffix('M')) {
+        (n, 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("KIB").or_else(|| upper.strip_suffix('K')) {
+        (n, 1024)
+    } else if let Some(n) = upper.strip_suffix('B') {
+        (n, 1)
+    } else {
+        // Bare integer interpreted as MiB for backwards compatibility.
+        (upper.as_str(), 1024 * 1024)
+    };
+    let value: usize = num_str.trim().parse()?;
+    Ok(value.saturating_mul(mult))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_render(
     input: &PathBuf,
@@ -748,8 +796,12 @@ fn cmd_render(
     format: CliPixelFormat,
     nodata: u8,
     method: CliResampleMethod,
-    memory_limit_mb: Option<usize>,
+    memory_limit: Option<String>,
     cache_dir: Option<PathBuf>,
+    lut_dir: Option<PathBuf>,
+    rayleigh_fallback: CliRayleighFallback,
+    resolution: Option<u32>,
+    no_sharpen: bool,
     recipe: Option<PathBuf>,
     threads: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -788,9 +840,9 @@ fn cmd_render(
         None => None,
     };
 
-    let store_mode = match (memory_limit_mb, cache_dir) {
-        (Some(mb), spill_dir) => BandStoreMode::MemoryBounded {
-            max_memory_bytes: mb.saturating_mul(1024 * 1024),
+    let store_mode = match (memory_limit, cache_dir) {
+        (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
+            max_memory_bytes: parse_memory_limit_bytes(&spec)?,
             spill_dir,
         },
         (None, Some(dir)) => BandStoreMode::SpillBacked {
@@ -801,12 +853,21 @@ fn cmd_render(
     };
 
     let mut scene = Scene::from_hsd_dir(input)?.with_band_store(store_mode);
+    if let Some(dir) = lut_dir {
+        scene = scene.with_lut_dir(dir);
+    }
     if let Some(path) = recipe {
         scene = scene.with_recipes_from_file(path)?;
     }
 
+    let rayleigh_mode = match rayleigh_fallback {
+        CliRayleighFallback::None => RayleighMode::LutRequired,
+        CliRayleighFallback::Analytic => RayleighMode::LutOrAnalytic,
+    };
+
     let options = RenderOptions {
         target_area,
+        native_resolution_m: resolution,
         layout: match layout {
             CliTiffLayout::Tiled => TiffLayout::Tiled {
                 tile_width: tile_size,
@@ -833,6 +894,8 @@ fn cmd_render(
             CliResampleMethod::Bilinear => ResampleMethod::Bilinear,
         },
         calib_mode: CalibMode::Nominal,
+        rayleigh_mode,
+        allow_sharpen: !no_sharpen,
         threads,
     };
 
@@ -842,14 +905,28 @@ fn cmd_render(
         let file_bytes = std::fs::metadata(&r.output_path)
             .map(|m| m.len())
             .unwrap_or(0);
+        let rayleigh_label = if r.stats.used_analytic_rayleigh {
+            "analytic"
+        } else if scene
+            .registry()
+            .get(&r.composite)
+            .map(|c| !c.rayleigh_bands().is_empty())
+            .unwrap_or(false)
+        {
+            "lut"
+        } else {
+            "none"
+        };
         println!(
-            "Rendered {:<20} -> {} | {}x{} | bigtiff={} | stream={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            "Rendered {:<20} -> {} | {}x{} | bigtiff={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
             r.composite,
             r.output_path.display(),
             r.width,
             r.height,
             r.is_bigtiff,
             r.stats.used_native_streaming,
+            rayleigh_label,
+            r.stats.sharpened,
             (file_bytes as f64) / (1024.0 * 1024.0),
             r.stats.tiles_written,
             r.elapsed
