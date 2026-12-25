@@ -23,6 +23,8 @@ use crate::writer::{
 pub struct CompositeRequest {
     pub composite: String,
     pub output_path: PathBuf,
+    /// Optional per-request target area overriding `RenderOptions::target_area`.
+    pub target_area: Option<AreaDefinition>,
 }
 
 impl CompositeRequest {
@@ -30,7 +32,13 @@ impl CompositeRequest {
         Self {
             composite: composite.into(),
             output_path: output_path.into(),
+            target_area: None,
         }
+    }
+
+    pub fn with_target_area(mut self, area: AreaDefinition) -> Self {
+        self.target_area = Some(area);
+        self
     }
 }
 
@@ -193,7 +201,7 @@ impl Scene {
                     &wavelengths_um,
                 )?;
             }
-            let target_area = match &options.target_area {
+            let target_area = match req.target_area.as_ref().or(options.target_area.as_ref()) {
                 Some(area) => area.clone(),
                 None => self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
             };
@@ -204,6 +212,7 @@ impl Scene {
         let effective_mode = match &self.store_mode {
             BandStoreMode::Auto => {
                 let can_stream = resolved.len() == 1
+                    && resolved[0].0.target_area.is_none()
                     && options.target_area.is_none()
                     && matches!(options.layout, TiffLayout::Stripped { .. })
                     && {

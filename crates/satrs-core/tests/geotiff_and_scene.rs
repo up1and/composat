@@ -796,3 +796,70 @@ fn test_scene_render_single_bands_float32_and_gray8() {
         assert!(!bad_out.exists(), "output file must not be created on error");
     }
 }
+
+#[test]
+fn test_scene_render_many_per_request_target_areas() {
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let w = 48u16;
+    let h = 48u16;
+    let pixels = vec![1000u16; (w as usize) * (h as usize)];
+
+    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
+
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let b13_segs = scene.dataset().band(satrs_core::BandId::B13).unwrap();
+    let native_b13 = AreaDefinition::from_band_segments(b13_segs).unwrap();
+    let geos: Arc<dyn satrs_core::Projection> =
+        Arc::new(GeosProjection::from_header(b13_segs.first_header()).unwrap());
+    let ext = native_b13.extent();
+    let area_hi = AreaDefinition::new(
+        "hi",
+        Arc::clone(&geos),
+        96,
+        96,
+        ext,
+    )
+    .unwrap();
+    let area_lo = AreaDefinition::new(
+        "lo",
+        Arc::clone(&geos),
+        24,
+        24,
+        ext,
+    )
+    .unwrap();
+
+    let requests = vec![
+        CompositeRequest::new("dust", out_dir.join("dust_hi.tif")).with_target_area(area_hi),
+        CompositeRequest::new("ash", out_dir.join("ash_lo.tif")).with_target_area(area_lo),
+    ];
+
+    let reports = scene
+        .render_many(
+            &requests,
+            &RenderOptions {
+                layout: TiffLayout::Tiled {
+                    tile_width: 32,
+                    tile_height: 32,
+                },
+                compression: Compression::Deflate,
+                format: PixelFormat::Rgba8,
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!((reports[0].width, reports[0].height), (96, 96));
+    assert_eq!((reports[1].width, reports[1].height), (24, 24));
+    // `dust` and `ash` share B11, B13, B15 (3 unique segments), decompressed once each.
+    assert_eq!(reports[1].store_stats.segments_decompressed, 3);
+}

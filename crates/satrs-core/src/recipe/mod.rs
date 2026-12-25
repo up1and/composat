@@ -566,7 +566,8 @@ impl CompositeRecipe {
     }
 
     /// Resolve the default native output resolution in meters when no target area is specified.
-    /// Uses explicit `native_resolution_m` if set, otherwise the coarsest band's nominal resolution.
+    /// Uses explicit `native_resolution_m` if set, otherwise the finest (minimum) nominal
+    /// resolution among `required_bands()`.
     pub fn default_native_resolution_m(&self) -> u32 {
         if let Some(res) = self.native_resolution_m {
             return res;
@@ -574,7 +575,7 @@ impl CompositeRecipe {
         self.required_bands()
             .into_iter()
             .map(BandId::nominal_resolution_m)
-            .max()
+            .min()
             .unwrap_or(2000)
     }
 }

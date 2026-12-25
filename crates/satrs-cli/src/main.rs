@@ -139,7 +139,7 @@ enum Commands {
         /// Fallback policy when `.rlut` Rayleigh lookup tables are missing.
         #[arg(long, value_enum, default_value_t = CliRayleighFallback::None)]
         rayleigh_fallback: CliRayleighFallback,
-        /// Target resolution in meters (native GEOS resolution when `--proj`/`--bbox` omitted; grid step when `--bbox` or `--proj`+`--extent` is used without `--size`).
+        /// Override target resolution in meters for all outputs (default: each composite's finest band resolution).
         #[arg(long)]
         resolution: Option<u32>,
         /// Disable 500 m RatioSharpenedRGB sharpening for `true_color`.
@@ -539,25 +539,26 @@ fn parse_size(s: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     Ok((w.trim().parse()?, h.trim().parse()?))
 }
 
-fn resolve_target_area(
-    proj: Option<String>,
-    extent: Option<String>,
-    bbox: Option<String>,
-    size: Option<String>,
+fn resolve_target_area_for_resolution(
+    proj: Option<&str>,
+    extent: Option<&str>,
+    bbox: Option<&str>,
+    size: Option<&str>,
     resolution: Option<u32>,
+    default_resolution_m: u32,
 ) -> Result<Option<AreaDefinition>, Box<dyn std::error::Error>> {
     if bbox.is_some() && extent.is_some() {
         return Err("cannot specify both --bbox and --extent".into());
     }
     if let Some(bbox_str) = bbox {
-        let proj_spec = proj.as_deref().unwrap_or("EPSG:4326");
-        let bbox_deg = parse_extent(&bbox_str)
+        let proj_spec = proj.unwrap_or("EPSG:4326");
+        let bbox_deg = parse_extent(bbox_str)
             .map_err(|_| format!("invalid --bbox '{bbox_str}': expected lon_min,lat_min,lon_max,lat_max"))?;
         let area = if let Some(sz) = size {
-            let (dw, dh) = parse_size(&sz)?;
+            let (dw, dh) = parse_size(sz)?;
             AreaDefinition::from_lonlat_bbox("cli_target", proj_spec, bbox_deg, dw, dh)?
         } else {
-            let res_m = resolution.unwrap_or(2000) as f64;
+            let res_m = resolution.unwrap_or(default_resolution_m) as f64;
             AreaDefinition::from_lonlat_bbox_resolution("cli_target", proj_spec, bbox_deg, res_m)?
         };
         return Ok(Some(area));
@@ -565,20 +566,21 @@ fn resolve_target_area(
 
     if let Some(spec) = proj {
         let ext = match extent {
-            Some(e) => parse_extent(&e)?,
+            Some(e) => parse_extent(e)?,
             None => [100.0, 10.0, 145.0, 45.0],
         };
         let (dw, dh) = if let Some(sz) = size {
-            parse_size(&sz)?
-        } else if let Some(res) = resolution {
-            let p = satrs_core::Proj4Projection::from_proj4(&spec)?;
+            parse_size(sz)?
+        } else if resolution.is_some() || extent.is_some() {
+            let res_m = resolution.unwrap_or(default_resolution_m) as f64;
+            let p = satrs_core::Proj4Projection::from_proj4(spec)?;
             let step = match p.crs_descriptor() {
                 satrs_core::CrsDescriptor::GeographicWgs84
                 | satrs_core::CrsDescriptor::Proj4 {
                     is_geographic: true,
                     ..
-                } => (res as f64) / 111_320.0,
-                _ => res as f64,
+                } => res_m / 111_320.0,
+                _ => res_m,
             };
             let w = ((ext[2] - ext[0]) / step).round().max(1.0) as usize;
             let h = ((ext[3] - ext[1]) / step).round().max(1.0) as usize;
@@ -586,7 +588,7 @@ fn resolve_target_area(
         } else {
             (1000, 1000)
         };
-        return Ok(Some(AreaDefinition::from_proj4("cli_target", &spec, dw, dh, ext)?));
+        return Ok(Some(AreaDefinition::from_proj4("cli_target", spec, dw, dh, ext)?));
     }
 
     Ok(None)
@@ -716,7 +718,14 @@ fn cmd_verify_geo(
     }
 
     // Build target AreaDefinition for tiled resampling.
-    let target_area = match resolve_target_area(proj, extent, bbox, size, None)? {
+    let target_area = match resolve_target_area_for_resolution(
+        proj.as_deref(),
+        extent.as_deref(),
+        bbox.as_deref(),
+        size.as_deref(),
+        None,
+        band.nominal_resolution_m(),
+    )? {
         Some(area) => area,
         None => {
             if let Ok(b01) = ds.band(BandId::B01) {
@@ -876,19 +885,6 @@ fn cmd_render(
         return Err("no composite names provided via --composites".into());
     }
 
-    let requests: Vec<CompositeRequest> = if names.len() == 1 && output.is_some() {
-        vec![CompositeRequest::new(&names[0], output.unwrap())]
-    } else {
-        let dir = out_dir.unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&dir)?;
-        names
-            .iter()
-            .map(|name| CompositeRequest::new(name, dir.join(format!("{name}.tif"))))
-            .collect()
-    };
-
-    let target_area = resolve_target_area(proj, extent, bbox, size, resolution)?;
-
     let store_mode = match (memory_limit, cache_dir) {
         (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
             max_memory_bytes: parse_memory_limit_bytes(&spec)?,
@@ -912,13 +908,50 @@ fn cmd_render(
         scene = scene.with_recipes_from_file(path)?;
     }
 
+    let single_output = if names.len() == 1 { output } else { None };
+    let out_dir_path = if single_output.is_none() {
+        let dir = out_dir.unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut requests: Vec<CompositeRequest> = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        let resolved_recipe = scene.registry().resolve(name)?;
+        let default_res = resolved_recipe.default_native_resolution_m();
+        let req_area = resolve_target_area_for_resolution(
+            proj.as_deref(),
+            extent.as_deref(),
+            bbox.as_deref(),
+            size.as_deref(),
+            resolution,
+            default_res,
+        )?;
+        let out_path = if idx == 0 {
+            if let Some(ref p) = single_output {
+                p.clone()
+            } else {
+                out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
+            }
+        } else {
+            out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
+        };
+        let mut req = CompositeRequest::new(name, out_path);
+        if let Some(area) = req_area {
+            req = req.with_target_area(area);
+        }
+        requests.push(req);
+    }
+
     let rayleigh_mode = match rayleigh_fallback {
         CliRayleighFallback::None => RayleighMode::LutRequired,
         CliRayleighFallback::Analytic => RayleighMode::LutOrAnalytic,
     };
 
     let options = RenderOptions {
-        target_area,
+        target_area: None,
         native_resolution_m: resolution,
         layout: match layout {
             CliTiffLayout::Tiled => TiffLayout::Tiled {

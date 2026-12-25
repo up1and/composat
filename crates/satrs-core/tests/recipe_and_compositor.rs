@@ -177,7 +177,8 @@ fn test_builtin_recipes_load_and_validate() {
     }
 
     let conv = reg.get("convection").unwrap();
-    assert_eq!(conv.native_resolution_m, Some(2000));
+    assert_eq!(conv.native_resolution_m, None);
+    assert_eq!(conv.default_native_resolution_m(), 500);
     assert_eq!(
         conv.required_bands(),
         vec![
@@ -189,6 +190,36 @@ fn test_builtin_recipes_load_and_validate() {
             BandId::B13
         ]
     );
+
+    // Built-in composites default to each composite's finest band resolution.
+    for (name, expected_res) in [
+        ("true_color", 500),
+        ("true_color_with_night_ir", 500),
+        ("geo_color", 500),
+        ("natural_color", 500),
+        ("convection", 500),
+        ("cloud_phase_distinction", 500),
+        ("day_microphysics", 1000),
+        ("snow", 1000),
+        ("colorized_ir_clouds", 2000),
+        ("airmass", 2000),
+        ("dust", 2000),
+        ("ash", 2000),
+        ("night_microphysics", 2000),
+        ("fog", 2000),
+        ("fire_temperature", 2000),
+        ("cloudtop", 2000),
+        ("simple_water_vapor", 2000),
+        ("differential_water_vapor", 2000),
+    ] {
+        let comp = reg.get(name).unwrap();
+        assert_eq!(comp.native_resolution_m, None, "{name} should not hardcode native_resolution_m");
+        assert_eq!(
+            comp.default_native_resolution_m(),
+            expected_res,
+            "{name} expected finest resolution {expected_res}"
+        );
+    }
 }
 
 #[test]
@@ -206,6 +237,7 @@ blue  = { expr = "B13", min = 260.0, max = 290.0 }
 
 [composites.hybrid_test]
 type = "rgb_diff"
+native_resolution_m = 2000
 red   = { expr = "B03", min = 0.0, max = 100.0 }
 green = { expr = "0.85 * B02 + 0.15 * B04", min = 0.0, max = 100.0 }
 blue  = { expr = "B01", min = 0.0, max = 100.0 }
@@ -216,6 +248,8 @@ blue  = { expr = "B01", min = 0.0, max = 100.0 }
         assert!((green.stretch.gamma - 2.0).abs() < 1e-6);
     }
     let hybrid = reg.get("hybrid_test").unwrap();
+    assert_eq!(hybrid.native_resolution_m, Some(2000));
+    assert_eq!(hybrid.default_native_resolution_m(), 2000);
     if let CompositeKind::RgbDiff { green, .. } = &hybrid.kind {
         assert!(matches!(green.expr, ChannelExpr::Linear(_)));
     }
