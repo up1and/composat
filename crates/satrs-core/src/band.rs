@@ -160,6 +160,8 @@ pub enum PhysicalQuantity {
     ReflectancePercent,
     /// Equivalent blackbody brightness temperature in Kelvin.
     BrightnessTemperatureK,
+    /// Spectral radiance in `W m-2 sr-1 um-1`.
+    Radiance,
 }
 
 impl PhysicalQuantity {
@@ -168,6 +170,7 @@ impl PhysicalQuantity {
         match self {
             Self::ReflectancePercent => "%",
             Self::BrightnessTemperatureK => "K",
+            Self::Radiance => "W m-2 sr-1 um-1",
         }
     }
 }
@@ -177,6 +180,7 @@ impl fmt::Display for PhysicalQuantity {
         match self {
             Self::ReflectancePercent => f.write_str("reflectance (%)"),
             Self::BrightnessTemperatureK => f.write_str("brightness temperature (K)"),
+            Self::Radiance => f.write_str("radiance (W m-2 sr-1 um-1)"),
         }
     }
 }

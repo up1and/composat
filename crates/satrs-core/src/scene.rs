@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::band::BandId;
+use crate::compositor::NightBackground;
 use crate::enhancer::PixelFormat;
 use crate::error::Result;
 use crate::geo::AreaDefinition;
@@ -91,6 +93,7 @@ pub struct Scene {
     dataset: HsdDataset,
     store_mode: BandStoreMode,
     lut_dir: Option<PathBuf>,
+    night_background: Option<Arc<NightBackground>>,
     registry: RecipeRegistry,
 }
 
@@ -106,6 +109,7 @@ impl Scene {
             dataset,
             store_mode: BandStoreMode::Auto,
             lut_dir: None,
+            night_background: None,
             registry,
         })
     }
@@ -118,6 +122,11 @@ impl Scene {
     pub fn with_lut_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.lut_dir = Some(dir.into());
         self
+    }
+
+    pub fn with_night_background(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        self.night_background = Some(Arc::new(NightBackground::from_tiff(path)?));
+        Ok(self)
     }
 
     pub fn with_recipes_from_file(mut self, path: impl AsRef<Path>) -> Result<Self> {
@@ -228,6 +237,7 @@ impl Scene {
             lut_dir: self.lut_dir.clone(),
             allow_sharpen: options.allow_sharpen,
             angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
+            night_background: self.night_background.clone(),
         };
 
         let mut reports = Vec::with_capacity(resolved.len());

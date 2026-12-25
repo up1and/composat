@@ -22,6 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde-saphyr = "1"
 tempfile = "3"
 thiserror = "2"
+tiff = "0.9"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

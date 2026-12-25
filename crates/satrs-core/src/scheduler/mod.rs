@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
@@ -7,6 +8,7 @@ use rayon::prelude::*;
 use crate::band::BandId;
 use crate::compositor::{
     evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
+    NightBackground,
 };
 use crate::enhancer::PixelFormat;
 use crate::error::{Result, SatrsError};
@@ -36,6 +38,7 @@ pub struct ScheduleOptions {
     pub lut_dir: Option<PathBuf>,
     pub allow_sharpen: bool,
     pub angle_coarse_step: usize,
+    pub night_background: Option<Arc<NightBackground>>,
 }
 
 impl Default for ScheduleOptions {
@@ -50,6 +53,7 @@ impl Default for ScheduleOptions {
             lut_dir: None,
             allow_sharpen: true,
             angle_coarse_step: DEFAULT_ANGLE_COARSE_STEP,
+            night_background: None,
         }
     }
 }
@@ -111,14 +115,25 @@ impl TileScheduler {
         }
 
         // Check whether all required bands are available and complete.
+        let calib_target = recipe.calibration_target();
         let mut band_resamplers = Vec::with_capacity(required_bands.len());
         let mut wavelengths_um = Vec::with_capacity(required_bands.len());
         for &band in &required_bands {
             let segs = store.dataset().band(band)?;
             segs.ensure_complete()?;
             wavelengths_um.push((band, segs.first_header().calib.central_wavelength_um));
-            band_resamplers.push(BandResampler::new(store, band, options.calib_mode)?);
+            band_resamplers.push(BandResampler::new_with_target(
+                store,
+                band,
+                options.calib_mode,
+                calib_target,
+            )?);
         }
+        let nir_wavelength_um = wavelengths_um
+            .iter()
+            .find(|(b, _)| *b == BandId::B07)
+            .map(|(_, wl)| *wl)
+            .unwrap_or(3.885);
 
         // Resolve solar/satellite geometry once if needed by modifiers.
         let sun_sat = if recipe.requires_angles() {
@@ -179,6 +194,7 @@ impl TileScheduler {
                     rayleigh_set.as_ref(),
                     used_analytic_rayleigh,
                     enable_sharpen,
+                    nir_wavelength_um,
                     writer.as_mut(),
                 )?;
                 writer.finish()?;
@@ -229,6 +245,7 @@ impl TileScheduler {
         let channel_cap = ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2));
         let (tx, rx) = bounded::<RenderedTile>(channel_cap);
         let rayleigh_ref = rayleigh_set.as_ref();
+        let night_bg_ref = options.night_background.as_deref();
         let angle_step = options.angle_coarse_step;
         let resample_method = options.resample_method;
         let format = options.format;
@@ -332,6 +349,10 @@ impl TileScheduler {
                                 angles: angles_opt,
                                 rayleigh: rayleigh_ref,
                                 enable_sharpen,
+                                target_area: Some(target_area),
+                                tile_origin: (job.rect.x, job.rect.y),
+                                night_background: night_bg_ref,
+                                nir_wavelength_um,
                             };
 
                             let mut out_bytes = vec![0u8; px_count * spp];
@@ -396,17 +417,23 @@ impl TileScheduler {
         rayleigh_set: Option<&RayleighBandSet>,
         used_analytic_rayleigh: bool,
         enable_sharpen: bool,
+        nir_wavelength_um: f64,
         writer: &mut dyn ImageWriter,
     ) -> Result<RenderStats> {
         let width = target_area.width();
         let height = target_area.height();
         let spp = options.format.samples_per_pixel();
+        let calib_target = recipe.calibration_target();
 
         let mut streams = Vec::with_capacity(required_bands.len());
         let mut luts = Vec::with_capacity(required_bands.len());
         for &band in required_bands {
             let segs = store.dataset().band(band)?;
-            let cal = Calibrator::from_header(segs.first_header(), options.calib_mode)?;
+            let cal = Calibrator::from_header_with_target(
+                segs.first_header(),
+                options.calib_mode,
+                calib_target,
+            )?;
             luts.push(cal.build_lut());
             streams.push(store.stream_rows(band, rows_per_strip)?);
         }
@@ -479,6 +506,10 @@ impl TileScheduler {
                 angles: angles_opt,
                 rayleigh: rayleigh_set,
                 enable_sharpen,
+                target_area: Some(target_area),
+                tile_origin: (0, cur_y),
+                night_background: options.night_background.as_deref(),
+                nir_wavelength_um,
             };
 
             out_bytes.resize(px_count * spp, 0);

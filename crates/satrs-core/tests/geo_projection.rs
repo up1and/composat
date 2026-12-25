@@ -202,3 +202,58 @@ fn test_proj4_4326_3857_lcc_stere_roundtrip() {
         assert!((y - expected_y).abs() < 1e-3, "3857 y mismatch");
     }
 }
+
+#[test]
+fn test_web_mercator_aliases_bbox_and_tile_latitude() {
+    use satrs_core::{
+        compute_tile_angles, solar_position_from_mjd, CrsDescriptor, SatellitePosition, TileRect,
+        DEFAULT_ANGLE_COARSE_STEP,
+    };
+
+    for alias in ["EPSG:3857", "web_mercator", "WebMercator", "mercator"] {
+        let p = Proj4Projection::from_proj4(alias).unwrap();
+        assert_eq!(p.crs_descriptor(), CrsDescriptor::WebMercator, "alias={alias}");
+    }
+
+    let bbox = [75.0, 0.0, 160.0, 55.0];
+    let area = AreaDefinition::from_lonlat_bbox_resolution("wm_asia", "EPSG:3857", bbox, 2000.0)
+        .unwrap();
+    let ext = area.extent();
+    assert!((ext[0] - 8_348_961.805).abs() < 1.0, "min_x={}", ext[0]);
+    assert!(ext[1].abs() < 1e-6, "min_y={}", ext[1]);
+    assert!((ext[2] - 17_811_118.517).abs() < 1.0, "max_x={}", ext[2]);
+    assert!((ext[3] - 7_361_866.113).abs() < 1.0, "max_y={}", ext[3]);
+    assert_eq!((area.width(), area.height()), (4731, 3681));
+
+    // Check explicit-size bbox constructor & corner lon/lat mapping.
+    let area_small =
+        AreaDefinition::from_lonlat_bbox("wm_small", "web_mercator", bbox, 100, 80).unwrap();
+    let (lon_nw, lat_nw) = area_small.pixel_to_lonlat(-0.5, -0.5).unwrap();
+    let (lon_se, lat_se) = area_small.pixel_to_lonlat(99.5, 79.5).unwrap();
+    assert!((lon_nw - 75.0).abs() < 1e-6 && (lat_nw - 55.0).abs() < 1e-6);
+    assert!((lon_se - 160.0).abs() < 1e-6 && (lat_se - 0.0).abs() < 1e-6);
+
+    // Latitude > 85.0511 deg must be rejected for Web Mercator.
+    assert!(AreaDefinition::from_lonlat_bbox("bad_wm", "EPSG:3857", [0.0, 0.0, 10.0, 89.0], 10, 10).is_err());
+
+    // TileAngles::latitude must match pixel_to_lonlat accurately.
+    let sun = solar_position_from_mjd(61399.097);
+    let sat = SatellitePosition {
+        lon_deg: 140.7,
+        lat_deg: 0.0,
+        r_s_km: 42164.0,
+        r_eq_km: 6378.137,
+        r_pol_km: 6356.7523,
+    };
+    let rect = TileRect::new(0, 0, 100, 80);
+    let angles = compute_tile_angles(&area_small, rect, sun, sat, DEFAULT_ANGLE_COARSE_STEP);
+    assert_eq!(angles.latitude.len(), 100 * 80);
+    for (lx, ly) in [(0, 0), (50, 40), (99, 79)] {
+        let (_, expected_lat) = area_small.pixel_to_lonlat(lx as f64, ly as f64).unwrap();
+        let got_lat = angles.latitude[ly * 100 + lx] as f64;
+        assert!(
+            (got_lat - expected_lat).abs() < 0.05,
+            "lat mismatch at ({lx},{ly}): got={got_lat}, expected={expected_lat}"
+        );
+    }
+}

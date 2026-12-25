@@ -1,6 +1,6 @@
 use satrs_core::{
-    encode_rgb_tile, BandId, ChannelExpr, ChannelStretch, CompositeKind, PixelFormat,
-    RecipeRegistry, SatrsError,
+    encode_colorized_tile, encode_rgb_tile, BandId, CalibrationTarget, ChannelExpr, ChannelStretch,
+    CompositeKind, PixelFormat, RecipeRegistry, SatrsError,
 };
 use tempfile::TempDir;
 
@@ -8,17 +8,150 @@ use tempfile::TempDir;
 fn test_builtin_recipes_load_and_validate() {
     let reg = RecipeRegistry::builtin().expect("built-in recipes must load cleanly");
     for name in [
+        "true_color",
+        "true_color_with_night_ir",
+        "geo_color",
+        "colorized_ir_clouds",
+        "natural_color",
         "airmass",
         "dust",
         "ash",
         "night_microphysics",
+        "fog",
+        "day_microphysics",
         "convection",
+        "fire_temperature",
+        "cloud_phase_distinction",
+        "cloudtop",
+        "simple_water_vapor",
+        "differential_water_vapor",
+        "snow",
     ] {
         let comp = reg
             .get(name)
             .unwrap_or_else(|e| panic!("missing built-in composite '{name}': {e}"));
         assert!(!comp.required_bands().is_empty());
     }
+    assert_eq!(reg.list().len(), 18);
+
+    // Removed legacy aliases must not be present.
+    for removed in [
+        "true_color_raw",
+        "fog_ahi",
+        "day_microphysics_ahi",
+        "water_vapors1",
+        "mid_vapor",
+        "solar_reflectance_39um",
+    ] {
+        assert!(reg.get(removed).is_err(), "expected '{removed}' to be removed");
+    }
+
+    let fog = reg.get("fog").unwrap();
+    assert_eq!(
+        fog.required_bands(),
+        vec![BandId::B11, BandId::B13, BandId::B14, BandId::B15]
+    );
+    if let CompositeKind::RgbDiff { red, green, blue } = &fog.kind {
+        assert_eq!(red.expr, ChannelExpr::Difference(BandId::B15, BandId::B13));
+        assert_eq!((red.stretch.min, red.stretch.max), (-4.0, 2.0));
+        assert_eq!(green.expr, ChannelExpr::Difference(BandId::B14, BandId::B11));
+        assert_eq!((green.stretch.min, green.stretch.max), (0.0, 6.0));
+        assert_eq!(blue.expr, ChannelExpr::Band(BandId::B13));
+        assert_eq!((blue.stretch.min, blue.stretch.max), (243.0, 283.0));
+    } else {
+        panic!("expected fog to be RgbDiff");
+    }
+
+    let dm = reg.get("day_microphysics").unwrap();
+    assert!(dm.requires_angles());
+    assert_eq!(
+        dm.required_bands(),
+        vec![BandId::B04, BandId::B07, BandId::B13, BandId::B14, BandId::B16]
+    );
+    if let CompositeKind::RgbDiff { green, blue, .. } = &dm.kind {
+        assert!(matches!(green.expr, ChannelExpr::NirReflectance { .. }));
+        assert!((green.stretch.gamma - 2.5).abs() < 1e-6);
+        assert_eq!((blue.stretch.min, blue.stretch.max), (203.0, 323.0));
+    } else {
+        panic!("expected day_microphysics to be RgbDiff");
+    }
+
+    let fire = reg.get("fire_temperature").unwrap();
+    assert_eq!(fire.calibration_target(), CalibrationTarget::Radiance);
+    assert_eq!(
+        fire.required_bands(),
+        vec![BandId::B05, BandId::B06, BandId::B07]
+    );
+
+    let cpd = reg.get("cloud_phase_distinction").unwrap();
+    assert_eq!(
+        cpd.required_bands(),
+        vec![BandId::B03, BandId::B05, BandId::B13]
+    );
+
+    let ct = reg.get("cloudtop").unwrap();
+    assert_eq!(
+        ct.required_bands(),
+        vec![BandId::B07, BandId::B14, BandId::B15]
+    );
+
+    let swv = reg.get("simple_water_vapor").unwrap();
+    assert_eq!(
+        swv.required_bands(),
+        vec![BandId::B08, BandId::B10, BandId::B13]
+    );
+    if let CompositeKind::RgbDiff { red, green, blue } = &swv.kind {
+        assert!((red.stretch.min - 278.96).abs() < 1e-4 && (red.stretch.max - 202.29).abs() < 1e-4);
+        assert!((red.stretch.gamma - 10.0).abs() < 1e-5);
+        assert!((green.stretch.gamma - 5.5).abs() < 1e-5);
+        assert!((blue.stretch.gamma - 5.5).abs() < 1e-5);
+    } else {
+        panic!("expected simple_water_vapor to be RgbDiff");
+    }
+
+    let dwv = reg.get("differential_water_vapor").unwrap();
+    assert_eq!(dwv.required_bands(), vec![BandId::B08, BandId::B10]);
+    if let CompositeKind::RgbDiff { red, green, blue } = &dwv.kind {
+        assert_eq!(red.expr, ChannelExpr::Difference(BandId::B10, BandId::B08));
+        assert_eq!((red.stretch.min, red.stretch.max), (30.0, -3.0));
+        assert!((red.stretch.gamma - 3.5).abs() < 1e-5);
+        assert!((green.stretch.gamma - 2.5).abs() < 1e-5);
+        assert!((blue.stretch.gamma - 2.5).abs() < 1e-5);
+    } else {
+        panic!("expected differential_water_vapor to be RgbDiff");
+    }
+
+    let snow = reg.get("snow").unwrap();
+    assert!(snow.requires_angles());
+    assert_eq!(
+        snow.required_bands(),
+        vec![BandId::B04, BandId::B05, BandId::B07, BandId::B14, BandId::B16]
+    );
+    if let CompositeKind::RgbDiff { red, green, blue } = &snow.kind {
+        assert!(matches!(blue.expr, ChannelExpr::NirReflectance { .. }));
+        assert!((red.stretch.gamma - 1.7).abs() < 1e-6);
+        assert!((green.stretch.gamma - 1.7).abs() < 1e-6);
+        assert!((blue.stretch.gamma - 1.7).abs() < 1e-6);
+    } else {
+        panic!("expected snow to be RgbDiff");
+    }
+
+    let cir = reg.get("colorized_ir_clouds").unwrap();
+    assert_eq!(cir.required_bands(), vec![BandId::B13]);
+    assert!(matches!(cir.kind, CompositeKind::ColorizedBand { .. }));
+
+    let nat = reg.get("natural_color").unwrap();
+    assert_eq!(nat.required_bands(), vec![BandId::B03, BandId::B04, BandId::B05]);
+    assert!(nat.rayleigh_bands().is_empty());
+    assert!(nat.sharpen_enabled());
+
+    let tcn = reg.get("true_color_with_night_ir").unwrap();
+    assert!(tcn.requires_angles() && tcn.uses_night_background());
+    assert_eq!(tcn.rayleigh_bands(), vec![BandId::B01, BandId::B02, BandId::B03]);
+
+    let gc = reg.get("geo_color").unwrap();
+    assert!(gc.requires_angles() && gc.uses_night_background());
+    assert_eq!(gc.rayleigh_bands(), vec![BandId::B01, BandId::B02, BandId::B03]);
 
     let dust = reg.get("dust").unwrap();
     assert_eq!(
@@ -170,4 +303,28 @@ fn test_stretch_inverted_range_gamma_and_nan_quantization() {
         &mut rgb,
     );
     assert_eq!(&rgb[9..12], &[7, 7, 7]);
+}
+
+#[test]
+fn test_colorized_ir_clouds_colormap() {
+    let reg = RecipeRegistry::builtin().unwrap();
+    let cir = reg.get("colorized_ir_clouds").unwrap();
+    let colormap = match &cir.kind {
+        CompositeKind::ColorizedBand { colormap, .. } => colormap,
+        _ => panic!("expected ColorizedBand"),
+    };
+
+    // 193.15 K -> spectral crimson [158, 1, 66]
+    // 253.14 K -> spectral purple [94, 79, 162]
+    // 253.15 K -> greys white [255, 255, 255]
+    // 303.15 K -> greys black [0, 0, 0]
+    // NaN -> transparent [0, 0, 0, 0]
+    let vals = [193.15f32, 253.14, 253.15, 303.15, f32::NAN];
+    let mut out = vec![0u8; vals.len() * 4];
+    encode_colorized_tile(&vals, colormap, PixelFormat::Rgba8, &mut out);
+    assert_eq!(&out[0..4], &[158, 1, 66, 255]);
+    assert_eq!(&out[4..8], &[94, 79, 162, 255]);
+    assert_eq!(&out[8..12], &[255, 255, 255, 255]);
+    assert_eq!(&out[12..16], &[0, 0, 0, 255]);
+    assert_eq!(&out[16..20], &[0, 0, 0, 0]);
 }

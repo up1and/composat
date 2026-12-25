@@ -286,6 +286,302 @@ pub enum RgbEnhancement {
     PiecewiseLinear(PiecewiseLinearStretch),
 }
 
+/// Apply an `RgbEnhancement` in place, normalizing physical channel values into `[0.0, 1.0]`.
+/// Preserves `NaN`.
+pub fn apply_enhancement_in_place(
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+    enhancement: &RgbEnhancement,
+) {
+    let n = r.len();
+    debug_assert_eq!(g.len(), n);
+    debug_assert_eq!(b.len(), n);
+    match enhancement {
+        RgbEnhancement::PerChannel { red, green, blue } => {
+            for i in 0..n {
+                r[i] = red.apply_pixel(r[i]);
+                g[i] = green.apply_pixel(g[i]);
+                b[i] = blue.apply_pixel(b[i]);
+            }
+        }
+        RgbEnhancement::CiraStretch => {
+            for i in 0..n {
+                r[i] = cira_stretch_pixel(r[i]);
+                g[i] = cira_stretch_pixel(g[i]);
+                b[i] = cira_stretch_pixel(b[i]);
+            }
+        }
+        RgbEnhancement::PiecewiseLinear(pw) => {
+            for i in 0..n {
+                r[i] = pw.apply_pixel(r[i]);
+                g[i] = pw.apply_pixel(g[i]);
+                b[i] = pw.apply_pixel(b[i]);
+            }
+        }
+    }
+}
+
+/// Pack already-normalized `[0.0, 1.0]` RGB planes into RGBA8 or RGB8 bytes, masking `NaN`s.
+pub fn encode_unit_rgb_tile(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    format: PixelFormat,
+    out: &mut [u8],
+) {
+    let n = r.len();
+    debug_assert_eq!(g.len(), n);
+    debug_assert_eq!(b.len(), n);
+    debug_assert_eq!(out.len(), n * format.samples_per_pixel());
+    match format {
+        PixelFormat::Rgba8 => {
+            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+                let rv = r[i];
+                let gv = g[i];
+                let bv = b[i];
+                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                    dst[2] = 0;
+                    dst[3] = 0;
+                } else {
+                    dst[0] = quantize_unit_to_u8(rv);
+                    dst[1] = quantize_unit_to_u8(gv);
+                    dst[2] = quantize_unit_to_u8(bv);
+                    dst[3] = 255;
+                }
+            }
+        }
+        PixelFormat::Rgb8 { nodata } => {
+            for (i, dst) in out.chunks_exact_mut(3).enumerate() {
+                let rv = r[i];
+                let gv = g[i];
+                let bv = b[i];
+                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+                    dst[0] = nodata;
+                    dst[1] = nodata;
+                    dst[2] = nodata;
+                } else {
+                    dst[0] = quantize_unit_to_u8(rv);
+                    dst[1] = quantize_unit_to_u8(gv);
+                    dst[2] = quantize_unit_to_u8(bv);
+                }
+            }
+        }
+    }
+}
+
+/// Single RGB control point along a piecewise-linear colormap.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ColorStop {
+    pub value: f32,
+    pub rgb: [f32; 3],
+}
+
+/// Multi-segment named colormap specification (`palette_name` mapped to `[min_value, max_value]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColormapSegmentSpec {
+    pub palette: String,
+    pub min_value: f32,
+    pub max_value: f32,
+}
+
+const PALETTE_SPECTRAL: [[u8; 3]; 11] = [
+    [158, 1, 66],
+    [213, 62, 79],
+    [244, 109, 67],
+    [253, 174, 97],
+    [254, 224, 139],
+    [255, 255, 191],
+    [230, 245, 152],
+    [171, 221, 164],
+    [102, 194, 165],
+    [50, 136, 189],
+    [94, 79, 162],
+];
+
+const PALETTE_GREYS: [[u8; 3]; 9] = [
+    [255, 255, 255],
+    [240, 240, 240],
+    [217, 217, 217],
+    [189, 189, 189],
+    [150, 150, 150],
+    [115, 115, 115],
+    [82, 82, 82],
+    [37, 37, 37],
+    [0, 0, 0],
+];
+
+fn lookup_named_palette(name: &str) -> Result<Vec<[f32; 3]>> {
+    let inv_255 = 1.0f32 / 255.0f32;
+    let convert = |slice: &[[u8; 3]], rev: bool| -> Vec<[f32; 3]> {
+        let mut out: Vec<[f32; 3]> = slice
+            .iter()
+            .map(|c| [c[0] as f32 * inv_255, c[1] as f32 * inv_255, c[2] as f32 * inv_255])
+            .collect();
+        if rev {
+            out.reverse();
+        }
+        out
+    };
+    match name.trim().to_ascii_lowercase().as_str() {
+        "spectral" => Ok(convert(&PALETTE_SPECTRAL, false)),
+        "spectral_r" => Ok(convert(&PALETTE_SPECTRAL, true)),
+        "greys" => Ok(convert(&PALETTE_GREYS, false)),
+        "greys_r" => Ok(convert(&PALETTE_GREYS, true)),
+        other => Err(SatrsError::Recipe(format!(
+            "unknown colormap palette '{other}' (expected 'spectral', 'spectral_r', 'greys', or 'greys_r')"
+        ))),
+    }
+}
+
+/// Piecewise-linear RGB colormap for single-band colorized composites (e.g. `colorized_ir_clouds`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Colormap {
+    stops: Vec<ColorStop>,
+}
+
+impl Colormap {
+    pub fn from_stops(stops: Vec<ColorStop>) -> Result<Self> {
+        if stops.len() < 2 {
+            return Err(SatrsError::Recipe(
+                "colormap requires at least 2 color stops".to_string(),
+            ));
+        }
+        for s in &stops {
+            if !s.value.is_finite() || !s.rgb.iter().all(|c| c.is_finite()) {
+                return Err(SatrsError::Recipe(
+                    "colormap stop values and RGB entries must be finite".to_string(),
+                ));
+            }
+        }
+        for w in stops.windows(2) {
+            if w[1].value < w[0].value {
+                return Err(SatrsError::Recipe(format!(
+                    "colormap stop values must be non-decreasing ({} > {})",
+                    w[0].value, w[1].value
+                )));
+            }
+        }
+        Ok(Self { stops })
+    }
+
+    pub fn from_segments(segments: &[ColormapSegmentSpec]) -> Result<Self> {
+        if segments.is_empty() {
+            return Err(SatrsError::Recipe(
+                "colorized_band requires at least one palette segment".to_string(),
+            ));
+        }
+        let mut stops = Vec::new();
+        for seg in segments {
+            if !seg.min_value.is_finite()
+                || !seg.max_value.is_finite()
+                || seg.max_value <= seg.min_value
+            {
+                return Err(SatrsError::Recipe(format!(
+                    "palette '{}' requires finite max_value > min_value (got {}, {})",
+                    seg.palette, seg.min_value, seg.max_value
+                )));
+            }
+            let colors = lookup_named_palette(&seg.palette)?;
+            let denom = (colors.len() - 1) as f32;
+            let span = seg.max_value - seg.min_value;
+            for (i, rgb) in colors.into_iter().enumerate() {
+                let value = seg.min_value + (i as f32 / denom) * span;
+                stops.push(ColorStop { value, rgb });
+            }
+        }
+        Self::from_stops(stops)
+    }
+
+    #[inline]
+    pub fn stops(&self) -> &[ColorStop] {
+        &self.stops
+    }
+
+    /// Map a scalar physical value to normalized `[0.0, 1.0]` RGB. Returns `None` for `NaN`.
+    #[inline]
+    pub fn map_pixel(&self, v: f32) -> Option<[f32; 3]> {
+        if v.is_nan() {
+            return None;
+        }
+        let first = &self.stops[0];
+        if v <= first.value {
+            return Some(first.rgb);
+        }
+        let last = &self.stops[self.stops.len() - 1];
+        if v >= last.value {
+            return Some(last.rgb);
+        }
+        let upper = self.stops.partition_point(|s| s.value <= v);
+        let i0 = upper.saturating_sub(1);
+        let i1 = upper.min(self.stops.len() - 1);
+        let s0 = &self.stops[i0];
+        let s1 = &self.stops[i1];
+        if v <= s0.value {
+            return Some(s0.rgb);
+        }
+        let dx = s1.value - s0.value;
+        if dx <= 0.0 {
+            return Some(s1.rgb);
+        }
+        let t = ((v - s0.value) / dx).clamp(0.0, 1.0);
+        Some([
+            s0.rgb[0] + (s1.rgb[0] - s0.rgb[0]) * t,
+            s0.rgb[1] + (s1.rgb[1] - s0.rgb[1]) * t,
+            s0.rgb[2] + (s1.rgb[2] - s0.rgb[2]) * t,
+        ])
+    }
+}
+
+/// Apply a `Colormap` to a single-band tile, mask `NaN`s, and pack into RGBA8 or RGB8 bytes.
+pub fn encode_colorized_tile(
+    values: &[f32],
+    colormap: &Colormap,
+    format: PixelFormat,
+    out: &mut [u8],
+) {
+    let n = values.len();
+    debug_assert_eq!(out.len(), n * format.samples_per_pixel());
+    match format {
+        PixelFormat::Rgba8 => {
+            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+                match colormap.map_pixel(values[i]) {
+                    Some(rgb) => {
+                        dst[0] = quantize_unit_to_u8(rgb[0]);
+                        dst[1] = quantize_unit_to_u8(rgb[1]);
+                        dst[2] = quantize_unit_to_u8(rgb[2]);
+                        dst[3] = 255;
+                    }
+                    None => {
+                        dst[0] = 0;
+                        dst[1] = 0;
+                        dst[2] = 0;
+                        dst[3] = 0;
+                    }
+                }
+            }
+        }
+        PixelFormat::Rgb8 { nodata } => {
+            for (i, dst) in out.chunks_exact_mut(3).enumerate() {
+                match colormap.map_pixel(values[i]) {
+                    Some(rgb) => {
+                        dst[0] = quantize_unit_to_u8(rgb[0]);
+                        dst[1] = quantize_unit_to_u8(rgb[1]);
+                        dst[2] = quantize_unit_to_u8(rgb[2]);
+                    }
+                    None => {
+                        dst[0] = nodata;
+                        dst[1] = nodata;
+                        dst[2] = nodata;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Apply an `RgbEnhancement`, mask `NaN`s, and pack into RGBA8 or RGB8 output bytes.
 pub fn encode_rgb_tile_enhanced(
     r: &[f32],

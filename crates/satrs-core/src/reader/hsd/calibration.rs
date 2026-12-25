@@ -12,11 +12,22 @@ pub enum CalibMode {
     Update,
 }
 
+/// Radiometric calibration output quantity selector.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CalibrationTarget {
+    /// Default physical unit (`%` reflectance for VNIR, `K` brightness temperature for IR).
+    #[default]
+    Physical,
+    /// Spectral radiance (`W m^-2 sr^-1 um^-1`).
+    Radiance,
+}
+
 /// Radiometric calibrator converting raw `u16` counts into physical units.
 #[derive(Clone, Debug)]
 pub struct Calibrator {
     band: BandId,
     quantity: PhysicalQuantity,
+    target: CalibrationTarget,
     error_pixel_count: u16,
     outside_scan_count: u16,
     gain: f64,
@@ -42,19 +53,36 @@ enum CalibratorKind {
 
 impl Calibrator {
     pub fn from_header(header: &HsdHeader, mode: CalibMode) -> Result<Self> {
+        Self::from_header_with_target(header, mode, CalibrationTarget::Physical)
+    }
+
+    pub fn from_header_with_target(
+        header: &HsdHeader,
+        mode: CalibMode,
+        target: CalibrationTarget,
+    ) -> Result<Self> {
         let band = header
             .band_id()
             .ok_or_else(|| SatrsError::Calibration {
                 band: BandId::B01,
                 message: format!("invalid band number {}", header.calib.band_number),
             })?;
-        Self::from_calib_info(band, &header.calib, mode)
+        Self::from_calib_info_with_target(band, &header.calib, mode, target)
     }
 
     pub fn from_calib_info(
         band: BandId,
         calib: &CalibrationInfo,
         mode: CalibMode,
+    ) -> Result<Self> {
+        Self::from_calib_info_with_target(band, calib, mode, CalibrationTarget::Physical)
+    }
+
+    pub fn from_calib_info_with_target(
+        band: BandId,
+        calib: &CalibrationInfo,
+        mode: CalibMode,
+        target: CalibrationTarget,
     ) -> Result<Self> {
         let (gain, offset, kind) = match &calib.band_specific {
             BandCalibrationHeader::Vnir(v) => {
@@ -103,15 +131,26 @@ impl Calibrator {
             }
         };
 
+        let quantity = match target {
+            CalibrationTarget::Physical => band.quantity(),
+            CalibrationTarget::Radiance => PhysicalQuantity::Radiance,
+        };
+
         Ok(Self {
             band,
-            quantity: band.quantity(),
+            quantity,
+            target,
             error_pixel_count: calib.error_pixel_count,
             outside_scan_count: calib.outside_scan_count,
             gain,
             offset,
             kind,
         })
+    }
+
+    #[inline]
+    pub fn target(&self) -> CalibrationTarget {
+        self.target
     }
 
     #[inline]
@@ -141,6 +180,13 @@ impl Calibrator {
             return f32::NAN;
         }
         let rad = self.gain * (count as f64) + self.offset;
+        if matches!(self.target, CalibrationTarget::Radiance) {
+            return if rad.is_finite() {
+                rad as f32
+            } else {
+                f32::NAN
+            };
+        }
         match self.kind {
             CalibratorKind::Vnir { rad_to_albedo } => (rad_to_albedo * rad * 100.0) as f32,
             CalibratorKind::Ir {

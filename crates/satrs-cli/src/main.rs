@@ -6,8 +6,8 @@ use satrs_core::{
     compute_tile_angles, mjd_to_utc_string, pixel_angles, read_hsd_header_from_path,
     solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandId, BandResampler,
     BandStore, BandStoreMode, BigTiffMode, CalibMode, Calibrator, CompositeRequest, Compression,
-    GeosProjection, HsdDataset, PixelFormat, RayleighMode, RecipeRegistry, RenderOptions,
-    ResampleMethod, ResampleScratch, SatellitePosition, Scene, TiffLayout, TileRect,
+    GeosProjection, HsdDataset, PixelFormat, Projection, RayleighMode, RecipeRegistry,
+    RenderOptions, ResampleMethod, ResampleScratch, SatellitePosition, Scene, TiffLayout, TileRect,
     DEFAULT_ANGLE_COARSE_STEP, DEFAULT_LRU_BUDGET_BYTES,
 };
 
@@ -64,6 +64,9 @@ enum Commands {
         /// Optional target extent as `min_x,min_y,max_x,max_y`.
         #[arg(long, allow_hyphen_values = true)]
         extent: Option<String>,
+        /// Optional geographic bounding box as `lon_min,lat_min,lon_max,lat_max` (WGS84 degrees).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
         /// Optional target raster size as `WxH`.
         #[arg(long)]
         size: Option<String>,
@@ -97,6 +100,9 @@ enum Commands {
         /// Optional target extent as `min_x,min_y,max_x,max_y`.
         #[arg(long, allow_hyphen_values = true)]
         extent: Option<String>,
+        /// Optional geographic bounding box as `lon_min,lat_min,lon_max,lat_max` (WGS84 degrees).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
         /// Optional target raster size as `WxH`.
         #[arg(long)]
         size: Option<String>,
@@ -127,10 +133,13 @@ enum Commands {
         /// Optional directory containing precomputed `.rlut` Rayleigh lookup tables.
         #[arg(long)]
         lut_dir: Option<PathBuf>,
+        /// Optional RGB8/RGBA8 geographic TIFF/GeoTIFF background for day/night composites (e.g. Black Marble).
+        #[arg(long)]
+        night_background: Option<PathBuf>,
         /// Fallback policy when `.rlut` Rayleigh lookup tables are missing.
         #[arg(long, value_enum, default_value_t = CliRayleighFallback::None)]
         rayleigh_fallback: CliRayleighFallback,
-        /// Optional native GEOS output resolution in meters (500, 1000, 2000) when `--proj` is omitted.
+        /// Target resolution in meters (native GEOS resolution when `--proj`/`--bbox` omitted; grid step when `--bbox` or `--proj`+`--extent` is used without `--size`).
         #[arg(long)]
         resolution: Option<u32>,
         /// Disable 500 m RatioSharpenedRGB sharpening for `true_color`.
@@ -214,9 +223,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             band,
             proj,
             extent,
+            bbox,
             size,
             method,
-        } => cmd_verify_geo(&input, band, proj, extent, size, method)?,
+        } => cmd_verify_geo(&input, band, proj, extent, bbox, size, method)?,
         Commands::ListComposites { recipe } => cmd_list_composites(recipe)?,
         Commands::Render {
             input,
@@ -225,6 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_dir,
             proj,
             extent,
+            bbox,
             size,
             layout,
             tile_size,
@@ -235,6 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             memory_limit,
             cache_dir,
             lut_dir,
+            night_background,
             rayleigh_fallback,
             resolution,
             no_sharpen,
@@ -247,6 +259,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_dir,
             proj,
             extent,
+            bbox,
             size,
             layout,
             tile_size,
@@ -257,6 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             memory_limit,
             cache_dir,
             lut_dir,
+            night_background,
             rayleigh_fallback,
             resolution,
             no_sharpen,
@@ -523,11 +537,65 @@ fn parse_size(s: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     Ok((w.trim().parse()?, h.trim().parse()?))
 }
 
+fn resolve_target_area(
+    proj: Option<String>,
+    extent: Option<String>,
+    bbox: Option<String>,
+    size: Option<String>,
+    resolution: Option<u32>,
+) -> Result<Option<AreaDefinition>, Box<dyn std::error::Error>> {
+    if bbox.is_some() && extent.is_some() {
+        return Err("cannot specify both --bbox and --extent".into());
+    }
+    if let Some(bbox_str) = bbox {
+        let proj_spec = proj.as_deref().unwrap_or("EPSG:4326");
+        let bbox_deg = parse_extent(&bbox_str)
+            .map_err(|_| format!("invalid --bbox '{bbox_str}': expected lon_min,lat_min,lon_max,lat_max"))?;
+        let area = if let Some(sz) = size {
+            let (dw, dh) = parse_size(&sz)?;
+            AreaDefinition::from_lonlat_bbox("cli_target", proj_spec, bbox_deg, dw, dh)?
+        } else {
+            let res_m = resolution.unwrap_or(2000) as f64;
+            AreaDefinition::from_lonlat_bbox_resolution("cli_target", proj_spec, bbox_deg, res_m)?
+        };
+        return Ok(Some(area));
+    }
+
+    if let Some(spec) = proj {
+        let ext = match extent {
+            Some(e) => parse_extent(&e)?,
+            None => [100.0, 10.0, 145.0, 45.0],
+        };
+        let (dw, dh) = if let Some(sz) = size {
+            parse_size(&sz)?
+        } else if let Some(res) = resolution {
+            let p = satrs_core::Proj4Projection::from_proj4(&spec)?;
+            let step = match p.crs_descriptor() {
+                satrs_core::CrsDescriptor::GeographicWgs84
+                | satrs_core::CrsDescriptor::Proj4 {
+                    is_geographic: true,
+                    ..
+                } => (res as f64) / 111_320.0,
+                _ => res as f64,
+            };
+            let w = ((ext[2] - ext[0]) / step).round().max(1.0) as usize;
+            let h = ((ext[3] - ext[1]) / step).round().max(1.0) as usize;
+            (w, h)
+        } else {
+            (1000, 1000)
+        };
+        return Ok(Some(AreaDefinition::from_proj4("cli_target", &spec, dw, dh, ext)?));
+    }
+
+    Ok(None)
+}
+
 fn cmd_verify_geo(
     input: &PathBuf,
     band: BandId,
     proj: Option<String>,
     extent: Option<String>,
+    bbox: Option<String>,
     size: Option<String>,
     method: CliResampleMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -646,18 +714,8 @@ fn cmd_verify_geo(
     }
 
     // Build target AreaDefinition for tiled resampling.
-    let target_area = match proj {
-        Some(spec) => {
-            let ext = match extent {
-                Some(e) => parse_extent(&e)?,
-                None => [100.0, 10.0, 145.0, 45.0],
-            };
-            let (dw, dh) = match size {
-                Some(sz) => parse_size(&sz)?,
-                None => (1000, 1000),
-            };
-            AreaDefinition::from_proj4("cli_target", &spec, dw, dh, ext)?
-        }
+    let target_area = match resolve_target_area(proj, extent, bbox, size, None)? {
+        Some(area) => area,
         None => {
             if let Ok(b01) = ds.band(BandId::B01) {
                 if b01.is_complete() {
@@ -742,14 +800,14 @@ fn cmd_list_composites(recipe: Option<PathBuf>) -> Result<(), Box<dyn std::error
         reg.load_file(&path)?;
     }
     println!(
-        "{:<20} {:>7}  {:<28}  Description",
+        "{:<26} {:>7}  {:<28}  Description",
         "Composite", "Res(m)", "Bands"
     );
-    println!("{}", "-".repeat(96));
+    println!("{}", "-".repeat(102));
     for comp in reg.list() {
         let bands: Vec<&str> = comp.required_bands().iter().map(|b| b.code()).collect();
         println!(
-            "{:<20} {:>7}  {:<28}  {}",
+            "{:<26} {:>7}  {:<28}  {}",
             comp.name,
             comp.default_native_resolution_m(),
             bands.join(","),
@@ -789,6 +847,7 @@ fn cmd_render(
     out_dir: Option<PathBuf>,
     proj: Option<String>,
     extent: Option<String>,
+    bbox: Option<String>,
     size: Option<String>,
     layout: CliTiffLayout,
     tile_size: usize,
@@ -799,6 +858,7 @@ fn cmd_render(
     memory_limit: Option<String>,
     cache_dir: Option<PathBuf>,
     lut_dir: Option<PathBuf>,
+    night_background: Option<PathBuf>,
     rayleigh_fallback: CliRayleighFallback,
     resolution: Option<u32>,
     no_sharpen: bool,
@@ -825,20 +885,7 @@ fn cmd_render(
             .collect()
     };
 
-    let target_area = match proj {
-        Some(spec) => {
-            let ext = match extent {
-                Some(e) => parse_extent(&e)?,
-                None => [100.0, 10.0, 145.0, 45.0],
-            };
-            let (dw, dh) = match size {
-                Some(sz) => parse_size(&sz)?,
-                None => (1000, 1000),
-            };
-            Some(AreaDefinition::from_proj4("cli_target", &spec, dw, dh, ext)?)
-        }
-        None => None,
-    };
+    let target_area = resolve_target_area(proj, extent, bbox, size, resolution)?;
 
     let store_mode = match (memory_limit, cache_dir) {
         (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
@@ -855,6 +902,9 @@ fn cmd_render(
     let mut scene = Scene::from_hsd_dir(input)?.with_band_store(store_mode);
     if let Some(dir) = lut_dir {
         scene = scene.with_lut_dir(dir);
+    }
+    if let Some(bg_path) = night_background {
+        scene = scene.with_night_background(bg_path)?;
     }
     if let Some(path) = recipe {
         scene = scene.with_recipes_from_file(path)?;
@@ -918,7 +968,7 @@ fn cmd_render(
             "none"
         };
         println!(
-            "Rendered {:<20} -> {} | {}x{} | bigtiff={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            "Rendered {:<26} -> {} | {}x{} | bigtiff={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
             r.composite,
             r.output_path.display(),
             r.width,

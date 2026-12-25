@@ -8,6 +8,6 @@ pub use angles::{
     solar_angles, solar_position_from_mjd, PixelAngles, SatellitePosition, SolarPosition,
     TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
-pub use area::AreaDefinition;
+pub use area::{project_lonlat_bbox, AreaDefinition};
 pub use geos::GeosProjection;
 pub use projection::{wrap_lon_180, CrsDescriptor, Proj4Projection, Projection};

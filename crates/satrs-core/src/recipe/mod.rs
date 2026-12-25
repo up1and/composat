@@ -6,9 +6,15 @@ use std::str::FromStr;
 use serde::Deserialize;
 
 use crate::band::BandId;
-use crate::enhancer::{ChannelStretch, PiecewiseLinearStretch, RgbEnhancement};
+use crate::enhancer::{
+    ChannelStretch, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, RgbEnhancement,
+};
 use crate::error::{Result, SatrsError};
-use crate::modifier::{RayleighConfig, SunZenithConfig, DEFAULT_ATMOSPHERE};
+use crate::modifier::{
+    NirReflectanceConfig, RayleighConfig, SunZenithConfig, SunZenithReducerConfig,
+    DEFAULT_ATMOSPHERE,
+};
+use crate::reader::hsd::CalibrationTarget;
 
 pub const BUILTIN_ENHANCEMENTS_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/ahi_enhancements.toml"));
@@ -24,6 +30,13 @@ pub enum ChannelExpr {
     Difference(BandId, BandId),
     /// General weighted linear combination `sum(weight * band)`.
     Linear(Vec<(f32, BandId)>),
+    /// Daytime solar reflective component (%) of a 3.7–3.9 um NIR band.
+    NirReflectance {
+        nir_band: BandId,
+        thermal_band: BandId,
+        co2_band: Option<BandId>,
+        config: NirReflectanceConfig,
+    },
 }
 
 impl ChannelExpr {
@@ -159,15 +172,33 @@ impl ChannelExpr {
                     set.insert(b);
                 }
             }
+            Self::NirReflectance {
+                nir_band,
+                thermal_band,
+                co2_band,
+                ..
+            } => {
+                set.insert(*nir_band);
+                set.insert(*thermal_band);
+                if let Some(co2) = co2_band {
+                    set.insert(*co2);
+                }
+            }
         }
         set.into_iter().collect()
     }
+
+    /// True if evaluating this expression requires observation angles.
+    pub fn requires_angles(&self) -> bool {
+        matches!(self, Self::NirReflectance { .. })
+    }
 }
 
-/// A single output channel definition (expression + stretch/gamma enhancement).
+/// A single output channel definition (expression + optional modifiers + stretch/gamma).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelSpec {
     pub expr: ChannelExpr,
+    pub modifiers: Vec<ModifierKind>,
     pub stretch: ChannelStretch,
 }
 
@@ -176,6 +207,7 @@ pub struct ChannelSpec {
 pub enum ModifierKind {
     SunzCorrected,
     RayleighCorrected,
+    SunzReduced,
 }
 
 /// Single band + modifier chain inside a `true_color` composite.
@@ -185,7 +217,7 @@ pub struct TrueColorBandSpec {
     pub modifiers: Vec<ModifierKind>,
 }
 
-/// Green channel specification for `true_color` (`Single` or AHI `HybridGreen`).
+/// Green channel specification for `true_color` (`Single`, `HybridGreen`, or `NdviHybridGreen`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrueColorGreenSpec {
     Single(TrueColorBandSpec),
@@ -193,6 +225,16 @@ pub enum TrueColorGreenSpec {
         base: BandId,
         nir: BandId,
         fraction: f32,
+        modifiers: Vec<ModifierKind>,
+    },
+    NdviHybridGreen {
+        base: BandId,
+        red: BandId,
+        nir: BandId,
+        ndvi_min: f32,
+        ndvi_max: f32,
+        limits: [f32; 2],
+        strength: f32,
         modifiers: Vec<ModifierKind>,
     },
 }
@@ -227,9 +269,76 @@ pub struct TrueColorSpec {
     pub blue: TrueColorBandSpec,
     pub atmosphere: String,
     pub sunz: SunZenithConfig,
+    pub sunz_reducer: SunZenithReducerConfig,
     pub rayleigh: RayleighConfig,
     pub sharpen: SharpenSpec,
     pub enhancement: RgbEnhancement,
+}
+
+/// Nighttime IR alpha-composited layer specification (e.g. `true_color_with_night_ir`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NightIrAlphaSpec {
+    pub red: ChannelSpec,
+    pub green: ChannelSpec,
+    pub blue: ChannelSpec,
+    pub alpha: ChannelSpec,
+    pub background_rgb: [f32; 3],
+}
+
+/// Multi-layer nighttime cloud stack (low split-window clouds + latitude-dependent high clouds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeoColorNightSpec {
+    pub low_btd: ChannelExpr,
+    pub window_band: BandId,
+    pub low_range: [f32; 2],
+    pub low_gamma: f32,
+    pub low_min_bt_k: f32,
+    pub low_color_rgb: [f32; 3],
+    pub high_bt_min_limits: [f32; 2],
+    pub high_lat_limits: [f32; 2],
+    pub high_bt_max: f32,
+    pub high_gamma: f32,
+    pub high_stretch_min: f32,
+    pub high_stretch_max: f32,
+    pub background_rgb: [f32; 3],
+}
+
+/// Nighttime layer variants used by `CompositeKind::DayNight`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NightLayerSpec {
+    NightIrAlpha(NightIrAlphaSpec),
+    GeoColorNight(GeoColorNightSpec),
+}
+
+impl NightLayerSpec {
+    pub fn required_bands(&self) -> Vec<BandId> {
+        let mut set = BTreeSet::new();
+        match self {
+            Self::NightIrAlpha(spec) => {
+                for ch in [&spec.red, &spec.green, &spec.blue, &spec.alpha] {
+                    for b in ch.expr.required_bands() {
+                        set.insert(b);
+                    }
+                }
+            }
+            Self::GeoColorNight(spec) => {
+                for b in spec.low_btd.required_bands() {
+                    set.insert(b);
+                }
+                set.insert(spec.window_band);
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// Day/night cosine-zenith blended composite specification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayNightSpec {
+    pub day: TrueColorSpec,
+    pub night: NightLayerSpec,
+    pub lim_low_deg: f32,
+    pub lim_high_deg: f32,
 }
 
 /// Strongly-typed composite recipe variants.
@@ -243,7 +352,12 @@ pub enum CompositeKind {
     SingleBand {
         channel: ChannelSpec,
     },
+    ColorizedBand {
+        expr: ChannelExpr,
+        colormap: Colormap,
+    },
     TrueColor(TrueColorSpec),
+    DayNight(DayNightSpec),
 }
 
 /// Validated composite recipe ready for scheduling and evaluation.
@@ -252,6 +366,7 @@ pub struct CompositeRecipe {
     pub name: String,
     pub description: String,
     pub native_resolution_m: Option<u32>,
+    pub calibration: CalibrationTarget,
     pub kind: CompositeKind,
 }
 
@@ -259,6 +374,27 @@ impl CompositeRecipe {
     /// Sorted, deduplicated list of all input bands required by this composite.
     pub fn required_bands(&self) -> Vec<BandId> {
         let mut set = BTreeSet::new();
+        fn insert_tc_bands(spec: &TrueColorSpec, set: &mut BTreeSet<BandId>) {
+            set.insert(spec.red.band);
+            match &spec.green {
+                TrueColorGreenSpec::Single(ch) => {
+                    set.insert(ch.band);
+                }
+                TrueColorGreenSpec::HybridGreen { base, nir, .. } => {
+                    set.insert(*base);
+                    set.insert(*nir);
+                }
+                TrueColorGreenSpec::NdviHybridGreen { base, red, nir, .. } => {
+                    set.insert(*base);
+                    set.insert(*red);
+                    set.insert(*nir);
+                }
+            }
+            set.insert(spec.blue.band);
+            if spec.sharpen.enabled {
+                set.insert(spec.sharpen.high_res_band);
+            }
+        }
         match &self.kind {
             CompositeKind::RgbDiff { red, green, blue } => {
                 for ch in [red, green, blue] {
@@ -272,45 +408,70 @@ impl CompositeRecipe {
                     set.insert(b);
                 }
             }
-            CompositeKind::TrueColor(spec) => {
-                set.insert(spec.red.band);
-                match &spec.green {
-                    TrueColorGreenSpec::Single(ch) => {
-                        set.insert(ch.band);
-                    }
-                    TrueColorGreenSpec::HybridGreen { base, nir, .. } => {
-                        set.insert(*base);
-                        set.insert(*nir);
-                    }
+            CompositeKind::ColorizedBand { expr, .. } => {
+                for b in expr.required_bands() {
+                    set.insert(b);
                 }
-                set.insert(spec.blue.band);
-                if spec.sharpen.enabled {
-                    set.insert(spec.sharpen.high_res_band);
+            }
+            CompositeKind::TrueColor(spec) => {
+                insert_tc_bands(spec, &mut set);
+            }
+            CompositeKind::DayNight(spec) => {
+                insert_tc_bands(&spec.day, &mut set);
+                for b in spec.night.required_bands() {
+                    set.insert(b);
                 }
             }
         }
         set.into_iter().collect()
     }
 
-    /// True if any modifier in this composite requires solar/satellite viewing angles.
+    /// Calibration target (`Physical` by default, `Radiance` for e.g. `fire_temperature`).
+    pub fn calibration_target(&self) -> CalibrationTarget {
+        self.calibration
+    }
+
+    /// True if any modifier, NIR reflectance, or day/night blending requires observation angles.
     pub fn requires_angles(&self) -> bool {
         match &self.kind {
+            CompositeKind::RgbDiff { red, green, blue } => {
+                [red, green, blue]
+                    .iter()
+                    .any(|ch| ch.expr.requires_angles() || !ch.modifiers.is_empty())
+            }
+            CompositeKind::SingleBand { channel } => {
+                channel.expr.requires_angles() || !channel.modifiers.is_empty()
+            }
+            CompositeKind::ColorizedBand { expr, .. } => expr.requires_angles(),
             CompositeKind::TrueColor(spec) => {
                 !spec.red.modifiers.is_empty()
                     || !spec.blue.modifiers.is_empty()
                     || match &spec.green {
                         TrueColorGreenSpec::Single(ch) => !ch.modifiers.is_empty(),
-                        TrueColorGreenSpec::HybridGreen { modifiers, .. } => !modifiers.is_empty(),
+                        TrueColorGreenSpec::HybridGreen { modifiers, .. }
+                        | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } => {
+                            !modifiers.is_empty()
+                        }
                     }
             }
-            _ => false,
+            CompositeKind::DayNight(_) => true,
         }
+    }
+
+    /// True if this composite can utilize an optional static nighttime background image.
+    pub fn uses_night_background(&self) -> bool {
+        matches!(self.kind, CompositeKind::DayNight(_))
     }
 
     /// Sorted, deduplicated list of bands requiring Rayleigh scattering correction.
     pub fn rayleigh_bands(&self) -> Vec<BandId> {
         let mut set = BTreeSet::new();
-        if let CompositeKind::TrueColor(spec) = &self.kind {
+        let tc = match &self.kind {
+            CompositeKind::TrueColor(spec) => Some(spec),
+            CompositeKind::DayNight(spec) => Some(&spec.day),
+            _ => None,
+        };
+        if let Some(spec) = tc {
             if spec.red.modifiers.contains(&ModifierKind::RayleighCorrected) {
                 set.insert(spec.red.band);
             }
@@ -320,9 +481,22 @@ impl CompositeRecipe {
                         set.insert(ch.band);
                     }
                 }
-                TrueColorGreenSpec::HybridGreen { base, modifiers, .. } => {
+                TrueColorGreenSpec::HybridGreen {
+                    base, modifiers, ..
+                } => {
                     if modifiers.contains(&ModifierKind::RayleighCorrected) {
                         set.insert(*base);
+                    }
+                }
+                TrueColorGreenSpec::NdviHybridGreen {
+                    base,
+                    red,
+                    modifiers,
+                    ..
+                } => {
+                    if modifiers.contains(&ModifierKind::RayleighCorrected) {
+                        set.insert(*base);
+                        set.insert(*red);
                     }
                 }
             }
@@ -337,6 +511,7 @@ impl CompositeRecipe {
     pub fn atmosphere(&self) -> &str {
         match &self.kind {
             CompositeKind::TrueColor(spec) => &spec.atmosphere,
+            CompositeKind::DayNight(spec) => &spec.day.atmosphere,
             _ => DEFAULT_ATMOSPHERE,
         }
     }
@@ -345,6 +520,7 @@ impl CompositeRecipe {
     pub fn sharpen_enabled(&self) -> bool {
         match &self.kind {
             CompositeKind::TrueColor(spec) => spec.sharpen.enabled,
+            CompositeKind::DayNight(spec) => spec.day.sharpen.enabled,
             _ => false,
         }
     }
@@ -401,24 +577,64 @@ struct RawCompositeEnhancementSpec {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawNightLayerSpec {
+    kind: String,
+    // night_ir_alpha fields
+    red: Option<RawChannelSpec>,
+    green: Option<RawChannelSpec>,
+    blue: Option<RawChannelSpec>,
+    alpha: Option<RawChannelSpec>,
+    background_rgb: Option<[f32; 3]>,
+    // geo_color_night fields
+    low_btd: Option<String>,
+    window_band: Option<String>,
+    low_range: Option<[f32; 2]>,
+    low_gamma: Option<f32>,
+    low_min_bt_k: Option<f32>,
+    low_color_rgb: Option<[f32; 3]>,
+    high_bt_min_limits: Option<[f32; 2]>,
+    high_lat_limits: Option<[f32; 2]>,
+    high_bt_max: Option<f32>,
+    high_gamma: Option<f32>,
+    high_stretch_min: Option<f32>,
+    high_stretch_max: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPaletteSegment {
+    colors: String,
+    min_value: f32,
+    max_value: f32,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawCompositeSpec {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
     description: String,
     native_resolution_m: Option<u32>,
+    calibration: Option<String>,
     red: Option<RawChannelSpec>,
     green: Option<RawChannelSpec>,
     blue: Option<RawChannelSpec>,
     channel: Option<RawChannelSpec>,
+    palettes: Option<Vec<RawPaletteSegment>>,
     atmosphere: Option<String>,
     sharpen: Option<RawSharpenSpec>,
     enhancement: Option<RawCompositeEnhancementSpec>,
     sunz_correction_limit: Option<f32>,
     sunz_max_sza: Option<f32>,
+    sunz_reduce_limit: Option<f32>,
+    sunz_reduce_max_sza: Option<f32>,
+    sunz_reduce_strength: Option<f32>,
+    // day_night fields
+    lim_low: Option<f32>,
+    lim_high: Option<f32>,
+    night: Option<RawNightLayerSpec>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct RawChannelSpec {
     expr: Option<String>,
     enhancement: Option<String>,
@@ -428,8 +644,17 @@ struct RawChannelSpec {
     band: Option<String>,
     kind: Option<String>,
     base: Option<String>,
+    red: Option<String>,
     nir: Option<String>,
+    thermal: Option<String>,
+    co2: Option<String>,
+    sunz_threshold: Option<f32>,
+    masking_limit: Option<f32>,
     fraction: Option<f32>,
+    ndvi_min: Option<f32>,
+    ndvi_max: Option<f32>,
+    limits: Option<[f32; 2]>,
+    strength: Option<f32>,
     modifiers: Option<Vec<String>>,
 }
 
@@ -533,6 +758,15 @@ impl RecipeRegistry {
                     )));
                 }
             }
+            let calibration = match raw.calibration.as_deref().map(str::trim) {
+                None | Some("physical") => CalibrationTarget::Physical,
+                Some("radiance") => CalibrationTarget::Radiance,
+                Some(other) => {
+                    return Err(SatrsError::Recipe(format!(
+                        "composite '{name}': unsupported calibration '{other}' (expected 'physical' or 'radiance')"
+                    )));
+                }
+            };
             let kind = match raw.kind.as_str() {
                 "rgb_diff" => {
                     let red = self.resolve_channel(&name, "red", raw.red)?;
@@ -544,13 +778,40 @@ impl RecipeRegistry {
                     let channel = self.resolve_channel(&name, "channel", raw.channel)?;
                     CompositeKind::SingleBand { channel }
                 }
+                "colorized_band" => {
+                    let ch = raw.channel.as_ref().ok_or_else(|| {
+                        SatrsError::Recipe(format!(
+                            "composite '{name}': colorized_band requires 'channel'"
+                        ))
+                    })?;
+                    let expr = self.resolve_channel_expr(&format!("composite '{name}.channel'"), ch)?;
+                    let raw_pals = raw.palettes.as_ref().ok_or_else(|| {
+                        SatrsError::Recipe(format!(
+                            "composite '{name}': colorized_band requires 'palettes'"
+                        ))
+                    })?;
+                    let segments: Vec<ColormapSegmentSpec> = raw_pals
+                        .iter()
+                        .map(|p| ColormapSegmentSpec {
+                            palette: p.colors.clone(),
+                            min_value: p.min_value,
+                            max_value: p.max_value,
+                        })
+                        .collect();
+                    let colormap = Colormap::from_segments(&segments)?;
+                    CompositeKind::ColorizedBand { expr, colormap }
+                }
                 "true_color" => {
                     let spec = self.resolve_true_color(&name, &raw)?;
                     CompositeKind::TrueColor(spec)
                 }
+                "day_night" => {
+                    let spec = self.resolve_day_night(&name, &raw)?;
+                    CompositeKind::DayNight(spec)
+                }
                 other => {
                     return Err(SatrsError::Recipe(format!(
-                        "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', or 'true_color')"
+                        "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', 'colorized_band', 'true_color', or 'day_night')"
                     )));
                 }
             };
@@ -560,6 +821,7 @@ impl RecipeRegistry {
                     name,
                     description: raw.description,
                     native_resolution_m: raw.native_resolution_m,
+                    calibration,
                     kind,
                 },
             );
@@ -586,9 +848,10 @@ impl RecipeRegistry {
                 match item.trim() {
                     "sunz_corrected" => mods.push(ModifierKind::SunzCorrected),
                     "rayleigh_corrected" => mods.push(ModifierKind::RayleighCorrected),
+                    "sunz_reduced" => mods.push(ModifierKind::SunzReduced),
                     other => {
                         return Err(SatrsError::Recipe(format!(
-                            "{label}: unknown modifier '{other}' (expected 'sunz_corrected' or 'rayleigh_corrected')"
+                            "{label}: unknown modifier '{other}' (expected 'sunz_corrected', 'rayleigh_corrected', or 'sunz_reduced')"
                         )));
                     }
                 }
@@ -643,9 +906,57 @@ impl RecipeRegistry {
                     modifiers,
                 }
             }
+            Some("ndvi_hybrid_green") => {
+                let base_str = raw_g.base.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: ndvi_hybrid_green requires 'base' band"))
+                })?;
+                let red_str = raw_g.red.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: ndvi_hybrid_green requires 'red' band"))
+                })?;
+                let nir_str = raw_g.nir.as_deref().ok_or_else(|| {
+                    SatrsError::Recipe(format!("{g_label}: ndvi_hybrid_green requires 'nir' band"))
+                })?;
+                let base = parse_band(&g_label, base_str)?;
+                let red_b = parse_band(&g_label, red_str)?;
+                let nir = parse_band(&g_label, nir_str)?;
+                let ndvi_min = raw_g.ndvi_min.unwrap_or(0.0);
+                let ndvi_max = raw_g.ndvi_max.unwrap_or(1.0);
+                let limits = raw_g.limits.unwrap_or([0.15, 0.05]);
+                let strength = raw_g.strength.unwrap_or(3.0);
+                if !ndvi_min.is_finite() || !ndvi_max.is_finite() || ndvi_max <= ndvi_min {
+                    return Err(SatrsError::Recipe(format!(
+                        "{g_label}: ndvi_hybrid_green requires ndvi_max > ndvi_min (got {ndvi_min}, {ndvi_max})"
+                    )));
+                }
+                if !limits[0].is_finite()
+                    || !limits[1].is_finite()
+                    || !(0.0..=1.0).contains(&limits[0])
+                    || !(0.0..=1.0).contains(&limits[1])
+                {
+                    return Err(SatrsError::Recipe(format!(
+                        "{g_label}: ndvi_hybrid_green limits must be in [0, 1] (got {limits:?})"
+                    )));
+                }
+                if !strength.is_finite() || strength <= 0.0 {
+                    return Err(SatrsError::Recipe(format!(
+                        "{g_label}: ndvi_hybrid_green strength must be > 0 (got {strength})"
+                    )));
+                }
+                let modifiers = parse_mods(&g_label, raw_g.modifiers.as_deref())?;
+                TrueColorGreenSpec::NdviHybridGreen {
+                    base,
+                    red: red_b,
+                    nir,
+                    ndvi_min,
+                    ndvi_max,
+                    limits,
+                    strength,
+                    modifiers,
+                }
+            }
             Some(other) => {
                 return Err(SatrsError::Recipe(format!(
-                    "{g_label}: unsupported green channel kind '{other}' (expected 'hybrid_green')"
+                    "{g_label}: unsupported green channel kind '{other}' (expected 'hybrid_green' or 'ndvi_hybrid_green')"
                 )));
             }
             None => TrueColorGreenSpec::Single(parse_single_tc("green", Some(raw_g))?),
@@ -672,6 +983,32 @@ impl RecipeRegistry {
                 )));
             }
             sunz.max_sza_deg = Some(max_sza);
+        }
+
+        let mut sunz_reducer = SunZenithReducerConfig::default();
+        if let Some(lim) = raw.sunz_reduce_limit {
+            if !lim.is_finite() || lim < 0.0 || lim >= 180.0 {
+                return Err(SatrsError::Recipe(format!(
+                    "composite '{comp_name}': sunz_reduce_limit must be in [0, 180) (got {lim})"
+                )));
+            }
+            sunz_reducer.correction_limit_deg = lim;
+        }
+        if let Some(max_sza) = raw.sunz_reduce_max_sza {
+            if !max_sza.is_finite() || max_sza <= sunz_reducer.correction_limit_deg {
+                return Err(SatrsError::Recipe(format!(
+                    "composite '{comp_name}': sunz_reduce_max_sza must be > sunz_reduce_limit (got {max_sza})"
+                )));
+            }
+            sunz_reducer.max_sza_deg = max_sza;
+        }
+        if let Some(strength) = raw.sunz_reduce_strength {
+            if !strength.is_finite() || strength <= 0.0 {
+                return Err(SatrsError::Recipe(format!(
+                    "composite '{comp_name}': sunz_reduce_strength must be > 0 (got {strength})"
+                )));
+            }
+            sunz_reducer.strength = strength;
         }
 
         let sharpen = match &raw.sharpen {
@@ -763,10 +1100,230 @@ impl RecipeRegistry {
             blue,
             atmosphere,
             sunz,
+            sunz_reducer,
             rayleigh: RayleighConfig::default(),
             sharpen,
             enhancement,
         })
+    }
+
+    fn resolve_day_night(&self, comp_name: &str, raw: &RawCompositeSpec) -> Result<DayNightSpec> {
+        let day = self.resolve_true_color(comp_name, raw)?;
+        let lim_low_deg = raw.lim_low.unwrap_or(85.0);
+        let lim_high_deg = raw.lim_high.unwrap_or(88.0);
+        if !lim_low_deg.is_finite()
+            || !lim_high_deg.is_finite()
+            || !(0.0..=180.0).contains(&lim_low_deg)
+            || !(0.0..=180.0).contains(&lim_high_deg)
+            || lim_low_deg >= lim_high_deg
+        {
+            return Err(SatrsError::Recipe(format!(
+                "composite '{comp_name}': require 0 <= lim_low < lim_high <= 180 (got {lim_low_deg}, {lim_high_deg})"
+            )));
+        }
+
+        let raw_night = raw.night.as_ref().ok_or_else(|| {
+            SatrsError::Recipe(format!(
+                "composite '{comp_name}': day_night composite requires a 'night' section"
+            ))
+        })?;
+        let n_label = format!("composite '{comp_name}.night'");
+        let background_rgb = raw_night.background_rgb.unwrap_or([0.0, 0.0, 0.0]);
+        for c in background_rgb {
+            if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+                return Err(SatrsError::Recipe(format!(
+                    "{n_label}: background_rgb values must be in [0, 1] (got {background_rgb:?})"
+                )));
+            }
+        }
+
+        let night = match raw_night.kind.trim() {
+            "night_ir_alpha" => {
+                let red =
+                    self.resolve_channel(comp_name, "night.red", raw_night.red.clone())?;
+                let green =
+                    self.resolve_channel(comp_name, "night.green", raw_night.green.clone())?;
+                let blue =
+                    self.resolve_channel(comp_name, "night.blue", raw_night.blue.clone())?;
+                let alpha =
+                    self.resolve_channel(comp_name, "night.alpha", raw_night.alpha.clone())?;
+                NightLayerSpec::NightIrAlpha(NightIrAlphaSpec {
+                    red,
+                    green,
+                    blue,
+                    alpha,
+                    background_rgb,
+                })
+            }
+            "geo_color_night" => {
+                let btd_str = raw_night.low_btd.as_deref().unwrap_or("B13 - B07");
+                let low_btd = ChannelExpr::parse(btd_str).map_err(|e| {
+                    SatrsError::Recipe(format!("{n_label}.low_btd: {e}"))
+                })?;
+                let win_str = raw_night.window_band.as_deref().unwrap_or("B13");
+                let window_band = BandId::from_str(win_str.trim()).map_err(|e| {
+                    SatrsError::Recipe(format!("{n_label}.window_band: invalid band '{win_str}': {e}"))
+                })?;
+                let low_range = raw_night.low_range.unwrap_or([0.0, 4.0]);
+                let low_gamma = raw_night.low_gamma.unwrap_or(1.0);
+                let low_min_bt_k = raw_night.low_min_bt_k.unwrap_or(230.0);
+                let low_color_rgb = raw_night.low_color_rgb.unwrap_or([0.55, 0.75, 0.98]);
+                let high_bt_min_limits = raw_night.high_bt_min_limits.unwrap_or([210.0, 230.0]);
+                let high_lat_limits = raw_night.high_lat_limits.unwrap_or([30.0, 60.0]);
+                let high_bt_max = raw_night.high_bt_max.unwrap_or(300.0);
+                let high_gamma = raw_night.high_gamma.unwrap_or(1.0);
+                let high_stretch_min = raw_night.high_stretch_min.unwrap_or(310.0);
+                let high_stretch_max = raw_night.high_stretch_max.unwrap_or(190.0);
+
+                if !low_range[0].is_finite()
+                    || !low_range[1].is_finite()
+                    || low_range[1] <= low_range[0]
+                {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: low_range requires low_range[1] > low_range[0] (got {low_range:?})"
+                    )));
+                }
+                if !low_gamma.is_finite() || low_gamma <= 0.0 {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: low_gamma must be > 0 (got {low_gamma})"
+                    )));
+                }
+                if !high_lat_limits[0].is_finite()
+                    || !high_lat_limits[1].is_finite()
+                    || high_lat_limits[1] <= high_lat_limits[0]
+                {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: high_lat_limits requires high_lat_limits[1] > high_lat_limits[0] (got {high_lat_limits:?})"
+                    )));
+                }
+                if !high_gamma.is_finite() || high_gamma <= 0.0 {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: high_gamma must be > 0 (got {high_gamma})"
+                    )));
+                }
+                if !high_stretch_min.is_finite()
+                    || !high_stretch_max.is_finite()
+                    || (high_stretch_max - high_stretch_min).abs() == 0.0
+                {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: high_stretch_min and high_stretch_max must be finite and distinct (got {high_stretch_min}, {high_stretch_max})"
+                    )));
+                }
+                if !high_bt_max.is_finite()
+                    || !high_bt_min_limits[0].is_finite()
+                    || !high_bt_min_limits[1].is_finite()
+                    || high_bt_max <= high_bt_min_limits[0]
+                    || high_bt_max <= high_bt_min_limits[1]
+                {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: high_bt_max ({high_bt_max}) must exceed both high_bt_min_limits ({high_bt_min_limits:?})"
+                    )));
+                }
+                if !low_min_bt_k.is_finite() {
+                    return Err(SatrsError::Recipe(format!(
+                        "{n_label}: low_min_bt_k must be finite"
+                    )));
+                }
+                for c in low_color_rgb {
+                    if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+                        return Err(SatrsError::Recipe(format!(
+                            "{n_label}: low_color_rgb values must be in [0, 1] (got {low_color_rgb:?})"
+                        )));
+                    }
+                }
+
+                NightLayerSpec::GeoColorNight(GeoColorNightSpec {
+                    low_btd,
+                    window_band,
+                    low_range,
+                    low_gamma,
+                    low_min_bt_k,
+                    low_color_rgb,
+                    high_bt_min_limits,
+                    high_lat_limits,
+                    high_bt_max,
+                    high_gamma,
+                    high_stretch_min,
+                    high_stretch_max,
+                    background_rgb,
+                })
+            }
+            other => {
+                return Err(SatrsError::Recipe(format!(
+                    "{n_label}: unsupported night layer kind '{other}' (expected 'night_ir_alpha' or 'geo_color_night')"
+                )));
+            }
+        };
+
+        Ok(DayNightSpec {
+            day,
+            night,
+            lim_low_deg,
+            lim_high_deg,
+        })
+    }
+
+    fn resolve_channel_expr(&self, label: &str, raw: &RawChannelSpec) -> Result<ChannelExpr> {
+        if let Some(kind) = raw.kind.as_deref() {
+            match kind.trim() {
+                "nir_reflectance" => {
+                    let nir_s = raw.nir.as_deref().ok_or_else(|| {
+                        SatrsError::Recipe(format!("{label}: nir_reflectance requires 'nir' band"))
+                    })?;
+                    let th_s = raw.thermal.as_deref().ok_or_else(|| {
+                        SatrsError::Recipe(format!(
+                            "{label}: nir_reflectance requires 'thermal' band"
+                        ))
+                    })?;
+                    let nir_band = BandId::from_str(nir_s.trim()).map_err(|e| {
+                        SatrsError::Recipe(format!("{label}: invalid nir band '{nir_s}': {e}"))
+                    })?;
+                    let thermal_band = BandId::from_str(th_s.trim()).map_err(|e| {
+                        SatrsError::Recipe(format!("{label}: invalid thermal band '{th_s}': {e}"))
+                    })?;
+                    let co2_band = match raw.co2.as_deref() {
+                        Some(s) => Some(BandId::from_str(s.trim()).map_err(|e| {
+                            SatrsError::Recipe(format!("{label}: invalid co2 band '{s}': {e}"))
+                        })?),
+                        None => None,
+                    };
+                    let mut config = NirReflectanceConfig::default();
+                    if let Some(st) = raw.sunz_threshold {
+                        if !st.is_finite() || st <= 0.0 || st >= 90.0 {
+                            return Err(SatrsError::Recipe(format!(
+                                "{label}: sunz_threshold must be in (0, 90) (got {st})"
+                            )));
+                        }
+                        config.sunz_threshold_deg = st;
+                    }
+                    if let Some(ml) = raw.masking_limit {
+                        if !ml.is_finite() || ml <= 0.0 || ml > 180.0 {
+                            return Err(SatrsError::Recipe(format!(
+                                "{label}: masking_limit must be in (0, 180] (got {ml})"
+                            )));
+                        }
+                        config.masking_limit_deg = Some(ml);
+                    }
+                    return Ok(ChannelExpr::NirReflectance {
+                        nir_band,
+                        thermal_band,
+                        co2_band,
+                        config,
+                    });
+                }
+                other => {
+                    return Err(SatrsError::Recipe(format!(
+                        "{label}: unsupported channel kind '{other}' (expected 'nir_reflectance')"
+                    )));
+                }
+            }
+        }
+        let expr_str = raw.expr.as_deref().ok_or_else(|| {
+            SatrsError::Recipe(format!(
+                "{label}: missing required 'expr' (or 'kind = \"nir_reflectance\"') field"
+            ))
+        })?;
+        ChannelExpr::parse(expr_str).map_err(|e| SatrsError::Recipe(format!("{label}: {e}")))
     }
 
     fn resolve_channel(
@@ -781,11 +1338,22 @@ impl RecipeRegistry {
             ))
         })?;
         let label = format!("composite '{comp_name}.{ch_name}'");
-        let expr_str = raw.expr.as_deref().ok_or_else(|| {
-            SatrsError::Recipe(format!("{label}: missing required 'expr' field"))
-        })?;
-        let expr = ChannelExpr::parse(expr_str)
-            .map_err(|e| SatrsError::Recipe(format!("{label}: {e}")))?;
+        let expr = self.resolve_channel_expr(&label, &raw)?;
+
+        let mut modifiers = Vec::new();
+        if let Some(items) = &raw.modifiers {
+            for item in items {
+                match item.trim() {
+                    "sunz_corrected" => modifiers.push(ModifierKind::SunzCorrected),
+                    "sunz_reduced" => modifiers.push(ModifierKind::SunzReduced),
+                    other => {
+                        return Err(SatrsError::Recipe(format!(
+                            "{label}: unsupported channel modifier '{other}' (expected 'sunz_corrected' or 'sunz_reduced')"
+                        )));
+                    }
+                }
+            }
+        }
 
         let base = if let Some(preset_name) = &raw.enhancement {
             *self.enhancements.get(preset_name).ok_or_else(|| {
@@ -814,7 +1382,11 @@ impl RecipeRegistry {
             },
         )?;
 
-        Ok(ChannelSpec { expr, stretch })
+        Ok(ChannelSpec {
+            expr,
+            modifiers,
+            stretch,
+        })
     }
 
     #[inline]

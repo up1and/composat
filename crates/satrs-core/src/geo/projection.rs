@@ -100,7 +100,12 @@ impl Proj4Projection {
                 },
             });
         }
-        if upper == "EPSG:3857" || upper == "EPSG:900913" {
+        if upper == "EPSG:3857"
+            || upper == "EPSG:900913"
+            || upper == "WEB_MERCATOR"
+            || upper == "WEBMERCATOR"
+            || upper == "MERCATOR"
+        {
             return Ok(Self {
                 kind: Proj4Kind::WebMercator {
                     proj4: EPSG_3857_PROJ4.to_string(),

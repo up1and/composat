@@ -1,7 +1,7 @@
 use crate::band::BandId;
 use crate::error::{Result, SatrsError};
 use crate::geo::area::AreaDefinition;
-use crate::reader::hsd::{CalibMode, CalibrationLut, Calibrator};
+use crate::reader::hsd::{CalibMode, CalibrationLut, CalibrationTarget, Calibrator};
 use crate::store::BandStore;
 
 /// Axis-aligned pixel rectangle within a source or destination raster grid.
@@ -261,10 +261,19 @@ pub struct BandResampler<'a> {
 
 impl<'a> BandResampler<'a> {
     pub fn new(store: &'a BandStore, band: BandId, calib_mode: CalibMode) -> Result<Self> {
+        Self::new_with_target(store, band, calib_mode, CalibrationTarget::Physical)
+    }
+
+    pub fn new_with_target(
+        store: &'a BandStore,
+        band: BandId,
+        calib_mode: CalibMode,
+        target: CalibrationTarget,
+    ) -> Result<Self> {
         let segs = store.dataset().band(band)?;
         segs.ensure_complete()?;
         let src_area = AreaDefinition::from_band_segments(segs)?;
-        let calibrator = Calibrator::from_header(segs.first_header(), calib_mode)?;
+        let calibrator = Calibrator::from_header_with_target(segs.first_header(), calib_mode, target)?;
         let lut = calibrator.build_lut();
         Ok(Self {
             store,

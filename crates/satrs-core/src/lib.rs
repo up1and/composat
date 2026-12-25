@@ -15,34 +15,40 @@ pub mod writer;
 pub use band::{BandId, ByteOrder, PhysicalQuantity};
 pub use compositor::{
     eval_channel_expr, evaluate_composite_tile, evaluate_composite_tile_with_context, BandTileMap,
-    CompositeContext, CompositeScratch,
+    CompositeContext, CompositeScratch, NightBackground,
 };
 pub use enhancer::{
-    cira_stretch_pixel, encode_rgb_tile, encode_rgb_tile_enhanced, quantize_unit_to_u8,
-    ChannelStretch, PiecewiseLinearStretch, PixelFormat, RgbEnhancement, CIRA_MIN_REFLECTANCE,
+    apply_enhancement_in_place, cira_stretch_pixel, encode_colorized_tile, encode_rgb_tile,
+    encode_rgb_tile_enhanced, encode_unit_rgb_tile, quantize_unit_to_u8, ChannelStretch,
+    ColorStop, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, PixelFormat, RgbEnhancement,
+    CIRA_MIN_REFLECTANCE,
 };
 pub use error::{Result, SatrsError};
 pub use geo::{
-    compute_tile_angles, fill_tile_angles, pixel_angles, relative_azimuth_deg, satellite_angles,
-    solar_angles, solar_position_from_mjd, wrap_lon_180, AreaDefinition, CrsDescriptor,
-    GeosProjection, PixelAngles, Proj4Projection, Projection, SatellitePosition, SolarPosition,
-    TileAngles, DEFAULT_ANGLE_COARSE_STEP,
+    compute_tile_angles, fill_tile_angles, pixel_angles, project_lonlat_bbox, relative_azimuth_deg,
+    satellite_angles, solar_angles, solar_position_from_mjd, wrap_lon_180, AreaDefinition,
+    CrsDescriptor, GeosProjection, PixelAngles, Proj4Projection, Projection, SatellitePosition,
+    SolarPosition, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
 pub use modifier::{
     analytic_rayleigh_optical_depth, cloud_attenuation_weight, crc32_ieee,
-    default_lut_search_dirs, high_zenith_reduction, rayleigh_correct_slice, sunz_correct_pixel,
-    sunz_correct_slice, RayleighBandSet, RayleighConfig, RayleighLut, RayleighMode, RayleighSource,
-    SunZenithConfig, DEFAULT_ATMOSPHERE, RLUT_FLAG_HAS_CRC32, RLUT_MAGIC, RLUT_VERSION,
+    default_lut_search_dirs, high_zenith_reduction, nir_reflectance_pixel, nir_reflectance_slice,
+    planck_radiance_um, rayleigh_correct_slice, solar_irradiance_um, sunz_correct_pixel,
+    sunz_correct_slice, sunz_reduce_in_place, sunz_reduce_pixel, sunz_reduce_slice,
+    NirReflectanceConfig, RayleighBandSet, RayleighConfig, RayleighLut, RayleighMode,
+    RayleighSource, SunZenithConfig, SunZenithReducerConfig, DEFAULT_ATMOSPHERE,
+    RLUT_FLAG_HAS_CRC32, RLUT_MAGIC, RLUT_VERSION,
 };
 pub use reader::hsd::{
     mjd_to_utc_string, parse_hsd_header, read_hsd_header_from_path, BandCalibrationHeader,
-    BandSegments, BasicInfo, CalibMode, CalibrationInfo, CalibrationLut, Calibrator, DataInfo,
-    HsdDataset, HsdHeader, HsdSegmentFile, IrCalibration, NavigationInfo, ProjectionInfo,
-    SegmentInfo, VnirCalibration,
+    BandSegments, BasicInfo, CalibMode, CalibrationInfo, CalibrationLut, CalibrationTarget,
+    Calibrator, DataInfo, HsdDataset, HsdHeader, HsdSegmentFile, IrCalibration, NavigationInfo,
+    ProjectionInfo, SegmentInfo, VnirCalibration,
 };
 pub use recipe::{
-    ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, ModifierKind, RecipeRegistry,
-    SharpenSpec, TrueColorBandSpec, TrueColorGreenSpec, TrueColorSpec,
+    ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, DayNightSpec, GeoColorNightSpec,
+    ModifierKind, NightIrAlphaSpec, NightLayerSpec, RecipeRegistry, SharpenSpec, TrueColorBandSpec,
+    TrueColorGreenSpec, TrueColorSpec,
 };
 pub use resample::{
     detect_strategy, BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy,

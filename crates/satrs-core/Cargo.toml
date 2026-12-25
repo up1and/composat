@@ -15,9 +15,9 @@ serde.workspace = true
 serde-saphyr.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tiff.workspace = true
 toml.workspace = true
 tracing.workspace = true
 weezl.workspace = true
 
 [dev-dependencies]
-tiff = "0.9"

@@ -66,6 +66,7 @@ pub struct TileAngles {
     pub sun_zenith: Vec<f32>,
     pub sat_zenith: Vec<f32>,
     pub relative_azimuth: Vec<f32>,
+    pub latitude: Vec<f32>,
 }
 
 impl TileAngles {
@@ -80,6 +81,7 @@ impl TileAngles {
         self.sun_zenith.resize(len, f32::NAN);
         self.sat_zenith.resize(len, f32::NAN);
         self.relative_azimuth.resize(len, f32::NAN);
+        self.latitude.resize(len, f32::NAN);
     }
 }
 
@@ -264,14 +266,14 @@ pub fn fill_tile_angles(
     let nx = xs.len();
     let ny = ys.len();
 
-    let mut grid: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(nx * ny);
+    let mut grid: Vec<Option<(f64, f64, f64, f64)>> = Vec::with_capacity(nx * ny);
     for &ly in &ys {
         let py = (tile.y + ly) as f64;
         for &lx in &xs {
             let px = (tile.x + lx) as f64;
             let val = area.pixel_to_lonlat(px, py).map(|(lon, lat)| {
                 let a = pixel_angles(lon, lat, sun, sat);
-                (a.sun_zenith, a.sat_zenith, a.relative_azimuth)
+                (a.sun_zenith, a.sat_zenith, a.relative_azimuth, lat)
             });
             grid.push(val);
         }
@@ -310,10 +312,10 @@ pub fn fill_tile_angles(
             };
 
             if safe_bilinear {
-                let (s00, v00, a00) = c00.unwrap();
-                let (s10, v10, a10) = c10.unwrap();
-                let (s01, v01, a01) = c01.unwrap();
-                let (s11, v11, a11) = c11.unwrap();
+                let (s00, v00, a00, l00) = c00.unwrap();
+                let (s10, v10, a10, l10) = c10.unwrap();
+                let (s01, v01, a01, l01) = c01.unwrap();
+                let (s11, v11, a11, l11) = c11.unwrap();
 
                 for ly in y0..=y1 {
                     let wy = ((ly - y0) as f64) * dy_inv;
@@ -331,6 +333,7 @@ pub fn fill_tile_angles(
                         out.sat_zenith[idx] = (w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11) as f32;
                         out.relative_azimuth[idx] =
                             (w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11) as f32;
+                        out.latitude[idx] = (w00 * l00 + w10 * l10 + w01 * l01 + w11 * l11) as f32;
                     }
                 }
             } else {
@@ -347,11 +350,13 @@ pub fn fill_tile_angles(
                                 out.sun_zenith[idx] = a.sun_zenith as f32;
                                 out.sat_zenith[idx] = a.sat_zenith as f32;
                                 out.relative_azimuth[idx] = a.relative_azimuth as f32;
+                                out.latitude[idx] = lat as f32;
                             }
                             None => {
                                 out.sun_zenith[idx] = f32::NAN;
                                 out.sat_zenith[idx] = f32::NAN;
                                 out.relative_azimuth[idx] = f32::NAN;
+                                out.latitude[idx] = f32::NAN;
                             }
                         }
                     }
@@ -381,11 +386,13 @@ fn fill_tile_angles_exact(
                     out.sun_zenith[idx] = a.sun_zenith as f32;
                     out.sat_zenith[idx] = a.sat_zenith as f32;
                     out.relative_azimuth[idx] = a.relative_azimuth as f32;
+                    out.latitude[idx] = lat as f32;
                 }
                 None => {
                     out.sun_zenith[idx] = f32::NAN;
                     out.sat_zenith[idx] = f32::NAN;
                     out.relative_azimuth[idx] = f32::NAN;
+                    out.latitude[idx] = f32::NAN;
                 }
             }
         }

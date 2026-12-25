@@ -481,8 +481,26 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
     assert_eq!((rep_1000.width, rep_1000.height), (32, 32));
     assert!(!rep_1000.stats.sharpened);
 
-    // 3. true_color_raw works without .rlut files.
-    let scene_no_lut = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    // 3. Custom true_color_raw (SunZ only) works without .rlut files.
+    let raw_recipe_path = tmp.path().join("tc_raw.toml");
+    std::fs::write(
+        &raw_recipe_path,
+        r#"
+[composites.true_color_raw]
+type = "true_color"
+native_resolution_m = 1000
+red   = { band = "B03", modifiers = ["sunz_corrected"] }
+green = { band = "B02", modifiers = ["sunz_corrected"] }
+blue  = { band = "B01", modifiers = ["sunz_corrected"] }
+sharpen = { enabled = false, high_res_band = "B03" }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+"#,
+    )
+    .unwrap();
+    let scene_no_lut = Scene::from_hsd_dir(&hsd_dir)
+        .unwrap()
+        .with_recipes_from_file(&raw_recipe_path)
+        .unwrap();
     let out_raw = out_dir.join("tc_raw.tif");
     let rep_raw = scene_no_lut
         .render_composite(
@@ -502,4 +520,223 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
     assert_eq!((rep_raw.width, rep_raw.height), (32, 32));
     assert!(!rep_raw.stats.used_analytic_rayleigh);
     assert!(!rep_raw.stats.sharpened);
+}
+
+#[test]
+fn test_sunz_reducer_and_natural_color_blue_sharpening() {
+    use satrs_core::{sunz_reduce_pixel, SunZenithReducerConfig};
+
+    let rcfg = SunZenithReducerConfig::default();
+    assert_eq!(sunz_reduce_pixel(42.0, 50.0, rcfg), 42.0);
+    assert_eq!(sunz_reduce_pixel(42.0, 79.9, rcfg), 42.0);
+    let mid = sunz_reduce_pixel(42.0, 85.0, rcfg);
+    assert!(mid > 0.0 && mid < 42.0, "mid={mid}");
+    assert_eq!(sunz_reduce_pixel(42.0, 90.0, rcfg), 0.0);
+    assert_eq!(sunz_reduce_pixel(42.0, 95.0, rcfg), 0.0);
+    assert!(sunz_reduce_pixel(f32::NAN, 85.0, rcfg).is_nan());
+    assert!(sunz_reduce_pixel(10.0, f32::NAN, rcfg).is_nan());
+
+    // Natural color: R=B05, G=B04, B=B03 (high-res guide). Verify R and G are sharpened by B03.
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let mut b03 = vec![20u16; 64 * 64];
+    for y in (0..64).step_by(2) {
+        for x in (0..64).step_by(2) {
+            b03[y * 64 + x] = 50; // ratio clamped to 1.5
+        }
+    }
+    let b04 = vec![25u16; 32 * 32];
+    let b05 = vec![30u16; 32 * 32];
+    write_synth_vnir_bz2(&hsd_dir, "B03.DAT.bz2", 3, 0.6391, 64, 64, 81_865_100, 32.5, &b03);
+    write_synth_vnir_bz2(&hsd_dir, "B04.DAT.bz2", 4, 0.8639, 32, 32, 40_932_550, 16.5, &b04);
+    write_synth_vnir_bz2(&hsd_dir, "B05.DAT.bz2", 5, 1.6100, 32, 32, 40_932_550, 16.5, &b05);
+
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let out_nat = out_dir.join("natural_color.tif");
+    let rep = scene
+        .render_composite(
+            &CompositeRequest::new("natural_color", &out_nat),
+            &RenderOptions {
+                layout: TiffLayout::Tiled {
+                    tile_width: 32,
+                    tile_height: 32,
+                },
+                compression: Compression::Deflate,
+                format: PixelFormat::Rgba8,
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((rep.width, rep.height), (64, 64));
+    assert!(rep.stats.sharpened);
+
+    let img = decode_u8_tiff(&out_nat);
+    let px = |x: usize, y: usize| -> &[u8] {
+        let off = (y * 64 + x) * 4;
+        &img[off..off + 4]
+    };
+    assert_eq!(px(0, 0)[3], 255);
+    assert!(
+        px(0, 0)[0] > px(1, 0)[0] && px(0, 0)[1] > px(1, 0)[1],
+        "expected B03 ratio sharpening on R & G: {:?} vs {:?}",
+        px(0, 0),
+        px(1, 0)
+    );
+}
+
+#[test]
+fn test_day_night_true_color_ir_and_geo_color_evaluation() {
+    use satrs_core::{
+        evaluate_composite_tile_with_context, AreaDefinition, BandTileMap, CompositeContext,
+        CompositeScratch, NightBackground, TileAngles,
+    };
+
+    let reg = RecipeRegistry::builtin().unwrap();
+    let tcn = reg.get("true_color_with_night_ir").unwrap();
+    let gc = reg.get("geo_color").unwrap();
+
+    // 4 pixels:
+    // 0: Daytime (SZA=30, lat=20)
+    // 1: Nighttime warm clear with low cloud (B13=285, B07=280 -> BTD=5, SZA=110, lat=20)
+    // 2: Nighttime cold high cloud (B13=200, B07=200 -> noisy B13<230, SZA=110, lat=20)
+    // 3: Space mask (NaN angles)
+    let b01 = [20.0f32, 0.0, 0.0, f32::NAN];
+    let b02 = [25.0f32, 0.0, 0.0, f32::NAN];
+    let b03 = [30.0f32, 0.0, 0.0, f32::NAN];
+    let b04 = [40.0f32, 0.0, 0.0, f32::NAN]; // also tests NDVIHybridGreen zero-denom at night
+    let b07 = [285.0f32, 280.0, 200.0, f32::NAN];
+    let b13 = [285.0f32, 285.0, 200.0, f32::NAN];
+    let b15 = [283.0f32, 283.0, 200.0, f32::NAN];
+
+    let mut map = BandTileMap::new();
+    map.insert(BandId::B01, &b01);
+    map.insert(BandId::B02, &b02);
+    map.insert(BandId::B03, &b03);
+    map.insert(BandId::B04, &b04);
+    map.insert(BandId::B07, &b07);
+    map.insert(BandId::B13, &b13);
+    map.insert(BandId::B15, &b15);
+
+    let angles = TileAngles {
+        width: 4,
+        height: 1,
+        sun_zenith: vec![30.0, 110.0, 110.0, f32::NAN],
+        sat_zenith: vec![15.0, 15.0, 15.0, f32::NAN],
+        relative_azimuth: vec![90.0, 90.0, 90.0, f32::NAN],
+        latitude: vec![20.0, 20.0, 20.0, f32::NAN],
+    };
+
+    let ray = RayleighBandSet::load_for_bands(
+        &[BandId::B01, BandId::B02, BandId::B03],
+        "us-standard",
+        RayleighMode::LutOrAnalytic,
+        None,
+        &[
+            (BandId::B01, 0.4706),
+            (BandId::B02, 0.5100),
+            (BandId::B03, 0.6391),
+        ],
+    )
+    .unwrap();
+
+    // Provide a bright amber night background image so night clear pixels reflect it.
+    let area = AreaDefinition::from_proj4("bg_test", "EPSG:4326", 4, 1, [100.0, 19.0, 104.0, 21.0])
+        .unwrap();
+    let bg = NightBackground::from_rgb(
+        2,
+        2,
+        [-180.0, -90.0, 180.0, 90.0],
+        vec![200, 100, 20, 200, 100, 20, 200, 100, 20, 200, 100, 20],
+    )
+    .unwrap();
+
+    let ctx = CompositeContext {
+        tile_width: 4,
+        tile_height: 1,
+        angles: Some(&angles),
+        rayleigh: Some(&ray),
+        enable_sharpen: false,
+        target_area: Some(&area),
+        tile_origin: (0, 0),
+        night_background: Some(&bg),
+        nir_wavelength_um: 3.885,
+    };
+
+    let mut scratch = CompositeScratch::new();
+    let mut out_tcn = vec![0u8; 4 * 4];
+    evaluate_composite_tile_with_context(tcn, &map, ctx, PixelFormat::Rgba8, &mut scratch, &mut out_tcn)
+        .unwrap();
+    // Day pixel opaque & non-zero.
+    assert_eq!(out_tcn[3], 255);
+    assert!(out_tcn[0] > 50 && out_tcn[1] > 50 && out_tcn[2] > 50);
+    // Night warm clear pixel shows amber night background tint (R > B).
+    assert_eq!(out_tcn[4 + 3], 255);
+    assert!(out_tcn[4] > out_tcn[6], "expected amber bg tint: {:?}", &out_tcn[4..8]);
+    // Night cold cloud pixel is bright white.
+    assert_eq!(out_tcn[8 + 3], 255);
+    assert!(out_tcn[8] > 230 && out_tcn[9] > 230 && out_tcn[10] > 230);
+    // Space mask pixel transparent.
+    assert_eq!(&out_tcn[12..16], &[0, 0, 0, 0]);
+
+    let mut out_gc = vec![0u8; 4 * 4];
+    evaluate_composite_tile_with_context(gc, &map, ctx, PixelFormat::Rgba8, &mut scratch, &mut out_gc)
+        .unwrap();
+    assert_eq!(out_gc[3], 255);
+    // Night low cloud (BTD=5, B13=285) should be pale blue (B > R) over amber bg.
+    assert_eq!(out_gc[4 + 3], 255);
+    assert!(
+        out_gc[6] > out_gc[4],
+        "expected pale-blue low cloud in geo_color: {:?}",
+        &out_gc[4..8]
+    );
+    // Night cold cloud (B13=200 < 230) must suppress blue low-cloud layer and appear opaque white/gray.
+    assert_eq!(out_gc[8 + 3], 255);
+    assert!(
+        out_gc[8] > 200 && out_gc[8] == out_gc[9] && out_gc[9] == out_gc[10],
+        "expected neutral cold high cloud: {:?}",
+        &out_gc[8..12]
+    );
+    // Space mask transparent.
+    assert_eq!(&out_gc[12..16], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn test_nir_reflectance_39um_and_radiance_calibration_target() {
+    use satrs_core::{
+        nir_reflectance_pixel, CalibMode, CalibrationTarget, Calibrator, NirReflectanceConfig,
+        PhysicalQuantity,
+    };
+
+    let cfg = NirReflectanceConfig::default();
+    let warm_refl = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, cfg);
+    assert!(
+        warm_refl.is_finite() && warm_refl > 5.0 && warm_refl < 30.0,
+        "warm_refl={warm_refl}"
+    );
+    let cold_ice = nir_reflectance_pixel(230.0, 225.0, Some(220.0), 45.0, 3.8289, cfg);
+    assert!(cold_ice.is_finite() && cold_ice < 1.0, "cold_ice={cold_ice}");
+    assert!(nir_reflectance_pixel(290.0, 270.0, Some(255.0), 95.0, 3.8289, cfg).is_nan());
+    assert!(nir_reflectance_pixel(f32::NAN, 270.0, None, 45.0, 3.8289, cfg).is_nan());
+
+    // Verify CalibrationTarget::Radiance returns raw gain*count+offset instead of albedo/BT.
+    let tmp = TempDir::new().unwrap();
+    let b06 = [250u16; 16];
+    write_synth_vnir_bz2(tmp.path(), "B06.DAT.bz2", 6, 2.257, 4, 4, 20_466_275, 2.5, &b06);
+    let ds = satrs_core::HsdDataset::from_dir(tmp.path()).unwrap();
+    let hdr = ds.band(BandId::B06).unwrap().first_header();
+    let cal_phys = Calibrator::from_header(hdr, CalibMode::Nominal).unwrap();
+    let cal_rad =
+        Calibrator::from_header_with_target(hdr, CalibMode::Nominal, CalibrationTarget::Radiance)
+            .unwrap();
+    assert_eq!(cal_phys.quantity(), PhysicalQuantity::ReflectancePercent);
+    assert_eq!(cal_rad.quantity(), PhysicalQuantity::Radiance);
+    // Synth VNIR header has gain=0.01, offset=0.0, rad_to_albedo=1.0 -> count 250:
+    // rad = 2.5, physical albedo % = 250.0.
+    assert!((cal_rad.calibrate_pixel_exact(250) - 2.5).abs() < 1e-5);
+    assert!((cal_phys.calibrate_pixel_exact(250) - 250.0).abs() < 1e-4);
 }

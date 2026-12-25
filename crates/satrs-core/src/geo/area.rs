@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::error::{Result, SatrsError};
 use crate::geo::geos::GeosProjection;
-use crate::geo::projection::{Proj4Projection, Projection};
+use crate::geo::projection::{CrsDescriptor, Proj4Projection, Projection};
 use crate::reader::hsd::BandSegments;
 
 /// Raster grid definition describing projection, extent, and raster shape.
@@ -77,6 +77,48 @@ impl AreaDefinition {
         extent: [f64; 4],
     ) -> Result<Self> {
         let proj = Proj4Projection::from_proj4(proj4_or_epsg)?;
+        Self::new(name, Arc::new(proj), width, height, extent)
+    }
+
+    /// Build an `AreaDefinition` from a geographic bounding box `[lon_min, lat_min, lon_max, lat_max]`
+    /// (WGS84 degrees) projected into `proj4_or_epsg` with explicit pixel dimensions `width x height`.
+    pub fn from_lonlat_bbox(
+        name: impl Into<String>,
+        proj4_or_epsg: &str,
+        bbox_deg: [f64; 4],
+        width: usize,
+        height: usize,
+    ) -> Result<Self> {
+        let proj = Proj4Projection::from_proj4(proj4_or_epsg)?;
+        let extent = project_lonlat_bbox(&proj, bbox_deg)?;
+        Self::new(name, Arc::new(proj), width, height, extent)
+    }
+
+    /// Build an `AreaDefinition` from a geographic bounding box `[lon_min, lat_min, lon_max, lat_max]`
+    /// (WGS84 degrees) projected into `proj4_or_epsg`, deriving raster dimensions from `resolution_m`.
+    pub fn from_lonlat_bbox_resolution(
+        name: impl Into<String>,
+        proj4_or_epsg: &str,
+        bbox_deg: [f64; 4],
+        resolution_m: f64,
+    ) -> Result<Self> {
+        if !resolution_m.is_finite() || resolution_m <= 0.0 {
+            return Err(SatrsError::InvalidArea(format!(
+                "resolution_m must be finite and > 0, got {resolution_m}"
+            )));
+        }
+        let proj = Proj4Projection::from_proj4(proj4_or_epsg)?;
+        let extent = project_lonlat_bbox(&proj, bbox_deg)?;
+        let step = match proj.crs_descriptor() {
+            CrsDescriptor::GeographicWgs84
+            | CrsDescriptor::Proj4 {
+                is_geographic: true,
+                ..
+            } => resolution_m / 111_320.0,
+            _ => resolution_m,
+        };
+        let width = ((extent[2] - extent[0]) / step).round().max(1.0) as usize;
+        let height = ((extent[3] - extent[1]) / step).round().max(1.0) as usize;
         Self::new(name, Arc::new(proj), width, height, extent)
     }
 
@@ -177,4 +219,66 @@ impl AreaDefinition {
             && (self.extent[1] - other.extent[1]).abs() <= tol_y
             && (self.extent[3] - other.extent[3]).abs() <= tol_y
     }
+}
+
+/// Project a WGS84 geographic bounding box `[lon_min, lat_min, lon_max, lat_max]`
+/// into target projection coordinates by sampling all four edges (16 points per edge).
+pub fn project_lonlat_bbox(proj: &dyn Projection, bbox_deg: [f64; 4]) -> Result<[f64; 4]> {
+    let [lon_min, lat_min, lon_max, lat_max] = bbox_deg;
+    if !bbox_deg.iter().all(|v| v.is_finite()) {
+        return Err(SatrsError::InvalidArea(format!(
+            "geographic bbox must be finite, got {bbox_deg:?}"
+        )));
+    }
+    if lon_min < -180.0 || lon_max > 180.0 || lon_max <= lon_min {
+        return Err(SatrsError::InvalidArea(format!(
+            "invalid geographic bbox longitudes [{lon_min}, {lon_max}] (expected -180 <= lon_min < lon_max <= 180)"
+        )));
+    }
+    if lat_min < -90.0 || lat_max > 90.0 || lat_max <= lat_min {
+        return Err(SatrsError::InvalidArea(format!(
+            "invalid geographic bbox latitudes [{lat_min}, {lat_max}] (expected -90 <= lat_min < lat_max <= 90)"
+        )));
+    }
+
+    const SAMPLES: usize = 16;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    let mut push_pt = |lon: f64, lat: f64| -> Result<()> {
+        let (x, y) = proj.forward(lon, lat).ok_or_else(|| {
+            SatrsError::InvalidArea(format!(
+                "geographic bbox point ({lon:.4}, {lat:.4}) cannot be projected into target CRS"
+            ))
+        })?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(SatrsError::InvalidArea(format!(
+                "geographic bbox point ({lon:.4}, {lat:.4}) projected to non-finite coordinates ({x}, {y})"
+            )));
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+        Ok(())
+    };
+
+    for i in 0..=SAMPLES {
+        let t = (i as f64) / (SAMPLES as f64);
+        let lon = lon_min + t * (lon_max - lon_min);
+        let lat = lat_min + t * (lat_max - lat_min);
+        push_pt(lon, lat_min)?;
+        push_pt(lon, lat_max)?;
+        push_pt(lon_min, lat)?;
+        push_pt(lon_max, lat)?;
+    }
+
+    if max_x <= min_x || max_y <= min_y {
+        return Err(SatrsError::InvalidArea(format!(
+            "projected bbox collapsed to degenerate extent [{min_x}, {min_y}, {max_x}, {max_y}]"
+        )));
+    }
+    Ok([min_x, min_y, max_x, max_y])
 }
