@@ -6,7 +6,18 @@ license.workspace = true
 
 [dependencies]
 bzip2.workspace = true
+crossbeam-channel.workspace = true
+flate2.workspace = true
+mzstd.workspace = true
 proj4rs.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 tracing.workspace = true
+weezl.workspace = true
+
+[dev-dependencies]
+tiff = "0.9"

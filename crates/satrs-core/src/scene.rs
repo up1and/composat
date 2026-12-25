@@ -1,0 +1,258 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::band::BandId;
+use crate::enhancer::PixelFormat;
+use crate::error::Result;
+use crate::geo::AreaDefinition;
+use crate::reader::hsd::{CalibMode, HsdDataset};
+use crate::recipe::{CompositeRecipe, RecipeRegistry};
+use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
+use crate::scheduler::{RenderStats, ScheduleOptions, TileScheduler};
+use crate::store::{BandStore, BandStoreMode, StoreStats, DEFAULT_LRU_BUDGET_BYTES};
+use crate::writer::{
+    BigTiffMode, Compression, GeoTiffOptions, GeoTiffWriter, TiffLayout,
+    BIGTIFF_AUTO_THRESHOLD_BYTES,
+};
+
+/// A single composite output request executed by `Scene::render_many`.
+#[derive(Clone, Debug)]
+pub struct CompositeRequest {
+    pub composite: String,
+    pub output_path: PathBuf,
+}
+
+impl CompositeRequest {
+    pub fn new(composite: impl Into<String>, output_path: impl Into<PathBuf>) -> Self {
+        Self {
+            composite: composite.into(),
+            output_path: output_path.into(),
+        }
+    }
+}
+
+/// Shared rendering options for `Scene::render_many` / `Scene::render_composite`.
+#[derive(Clone, Debug)]
+pub struct RenderOptions {
+    /// Target projection/grid area. `None` uses each composite's native GEOS grid.
+    pub target_area: Option<AreaDefinition>,
+    pub layout: TiffLayout,
+    pub compression: Compression,
+    pub format: PixelFormat,
+    pub bigtiff: BigTiffMode,
+    pub bigtiff_threshold_bytes: u64,
+    pub resample_method: ResampleMethod,
+    pub calib_mode: CalibMode,
+    /// Number of worker threads (`0` = auto).
+    pub threads: usize,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            target_area: None,
+            layout: TiffLayout::default(),
+            compression: Compression::Deflate,
+            format: PixelFormat::Rgba8,
+            bigtiff: BigTiffMode::Auto,
+            bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
+            resample_method: ResampleMethod::Bilinear,
+            calib_mode: CalibMode::Nominal,
+            threads: 0,
+        }
+    }
+}
+
+/// Report returned per composite rendered by `Scene`.
+#[derive(Clone, Debug)]
+pub struct RenderReport {
+    pub composite: String,
+    pub output_path: PathBuf,
+    pub width: usize,
+    pub height: usize,
+    pub is_bigtiff: bool,
+    pub stats: RenderStats,
+    pub store_stats: StoreStats,
+    pub elapsed: Duration,
+}
+
+/// High-level scene orchestrator managing dataset discovery, recipe overrides,
+/// adaptive `BandStore` mode selection, and sequential multi-composite rendering.
+pub struct Scene {
+    dataset: HsdDataset,
+    store_mode: BandStoreMode,
+    registry: RecipeRegistry,
+}
+
+impl Scene {
+    pub fn from_hsd_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dataset = HsdDataset::from_dir(dir)?;
+        Self::from_dataset(dataset)
+    }
+
+    pub fn from_dataset(dataset: HsdDataset) -> Result<Self> {
+        let registry = RecipeRegistry::builtin()?;
+        Ok(Self {
+            dataset,
+            store_mode: BandStoreMode::Auto,
+            registry,
+        })
+    }
+
+    pub fn with_band_store(mut self, mode: BandStoreMode) -> Self {
+        self.store_mode = mode;
+        self
+    }
+
+    pub fn with_recipes_from_file(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        self.registry.load_file(path)?;
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn dataset(&self) -> &HsdDataset {
+        &self.dataset
+    }
+
+    #[inline]
+    pub fn registry(&self) -> &RecipeRegistry {
+        &self.registry
+    }
+
+    pub fn render_composite(
+        &self,
+        request: &CompositeRequest,
+        options: &RenderOptions,
+    ) -> Result<RenderReport> {
+        let mut reports = self.render_many(std::slice::from_ref(request), options)?;
+        Ok(reports.remove(0))
+    }
+
+    /// Render one or more composites sequentially while sharing a single `BandStore`
+    /// so common bands across composites are decompressed at most once.
+    pub fn render_many(
+        &self,
+        requests: &[CompositeRequest],
+        options: &RenderOptions,
+    ) -> Result<Vec<RenderReport>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pre-validate all composites, required bands, and target areas before any I/O.
+        let mut resolved: Vec<(&CompositeRequest, CompositeRecipe, AreaDefinition)> =
+            Vec::with_capacity(requests.len());
+        for req in requests {
+            let recipe = self.registry.get(&req.composite)?.clone();
+            let req_bands = recipe.required_bands();
+            for &band in &req_bands {
+                self.dataset.band(band)?.ensure_complete()?;
+            }
+            let target_area = match &options.target_area {
+                Some(area) => area.clone(),
+                None => self.resolve_native_area(&recipe, &req_bands)?,
+            };
+            resolved.push((req, recipe, target_area));
+        }
+
+        // Resolve adaptive BandStoreMode.
+        let effective_mode = match &self.store_mode {
+            BandStoreMode::Auto => {
+                let can_stream = resolved.len() == 1
+                    && options.target_area.is_none()
+                    && matches!(options.layout, TiffLayout::Stripped { .. })
+                    && {
+                        let (_, ref recipe, ref target_area) = resolved[0];
+                        recipe.required_bands().into_iter().all(|b| {
+                            self.dataset
+                                .band(b)
+                                .ok()
+                                .and_then(|s| AreaDefinition::from_band_segments(s).ok())
+                                .map(|src| {
+                                    detect_strategy(&src, target_area)
+                                        == ResampleStrategy::NativeDirect
+                                })
+                                .unwrap_or(false)
+                        })
+                    };
+                if can_stream {
+                    BandStoreMode::NativeStreaming
+                } else {
+                    BandStoreMode::SpillBacked {
+                        cache_dir: None,
+                        lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                    }
+                }
+            }
+            other => other.clone(),
+        };
+
+        let store = BandStore::new(self.dataset.clone(), effective_mode);
+        let sched_opts = ScheduleOptions {
+            layout: options.layout,
+            resample_method: options.resample_method,
+            format: options.format,
+            threads: options.threads,
+            calib_mode: options.calib_mode,
+        };
+
+        let mut reports = Vec::with_capacity(resolved.len());
+        for (req, recipe, target_area) in resolved {
+            let t0 = Instant::now();
+            let writer = GeoTiffWriter::create(
+                &req.output_path,
+                &target_area,
+                GeoTiffOptions {
+                    layout: options.layout,
+                    compression: options.compression,
+                    format: options.format,
+                    bigtiff: options.bigtiff,
+                    bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
+                },
+            )?;
+            let is_bigtiff = writer.is_bigtiff();
+            let stats = TileScheduler::render_composite(
+                &store,
+                &recipe,
+                &target_area,
+                Box::new(writer),
+                sched_opts,
+            )?;
+            reports.push(RenderReport {
+                composite: req.composite.clone(),
+                output_path: req.output_path.clone(),
+                width: target_area.width(),
+                height: target_area.height(),
+                is_bigtiff,
+                stats,
+                store_stats: store.stats(),
+                elapsed: t0.elapsed(),
+            });
+        }
+
+        Ok(reports)
+    }
+
+    fn resolve_native_area(
+        &self,
+        recipe: &CompositeRecipe,
+        required_bands: &[BandId],
+    ) -> Result<AreaDefinition> {
+        let target_res = recipe.default_native_resolution_m();
+        // Prefer a required band whose nominal resolution matches `target_res`.
+        if let Some(&b) = required_bands
+            .iter()
+            .find(|b| b.nominal_resolution_m() == target_res)
+        {
+            return AreaDefinition::from_band_segments(self.dataset.band(b)?);
+        }
+        // Otherwise look for any band in the dataset at `target_res` (if complete).
+        for segs in self.dataset.bands().values() {
+            if segs.band().nominal_resolution_m() == target_res && segs.is_complete() {
+                return AreaDefinition::from_band_segments(segs);
+            }
+        }
+        // Fallback: use the first required band.
+        AreaDefinition::from_band_segments(self.dataset.band(required_bands[0])?)
+    }
+}

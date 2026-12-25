@@ -1,0 +1,21 @@
+# Built-in reusable enhancement presets for Himawari AHI composites.
+
+[enhancements.default_ir_linear]
+min = 243.0
+max = 293.0
+gamma = 1.0
+
+[enhancements.dust_green_gamma]
+min = 0.0
+max = 15.0
+gamma = 2.5
+
+[enhancements.airmass_inverted_wv]
+min = 243.0
+max = 208.0
+gamma = 1.0
+
+[enhancements.split_window_diff]
+min = -4.0
+max = 2.0
+gamma = 1.0

@@ -20,6 +20,18 @@ pub struct AreaDefinition {
     pixel_size_y: f64,
 }
 
+impl std::fmt::Debug for AreaDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AreaDefinition")
+            .field("name", &self.name)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("extent", &self.extent)
+            .field("crs", &self.projection.crs_descriptor())
+            .finish()
+    }
+}
+
 impl AreaDefinition {
     pub fn new(
         name: impl Into<String>,

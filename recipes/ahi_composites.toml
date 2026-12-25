@@ -1,0 +1,38 @@
+# Built-in Himawari-8/9 AHI meteorological RGB composites.
+# Channel ranges and gammas follow EUMETSAT RGB Quick Guides.
+
+[composites.airmass]
+type = "rgb_diff"
+description = "Airmass RGB (jet stream, stratospheric/tropospheric air boundaries)"
+red   = { expr = "B08 - B10", min = -25.0, max = 0.0,   gamma = 1.0 }
+green = { expr = "B12 - B13", min = -40.0, max = 5.0,   gamma = 1.0 }
+blue  = { expr = "B08",       min = 243.0, max = 208.0, gamma = 1.0 }
+
+[composites.dust]
+type = "rgb_diff"
+description = "Dust RGB (mineral dust plumes, blowing sand, day/night)"
+red   = { expr = "B15 - B13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "B13 - B11", min = 0.0,   max = 15.0,  gamma = 2.5 }
+blue  = { expr = "B13",       min = 261.0, max = 289.0, gamma = 1.0 }
+
+[composites.ash]
+type = "rgb_diff"
+description = "Ash RGB (volcanic ash clouds and SO2 plumes, day/night)"
+red   = { expr = "B15 - B13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "B13 - B11", min = -4.0,  max = 5.0,   gamma = 1.0 }
+blue  = { expr = "B13",       min = 243.0, max = 303.0, gamma = 1.0 }
+
+[composites.night_microphysics]
+type = "rgb_diff"
+description = "Night Microphysics RGB (fog, low stratus, cloud phase at night)"
+red   = { expr = "B15 - B13", min = -4.0,  max = 2.0,   gamma = 1.0 }
+green = { expr = "B13 - B07", min = 0.0,   max = 10.0,  gamma = 1.0 }
+blue  = { expr = "B13",       min = 243.0, max = 293.0, gamma = 1.0 }
+
+[composites.convection]
+type = "rgb_diff"
+description = "Convection RGB (severe convective storms and overshooting tops, daytime)"
+native_resolution_m = 2000
+red   = { expr = "B08 - B10", min = -30.0, max = 0.0,   gamma = 1.0 }
+green = { expr = "B07 - B13", min = 0.0,   max = 55.0,  gamma = 1.0 }
+blue  = { expr = "B05 - B03", min = -70.0, max = 20.0,  gamma = 1.0 }

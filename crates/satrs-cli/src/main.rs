@@ -5,8 +5,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use satrs_core::{
     compute_tile_angles, mjd_to_utc_string, pixel_angles, read_hsd_header_from_path,
     solar_position_from_mjd, AreaDefinition, BandCalibrationHeader, BandId, BandResampler,
-    BandStore, BandStoreMode, CalibMode, Calibrator, GeosProjection, HsdDataset, ResampleMethod,
-    ResampleScratch, SatellitePosition, TileRect, DEFAULT_ANGLE_COARSE_STEP,
+    BandStore, BandStoreMode, BigTiffMode, CalibMode, Calibrator, CompositeRequest, Compression,
+    GeosProjection, HsdDataset, PixelFormat, RecipeRegistry, RenderOptions, ResampleMethod,
+    ResampleScratch, SatellitePosition, Scene, TiffLayout, TileRect, DEFAULT_ANGLE_COARSE_STEP,
     DEFAULT_LRU_BUDGET_BYTES,
 };
 
@@ -58,10 +59,10 @@ enum Commands {
         #[arg(short, long, default_value = "B13")]
         band: BandId,
         /// Optional target PROJ4 string or EPSG code (e.g. EPSG:4326, EPSG:3857, or +proj=lcc ...).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         proj: Option<String>,
         /// Optional target extent as `min_x,min_y,max_x,max_y`.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         extent: Option<String>,
         /// Optional target raster size as `WxH`.
         #[arg(long)]
@@ -70,12 +71,92 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliResampleMethod::Bilinear)]
         method: CliResampleMethod,
     },
+    /// List all built-in and optional custom recipe composites.
+    ListComposites {
+        /// Optional external TOML/YAML recipe override file.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+    },
+    /// Render one or more meteorological RGB composites to streaming GeoTIFF(s).
+    Render {
+        /// Path to a directory containing HSD segment files.
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Comma-separated composite names (e.g. dust or airmass,dust,ash,night_microphysics,convection).
+        #[arg(short, long)]
+        composites: String,
+        /// Output GeoTIFF path (valid when rendering a single composite).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output directory (names files `<out_dir>/<composite>.tif`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Optional target PROJ4 string or EPSG code (e.g. EPSG:4326, EPSG:3857, or +proj=lcc ...).
+        #[arg(long, allow_hyphen_values = true)]
+        proj: Option<String>,
+        /// Optional target extent as `min_x,min_y,max_x,max_y`.
+        #[arg(long, allow_hyphen_values = true)]
+        extent: Option<String>,
+        /// Optional target raster size as `WxH`.
+        #[arg(long)]
+        size: Option<String>,
+        /// Output GeoTIFF block layout.
+        #[arg(long, value_enum, default_value_t = CliTiffLayout::Tiled)]
+        layout: CliTiffLayout,
+        /// Tile edge size (multiple of 16) or strip height in rows.
+        #[arg(long, default_value_t = 512)]
+        tile_size: usize,
+        /// GeoTIFF compression codec (pure Rust).
+        #[arg(long, value_enum, default_value_t = CliCompression::Deflate)]
+        compression: CliCompression,
+        /// Output pixel format.
+        #[arg(long, value_enum, default_value_t = CliPixelFormat::Rgba8)]
+        format: CliPixelFormat,
+        /// NoData value written in `rgb8` mode (`GDAL_NODATA`).
+        #[arg(long, default_value_t = 0)]
+        nodata: u8,
+        /// Resampling kernel.
+        #[arg(long, value_enum, default_value_t = CliResampleMethod::Bilinear)]
+        method: CliResampleMethod,
+        /// Memory budget (MiB) for `MemoryBounded` BandStore caching.
+        #[arg(long)]
+        memory_limit: Option<usize>,
+        /// Optional directory for temporary spill files.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Optional external TOML/YAML recipe override file.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+        /// Worker threads (`0` = auto).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliResampleMethod {
     Nearest,
     Bilinear,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliTiffLayout {
+    Tiled,
+    Stripped,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliCompression {
+    Deflate,
+    Zstd,
+    Lzw,
+    None,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliPixelFormat {
+    Rgba8,
+    Rgb8,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -118,6 +199,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             size,
             method,
         } => cmd_verify_geo(&input, band, proj, extent, size, method)?,
+        Commands::ListComposites { recipe } => cmd_list_composites(recipe)?,
+        Commands::Render {
+            input,
+            composites,
+            output,
+            out_dir,
+            proj,
+            extent,
+            size,
+            layout,
+            tile_size,
+            compression,
+            format,
+            nodata,
+            method,
+            memory_limit,
+            cache_dir,
+            recipe,
+            threads,
+        } => cmd_render(
+            &input,
+            &composites,
+            output,
+            out_dir,
+            proj,
+            extent,
+            size,
+            layout,
+            tile_size,
+            compression,
+            format,
+            nodata,
+            method,
+            memory_limit,
+            cache_dir,
+            recipe,
+            threads,
+        )?,
     }
     Ok(())
 }
@@ -588,6 +707,162 @@ fn cmd_verify_geo(
         tp.elapsed(),
         store.stats()
     );
+    Ok(())
+}
+
+fn cmd_list_composites(recipe: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reg = RecipeRegistry::builtin()?;
+    if let Some(path) = recipe {
+        reg.load_file(&path)?;
+    }
+    println!(
+        "{:<20} {:>7}  {:<28}  Description",
+        "Composite", "Res(m)", "Bands"
+    );
+    println!("{}", "-".repeat(96));
+    for comp in reg.list() {
+        let bands: Vec<&str> = comp.required_bands().iter().map(|b| b.code()).collect();
+        println!(
+            "{:<20} {:>7}  {:<28}  {}",
+            comp.name,
+            comp.default_native_resolution_m(),
+            bands.join(","),
+            comp.description
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_render(
+    input: &PathBuf,
+    composites_csv: &str,
+    output: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    proj: Option<String>,
+    extent: Option<String>,
+    size: Option<String>,
+    layout: CliTiffLayout,
+    tile_size: usize,
+    compression: CliCompression,
+    format: CliPixelFormat,
+    nodata: u8,
+    method: CliResampleMethod,
+    memory_limit_mb: Option<usize>,
+    cache_dir: Option<PathBuf>,
+    recipe: Option<PathBuf>,
+    threads: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let names: Vec<String> = composites_csv
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("no composite names provided via --composites".into());
+    }
+
+    let requests: Vec<CompositeRequest> = if names.len() == 1 && output.is_some() {
+        vec![CompositeRequest::new(&names[0], output.unwrap())]
+    } else {
+        let dir = out_dir.unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir)?;
+        names
+            .iter()
+            .map(|name| CompositeRequest::new(name, dir.join(format!("{name}.tif"))))
+            .collect()
+    };
+
+    let target_area = match proj {
+        Some(spec) => {
+            let ext = match extent {
+                Some(e) => parse_extent(&e)?,
+                None => [100.0, 10.0, 145.0, 45.0],
+            };
+            let (dw, dh) = match size {
+                Some(sz) => parse_size(&sz)?,
+                None => (1000, 1000),
+            };
+            Some(AreaDefinition::from_proj4("cli_target", &spec, dw, dh, ext)?)
+        }
+        None => None,
+    };
+
+    let store_mode = match (memory_limit_mb, cache_dir) {
+        (Some(mb), spill_dir) => BandStoreMode::MemoryBounded {
+            max_memory_bytes: mb.saturating_mul(1024 * 1024),
+            spill_dir,
+        },
+        (None, Some(dir)) => BandStoreMode::SpillBacked {
+            cache_dir: Some(dir),
+            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+        },
+        (None, None) => BandStoreMode::Auto,
+    };
+
+    let mut scene = Scene::from_hsd_dir(input)?.with_band_store(store_mode);
+    if let Some(path) = recipe {
+        scene = scene.with_recipes_from_file(path)?;
+    }
+
+    let options = RenderOptions {
+        target_area,
+        layout: match layout {
+            CliTiffLayout::Tiled => TiffLayout::Tiled {
+                tile_width: tile_size,
+                tile_height: tile_size,
+            },
+            CliTiffLayout::Stripped => TiffLayout::Stripped {
+                rows_per_strip: tile_size,
+            },
+        },
+        compression: match compression {
+            CliCompression::Deflate => Compression::Deflate,
+            CliCompression::Zstd => Compression::Zstd,
+            CliCompression::Lzw => Compression::Lzw,
+            CliCompression::None => Compression::None,
+        },
+        format: match format {
+            CliPixelFormat::Rgba8 => PixelFormat::Rgba8,
+            CliPixelFormat::Rgb8 => PixelFormat::Rgb8 { nodata },
+        },
+        bigtiff: BigTiffMode::Auto,
+        bigtiff_threshold_bytes: satrs_core::BIGTIFF_AUTO_THRESHOLD_BYTES,
+        resample_method: match method {
+            CliResampleMethod::Nearest => ResampleMethod::Nearest,
+            CliResampleMethod::Bilinear => ResampleMethod::Bilinear,
+        },
+        calib_mode: CalibMode::Nominal,
+        threads,
+    };
+
+    let t0 = Instant::now();
+    let reports = scene.render_many(&requests, &options)?;
+    for r in &reports {
+        let file_bytes = std::fs::metadata(&r.output_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        println!(
+            "Rendered {:<20} -> {} | {}x{} | bigtiff={} | stream={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            r.composite,
+            r.output_path.display(),
+            r.width,
+            r.height,
+            r.is_bigtiff,
+            r.stats.used_native_streaming,
+            (file_bytes as f64) / (1024.0 * 1024.0),
+            r.stats.tiles_written,
+            r.elapsed
+        );
+    }
+    if let Some(last) = reports.last() {
+        println!(
+            "Batch done ({} composite(s)) in {:.2?} | store={:?}",
+            reports.len(),
+            t0.elapsed(),
+            last.store_stats
+        );
+    }
     Ok(())
 }
 

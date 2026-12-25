@@ -67,4 +67,13 @@ pub enum SatrsError {
 
     #[error("Resampling error: {0}")]
     Resample(String),
+
+    #[error("Recipe error: {0}")]
+    Recipe(String),
+
+    #[error("Composite '{0}' not found in recipe registry")]
+    CompositeNotFound(String),
+
+    #[error("Writer error: {0}")]
+    Writer(String),
 }
