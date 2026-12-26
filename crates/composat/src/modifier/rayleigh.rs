@@ -574,7 +574,7 @@ pub fn rayleigh_correct_slice(
 }
 
 /// Return ordered `.rlut` search directories:
-/// 1. Explicit directory (`--lut-dir`)
+/// 1. Explicit directory (`explicit`)
 /// 2. `$COMPOSAT_LUT_DIR`
 /// 3. Platform cache directory (`%LOCALAPPDATA%\composat\luts` on Windows,
 ///    `$XDG_CACHE_HOME/composat/luts` or `$HOME/.cache/composat/luts` on Unix).
@@ -736,7 +736,7 @@ impl RayleighBandSet {
                             "missing Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}'); \
                              searched [{searched}] for {:?}. Generate it with: \
                              `python scripts/pyspectral_h5_to_rlut.py --sensor {prefix} --atmosphere {atmosphere} --out-dir {hint_dir}` \
-                             or pass `--rayleigh-fallback analytic` to use the single-scattering approximation.",
+                             or select RayleighMode::LutOrAnalytic / AnalyticOnly (`lut_or_analytic` / `analytic_only`) to use the single-scattering approximation.",
                             candidates
                         )));
                     }

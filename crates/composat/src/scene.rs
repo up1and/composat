@@ -374,7 +374,7 @@ impl Scene {
         if let Some(ref enh_name) = options.enhancement {
             if options.format == PixelFormat::Float32 {
                 return Err(ComposatError::Recipe(format!(
-                    "composite '{composite}': --enhancement '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
+                    "composite '{composite}': enhancement override '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
                 )));
             }
             recipe = self.registry.apply_enhancement(&recipe, enh_name)?;

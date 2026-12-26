@@ -60,7 +60,7 @@ uv run --with pyspectral --with numpy --with h5py \
    - Windows: `%LOCALAPPDATA%\composat\luts`
    - Linux / macOS: `$XDG_CACHE_HOME/composat/luts` or `~/.cache/composat/luts`
 
-If `.rlut` files are not available for a sensor, pass `--rayleigh-fallback analytic` to use the pure-Rust analytic single-scattering approximation.
+If `.rlut` files are not available for a sensor, pass `--rayleigh lut-or-analytic` (or `--rayleigh analytic-only`) to use the pure-Rust analytic single-scattering approximation.
 
 ## CLI Usage
 
@@ -91,8 +91,8 @@ composat list-enhancements
 ```bash
 # Single composite (format auto-detected)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ -c dust -o output/dust.tif
-composat render -i data/goes/GOES19_2026d100_0400/ -c true_color --rayleigh-fallback analytic -o output/goes_tc.tif
-composat render -i data/meteosat/<fci_product_dir>/ -c true_color --rayleigh-fallback analytic -o output/fci_tc.tif
+composat render -i data/goes/GOES19_2026d100_0400/ -c true_color --rayleigh lut-or-analytic -o output/goes_tc.tif
+composat render -i data/meteosat/<fci_product_dir>/ -c true_color --rayleigh lut-or-analytic -o output/fci_tc.tif
 
 # Batch rendering (shared BandStore reuses cached/spilled bands)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
@@ -148,7 +148,7 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 | `--nodata` | `GDAL_NODATA` value in `rgb8` and `gray8` modes | `0` |
 | `--lut-dir` | Directory containing `.rlut` Rayleigh lookup tables | auto search |
 | `--night-background` | Optional RGB8/RGBA8 geographic TIFF/GeoTIFF background for day/night composites | black |
-| `--rayleigh-fallback` | Missing `.rlut` policy: `none` (error) / `analytic` | `none` |
+| `--rayleigh` | Rayleigh scattering correction policy: `lut-required` / `lut-or-analytic` / `analytic-only` | `lut-required` |
 | `--no-sharpen` | Disable RatioSharpenedRGB sharpening for `true_color` | `false` |
 | `--enhancement` | Override visual enhancement preset (`preset` or `comp=preset,...`) | recipe default |
 | `--cog` | Write Cloud Optimized GeoTIFF (2×2 overviews + IFDs-before-data layout; requires tiled layout) | `false` |

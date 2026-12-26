@@ -293,7 +293,8 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     let msg = err.to_string();
     assert!(msg.contains("pyspectral_h5_to_rlut.py"), "msg={msg}");
     assert!(msg.contains("--sensor ahi"), "msg={msg}");
-    assert!(msg.contains("--rayleigh-fallback analytic"), "msg={msg}");
+    assert!(msg.contains("RayleighMode::LutOrAnalytic"), "msg={msg}");
+    assert!(!msg.contains("--rayleigh-fallback"), "msg={msg}");
 
     // Analytic fallback succeeds.
     let fallback = RayleighBandSet::load_for_bands(

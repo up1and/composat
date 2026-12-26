@@ -160,9 +160,9 @@ enum Commands {
         /// Optional RGB8/RGBA8 geographic TIFF/GeoTIFF background for day/night composites (e.g. Black Marble).
         #[arg(long)]
         night_background: Option<PathBuf>,
-        /// Fallback policy when `.rlut` Rayleigh lookup tables are missing.
-        #[arg(long, value_enum, default_value_t = CliRayleighFallback::None)]
-        rayleigh_fallback: CliRayleighFallback,
+        /// Rayleigh scattering correction policy (`lut-required`, `lut-or-analytic`, or `analytic-only`).
+        #[arg(long, default_value = "lut-required")]
+        rayleigh: RayleighMode,
         /// Override target resolution in meters for all outputs (default: each composite's finest band resolution).
         #[arg(long)]
         resolution: Option<u32>,
@@ -182,12 +182,6 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliRayleighFallback {
-    None,
-    Analytic,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -269,7 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cache_dir,
             lut_dir,
             night_background,
-            rayleigh_fallback,
+            rayleigh,
             resolution,
             no_sharpen,
             enhancement,
@@ -296,7 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cache_dir,
             lut_dir,
             night_background,
-            rayleigh_fallback,
+            rayleigh,
             resolution,
             no_sharpen,
             enhancement,
@@ -1033,7 +1027,7 @@ fn cmd_render(
     cache_dir: Option<PathBuf>,
     lut_dir: Option<PathBuf>,
     night_background: Option<PathBuf>,
-    rayleigh_fallback: CliRayleighFallback,
+    rayleigh: RayleighMode,
     resolution: Option<u32>,
     no_sharpen: bool,
     enhancement: Option<String>,
@@ -1107,11 +1101,6 @@ fn cmd_render(
         None
     };
 
-    let rayleigh_mode = match rayleigh_fallback {
-        CliRayleighFallback::None => RayleighMode::LutRequired,
-        CliRayleighFallback::Analytic => RayleighMode::LutOrAnalytic,
-    };
-
     let base_options = RenderOptions {
         target_area: None,
         enhancement: None,
@@ -1137,7 +1126,7 @@ fn cmd_render(
         cog,
         resample_method: method,
         calib_mode: CalibMode::Nominal,
-        rayleigh_mode,
+        rayleigh_mode: rayleigh,
         allow_sharpen: !no_sharpen,
         threads,
     };

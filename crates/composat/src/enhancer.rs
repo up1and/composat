@@ -476,7 +476,7 @@ pub enum RgbEnhancement {
     PiecewiseLinear(PiecewiseLinearStretch),
 }
 
-/// Unified named enhancement preset stored in `RecipeRegistry` and applied via CLI `--enhancement`.
+/// Unified named enhancement preset stored in `RecipeRegistry` and applied via `RenderOptions::enhancement` or recipe defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnhancementPreset {
     Linear(ChannelStretch),
