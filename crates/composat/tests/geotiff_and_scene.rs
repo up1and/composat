@@ -1901,3 +1901,113 @@ fn test_scene_render_cog_and_reject_stripped() {
     assert_valid_cog_structure(&cog_out, &[(72, 56), (36, 28), (18, 14)], false, true);
     assert_eq!(decode_with_tiff_crate(&cog_out), decode_with_tiff_crate(&regular_out));
 }
+
+#[test]
+fn test_scene_reuses_bandstore_across_render_calls() {
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let w = 48u16;
+    let h = 48u16;
+    let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
+    pixels[0] = 65534; // Space Mask
+
+    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
+
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+
+    // 1. NativeStreaming first must stay ephemeral and not poison the persistent store.
+    let stream_rep = scene
+        .render_composite(
+            &CompositeRequest::new("dust", out_dir.join("dust_stream.tif")),
+            &RenderOptions {
+                layout: TiffLayout::Stripped { rows_per_strip: 16 },
+                compression: Compression::Deflate,
+                format: PixelFormat::Rgba8,
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(stream_rep.stats.used_native_streaming);
+    assert_eq!(stream_rep.store_stats.bytes_spilled, 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 0);
+
+    // 2. Subsequent tiled render_composite calls reuse the persistent BandStore.
+    let tiled_opts = RenderOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 32,
+            tile_height: 32,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Rgba8,
+        threads: 2,
+        ..Default::default()
+    };
+
+    let rep1 = scene
+        .render_composite(
+            &CompositeRequest::new("dust", out_dir.join("dust_1.tif")),
+            &tiled_opts,
+        )
+        .unwrap();
+    assert_eq!(rep1.store_stats.segments_decompressed, 3);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
+
+    let rep2 = scene
+        .render_composite(
+            &CompositeRequest::new("ash", out_dir.join("ash_2.tif")),
+            &tiled_opts,
+        )
+        .unwrap();
+    assert_eq!(rep2.store_stats.segments_decompressed, 3);
+    assert!(rep2.store_stats.lru_hits > rep1.store_stats.lru_hits);
+
+    let rep3 = scene
+        .render_composite(
+            &CompositeRequest::new("night_microphysics", out_dir.join("night_3.tif")),
+            &tiled_opts,
+        )
+        .unwrap();
+    assert_eq!(rep3.store_stats.segments_decompressed, 4);
+
+    // 3. clear_cache() drops the persistent BandStore and resets cumulative stats.
+    scene.clear_cache();
+    assert_eq!(scene.store_stats().segments_decompressed, 0);
+    let rep4 = scene
+        .render_composite(
+            &CompositeRequest::new("dust", out_dir.join("dust_4.tif")),
+            &tiled_opts,
+        )
+        .unwrap();
+    assert_eq!(rep4.store_stats.segments_decompressed, 3);
+
+    // 4. with_band_store resets cached store and works with MemoryBounded.
+    let scene = scene.with_band_store(composat::BandStoreMode::MemoryBounded {
+        max_memory_bytes: 16 * 1024 * 1024,
+        spill_dir: None,
+    });
+    assert_eq!(scene.store_stats().segments_decompressed, 0);
+    let mem_rep1 = scene
+        .render_composite(
+            &CompositeRequest::new("dust", out_dir.join("dust_mem1.tif")),
+            &tiled_opts,
+        )
+        .unwrap();
+    assert_eq!(mem_rep1.store_stats.segments_decompressed, 3);
+    assert_eq!(mem_rep1.store_stats.bytes_spilled, 0);
+    assert!(mem_rep1.store_stats.bytes_in_memory > 0);
+    let mem_rep2 = scene
+        .render_composite(
+            &CompositeRequest::new("ash", out_dir.join("ash_mem2.tif")),
+            &tiled_opts,
+        )
+        .unwrap();
+    assert_eq!(mem_rep2.store_stats.segments_decompressed, 3);
+}

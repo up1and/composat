@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::band::{BandKey, CalibMode};
@@ -112,10 +112,11 @@ pub struct RenderReport {
 }
 
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
-/// adaptive `BandStore` mode selection, and sequential multi-composite rendering.
+/// adaptive `BandStore` lifecycle & cross-call cache reuse, and multi-composite rendering.
 pub struct Scene {
     dataset: Arc<dyn SatelliteDataset>,
     store_mode: BandStoreMode,
+    cached_store: Mutex<Option<Arc<BandStore>>>,
     lut_dir: Option<PathBuf>,
     night_background: Option<Arc<NightBackground>>,
     registry: RecipeRegistry,
@@ -184,6 +185,7 @@ impl Scene {
         Ok(Self {
             dataset,
             store_mode: BandStoreMode::Auto,
+            cached_store: Mutex::new(None),
             lut_dir: None,
             night_background: None,
             registry,
@@ -192,6 +194,7 @@ impl Scene {
 
     pub fn with_band_store(mut self, mode: BandStoreMode) -> Self {
         self.store_mode = mode;
+        self.cached_store = Mutex::new(None);
         self
     }
 
@@ -225,6 +228,34 @@ impl Scene {
         &self.registry
     }
 
+    /// Release the persistent `BandStore`, dropping cached LRU blocks and spill tempfiles.
+    pub fn clear_cache(&self) {
+        if let Ok(mut guard) = self.cached_store.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Snapshot cumulative I/O and cache statistics for the persistent `BandStore`.
+    pub fn store_stats(&self) -> StoreStats {
+        let Ok(guard) = self.cached_store.lock() else {
+            return StoreStats::default();
+        };
+        guard.as_ref().map(|s| s.stats()).unwrap_or_default()
+    }
+
+    fn get_or_init_store(&self, mode: BandStoreMode) -> Result<Arc<BandStore>> {
+        let mut guard = self
+            .cached_store
+            .lock()
+            .map_err(|_| ComposatError::Store("scene band store lock poisoned".to_string()))?;
+        if let Some(store) = guard.as_ref() {
+            return Ok(Arc::clone(store));
+        }
+        let store = Arc::new(BandStore::new(Arc::clone(&self.dataset), mode));
+        *guard = Some(Arc::clone(&store));
+        Ok(store)
+    }
+
     pub fn render_composite(
         &self,
         request: &CompositeRequest,
@@ -234,8 +265,8 @@ impl Scene {
         Ok(reports.remove(0))
     }
 
-    /// Render one or more composites sequentially while sharing a single `BandStore`
-    /// so common bands across composites are decompressed at most once.
+    /// Render one or more composites sequentially while sharing the `Scene`'s persistent
+    /// `BandStore` (for stateful modes) across calls until `clear_cache()` or `Scene` drop.
     pub fn render_many(
         &self,
         requests: &[CompositeRequest],
@@ -334,7 +365,13 @@ impl Scene {
             other => other.clone(),
         };
 
-        let store = BandStore::new(Arc::clone(&self.dataset), effective_mode);
+        let store = if matches!(effective_mode, BandStoreMode::NativeStreaming) {
+            // NativeStreaming is stateless (lru_budget = 0, zero temp files); keep it ephemeral
+            // so it never locks the Scene out of subsequent random-access renders.
+            Arc::new(BandStore::new(Arc::clone(&self.dataset), effective_mode))
+        } else {
+            self.get_or_init_store(effective_mode)?
+        };
         let sched_opts = ScheduleOptions {
             layout: options.layout,
             resample_method: options.resample_method,
@@ -381,7 +418,7 @@ impl Scene {
                 (Box::new(w), Some(flag), 0)
             };
             let stats = TileScheduler::render_composite(
-                &store,
+                store.as_ref(),
                 &recipe,
                 &target_area,
                 writer,
