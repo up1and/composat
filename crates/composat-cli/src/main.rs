@@ -3,13 +3,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use composat::band::CalibrationTarget;
+use composat::geo::{
+    compute_tile_angles, pixel_angles, solar_position_from_mjd, Proj4Projection, Projection,
+    DEFAULT_ANGLE_COARSE_STEP,
+};
+use composat::reader::abi::is_abi_file;
+use composat::reader::fci::is_fci_file;
+use composat::reader::hsd::{
+    is_hsd_dir, mjd_to_utc_string, read_hsd_header_from_path, BandCalibrationHeader, HsdDataset,
+};
+use composat::reader::BandAccessPattern;
+use composat::resample::{BandResampler, ResampleScratch, TileRect};
+use composat::store::{BandStore, DEFAULT_LRU_BUDGET_BYTES};
+use composat::writer::BIGTIFF_AUTO_THRESHOLD_BYTES;
 use composat::{
-    compute_tile_angles, is_abi_file, is_fci_file, is_hsd_dir, mjd_to_utc_string, pixel_angles,
-    read_hsd_header_from_path, solar_position_from_mjd, AreaDefinition, BandAccessPattern,
-    BandCalibrationHeader, BandKey, BandResampler, BandStore, BandStoreMode, BigTiffMode,
-    CalibMode, CompositeRequest, Compression, HsdDataset, PixelFormat, Projection, RayleighMode,
-    RecipeRegistry, RenderOptions, ResampleMethod, ResampleScratch, SatelliteDataset, Scene,
-    SensorKind, TiffLayout, TileRect, DEFAULT_ANGLE_COARSE_STEP, DEFAULT_LRU_BUDGET_BYTES,
+    AreaDefinition, BandKey, BandStoreMode, BigTiffMode, CalibMode, CompositeRequest, Compression,
+    CrsDescriptor, PixelFormat, RayleighMode, RecipeRegistry, RenderOptions, ResampleMethod,
+    SatelliteDataset, Scene, SensorKind, TiffLayout,
 };
 
 #[derive(Parser)]
@@ -503,7 +514,7 @@ fn cmd_verify_read(
 
     let store = BandStore::new(ds, store_mode);
     let band_src = store.open_band(&band)?;
-    let lut = band_src.build_calibrator(CalibMode::Nominal, composat::CalibrationTarget::Physical)?;
+    let lut = band_src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)?;
     let passes = if repeat && !matches!(effective_mode, ReadMode::Streaming) {
         2
     } else {
@@ -653,10 +664,10 @@ fn resolve_target_area_for_resolution(
             parse_size(sz)?
         } else if resolution.is_some() || extent.is_some() {
             let res_m = resolution.unwrap_or(default_resolution_m) as f64;
-            let p = composat::Proj4Projection::from_proj4(spec)?;
+            let p = Proj4Projection::from_proj4(spec)?;
             let step = match p.crs_descriptor() {
-                composat::CrsDescriptor::GeographicWgs84
-                | composat::CrsDescriptor::Proj4 {
+                CrsDescriptor::GeographicWgs84
+                | CrsDescriptor::Proj4 {
                     is_geographic: true,
                     ..
                 } => res_m / 111_320.0,
@@ -1158,7 +1169,7 @@ fn cmd_render(
             CliPixelFormat::Float32 => PixelFormat::Float32,
         },
         bigtiff: BigTiffMode::Auto,
-        bigtiff_threshold_bytes: composat::BIGTIFF_AUTO_THRESHOLD_BYTES,
+        bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
         cog,
         resample_method: match method {
             CliResampleMethod::Nearest => ResampleMethod::Nearest,

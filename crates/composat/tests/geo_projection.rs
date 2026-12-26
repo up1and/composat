@@ -1,9 +1,8 @@
 use std::f64::consts::FRAC_PI_4;
 
+use composat::geo::{wrap_lon_180, GeosProjection, Proj4Projection, Projection};
 use composat::reader::hsd::ProjectionInfo;
-use composat::{
-    wrap_lon_180, AreaDefinition, GeosProjection, Proj4Projection, Projection,
-};
+use composat::AreaDefinition;
 
 fn himawari_proj_info(cfac: u32, lfac: u32, coff: f32, loff: f32) -> ProjectionInfo {
     ProjectionInfo {
@@ -205,10 +204,11 @@ fn test_proj4_4326_3857_lcc_stere_roundtrip() {
 
 #[test]
 fn test_web_mercator_aliases_bbox_and_tile_latitude() {
-    use composat::{
-        compute_tile_angles, solar_position_from_mjd, CrsDescriptor, SatellitePosition, TileRect,
-        DEFAULT_ANGLE_COARSE_STEP,
+    use composat::geo::{
+        compute_tile_angles, solar_position_from_mjd, SatellitePosition, DEFAULT_ANGLE_COARSE_STEP,
     };
+    use composat::resample::TileRect;
+    use composat::CrsDescriptor;
 
     for alias in ["EPSG:3857", "web_mercator", "WebMercator", "mercator"] {
         let p = Proj4Projection::from_proj4(alias).unwrap();
@@ -260,7 +260,8 @@ fn test_web_mercator_aliases_bbox_and_tile_latitude() {
 
 #[test]
 fn test_geos_sweep_x_roundtrip_and_fixed_grid() {
-    use composat::{CrsDescriptor, SweepAxis};
+    use composat::geo::SweepAxis;
+    use composat::CrsDescriptor;
 
     // GOES-19 ABI 2 km full-disk nominal fixed-grid parameters (5424x5424, 56 urad).
     let sub_lon = -75.2;

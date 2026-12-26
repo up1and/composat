@@ -6,13 +6,17 @@ use std::sync::Arc;
 use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
-use composat::{
-    compute_tile_angles, detect_strategy, pixel_angles, relative_azimuth_deg, satellite_angles,
-    solar_angles, solar_position_from_mjd, AreaDefinition, BandId, BandKey, BandResampler,
-    BandStore, BandStoreMode, CalibMode, GeosProjection, HsdDataset, ResampleMethod,
-    ResampleScratch, ResampleStrategy, SatellitePosition, SolarPosition, TileCoordMap, TileRect,
+use composat::geo::{
+    compute_tile_angles, pixel_angles, relative_azimuth_deg, satellite_angles, solar_angles,
+    solar_position_from_mjd, GeosProjection, SatellitePosition, SolarPosition,
     DEFAULT_ANGLE_COARSE_STEP,
 };
+use composat::reader::hsd::HsdDataset;
+use composat::resample::{
+    detect_strategy, BandResampler, ResampleScratch, ResampleStrategy, TileCoordMap, TileRect,
+};
+use composat::store::BandStore;
+use composat::{AreaDefinition, BandId, BandKey, BandStoreMode, CalibMode, ResampleMethod};
 use tempfile::TempDir;
 
 fn push_ascii(buf: &mut Vec<u8>, s: &str, len: usize) {

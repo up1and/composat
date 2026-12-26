@@ -4,15 +4,18 @@ use std::path::Path;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression as BzCompression;
+use composat::enhancer::{cira_stretch_pixel, PiecewiseLinearStretch};
+use composat::modifier::{
+    analytic_rayleigh_optical_depth, cloud_attenuation_weight, high_zenith_reduction,
+    sunz_correct_pixel, RayleighBandSet, RayleighConfig, RayleighLut, SunZenithConfig,
+};
 use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
+use composat::recipe::CompositeKind;
 use composat::{
-    analytic_rayleigh_optical_depth, cira_stretch_pixel, cloud_attenuation_weight,
-    high_zenith_reduction, sunz_correct_pixel, BandId, BandKey, CompositeKind, CompositeRequest,
-    Compression, PiecewiseLinearStretch, PixelFormat, RayleighBandSet, RayleighConfig,
-    RayleighLut, RayleighMode, RecipeRegistry, RenderOptions, ComposatError, Scene, SensorKind,
-    SunZenithConfig, TiffLayout,
+    BandId, BandKey, ComposatError, CompositeRequest, Compression, PixelFormat, RayleighMode,
+    RecipeRegistry, RenderOptions, Scene, SensorKind, TiffLayout,
 };
 use tempfile::TempDir;
 use tiff::decoder::{Decoder, DecodingResult};
@@ -540,7 +543,7 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
 
 #[test]
 fn test_sunz_reducer_and_natural_color_blue_sharpening() {
-    use composat::{sunz_reduce_pixel, SunZenithReducerConfig};
+    use composat::modifier::{sunz_reduce_pixel, SunZenithReducerConfig};
 
     let rcfg = SunZenithReducerConfig::default();
     assert_eq!(sunz_reduce_pixel(42.0, 50.0, rcfg), 42.0);
@@ -607,10 +610,12 @@ fn test_sunz_reducer_and_natural_color_blue_sharpening() {
 
 #[test]
 fn test_day_night_true_color_ir_and_geo_color_evaluation() {
-    use composat::{
-        evaluate_composite_tile_with_context, AreaDefinition, BandTileMap, CompositeContext,
-        CompositeScratch, NightBackground, TileAngles,
+    use composat::compositor::{
+        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
+        NightBackground,
     };
+    use composat::geo::TileAngles;
+    use composat::AreaDefinition;
 
     let reg = RecipeRegistry::builtin().unwrap();
     let tcn = reg.get("true_color_with_night_ir").unwrap();
@@ -727,10 +732,10 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
 
 #[test]
 fn test_nir_reflectance_39um_and_radiance_calibration_target() {
-    use composat::{
-        nir_reflectance_pixel, CalibMode, CalibrationTarget, Calibrator, NirReflectanceConfig,
-        PhysicalQuantity,
-    };
+    use composat::band::{CalibrationTarget, PhysicalQuantity};
+    use composat::modifier::{nir_reflectance_pixel, NirReflectanceConfig};
+    use composat::reader::hsd::{Calibrator, HsdDataset};
+    use composat::CalibMode;
 
     let cfg = NirReflectanceConfig::default();
     let warm_refl = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, cfg);
@@ -747,7 +752,7 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
     let tmp = TempDir::new().unwrap();
     let b06 = [250u16; 16];
     write_synth_vnir_bz2(tmp.path(), "B06.DAT.bz2", 6, 2.257, 4, 4, 20_466_275, 2.5, &b06);
-    let ds = composat::HsdDataset::from_dir(tmp.path()).unwrap();
+    let ds = HsdDataset::from_dir(tmp.path()).unwrap();
     let hdr = ds.band(BandId::B06).unwrap().first_header();
     let cal_phys = Calibrator::from_header(hdr, CalibMode::Nominal).unwrap();
     let cal_rad =
@@ -763,10 +768,11 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
 
 #[test]
 fn test_synthetic_green_recipe_and_compositor() {
-    use composat::{
-        evaluate_composite_tile_with_context, quantize_unit_to_u8, BandTileMap, CompositeContext,
-        CompositeScratch, TileAngles,
+    use composat::compositor::{
+        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
     };
+    use composat::enhancer::quantize_unit_to_u8;
+    use composat::geo::TileAngles;
 
     let mut reg = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
     reg.load_toml_str(

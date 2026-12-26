@@ -5,14 +5,18 @@ use std::sync::Arc;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression as BzCompression;
+use composat::geo::GeosProjection;
 use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
+use composat::writer::{
+    compute_overview_dimensions, CogOptions, CogWriter, GeoTiffOptions, GeoTiffWriter,
+    ImageWriter, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS,
+    TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
+};
 use composat::{
-    compute_overview_dimensions, AreaDefinition, BigTiffMode, CogOptions, CogWriter,
-    CompositeRequest, Compression, GeoTiffOptions, GeoTiffWriter, GeosProjection, ImageWriter,
-    PixelFormat, RenderOptions, Scene, TiffLayout, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS,
-    TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
+    AreaDefinition, BigTiffMode, CompositeRequest, Compression, PixelFormat, RenderOptions, Scene,
+    TiffLayout,
 };
 use tempfile::TempDir;
 use tiff::decoder::{Decoder, DecodingResult};
@@ -248,7 +252,7 @@ fn test_geotiff_tiled_stripped_compressions_and_geokeys_roundtrip() {
         0.151_844,
         56.0e-6,
         56.0e-6,
-        composat::SweepAxis::X,
+        composat::geo::SweepAxis::X,
     )
     .unwrap();
     let goes_area = AreaDefinition::from_geos_grid("goes_test", goes_geos, 32, 32, 0).unwrap();
@@ -731,11 +735,15 @@ fn test_scene_render_single_bands_float32_and_gray8() {
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
     let b13_key = composat::BandKey::from(composat::BandId::B13);
-    let b13_src = composat::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::Auto)
-        .open_band(&b13_key)
-        .unwrap();
+    let b13_src =
+        composat::store::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::Auto)
+            .open_band(&b13_key)
+            .unwrap();
     let b13_lut = b13_src
-        .build_calibrator(composat::CalibMode::Nominal, composat::CalibrationTarget::Physical)
+        .build_calibrator(
+            composat::CalibMode::Nominal,
+            composat::band::CalibrationTarget::Physical,
+        )
         .unwrap();
     let expected_bt_b13 = b13_lut.calibrate_pixel(1000);
 

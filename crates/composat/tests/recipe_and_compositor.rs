@@ -1,9 +1,11 @@
-use composat::{
-    encode_rgb_tile, encode_scalar_tile, evaluate_composite_tile, BandKey, BandTileMap,
-    CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind, CompositeScratch,
-    EnhancementPreset, PixelFormat, RecipeRegistry, RgbEnhancement, ScalarEnhancement,
-    ComposatError,
+use composat::band::CalibrationTarget;
+use composat::compositor::{evaluate_composite_tile, BandTileMap, CompositeScratch};
+use composat::enhancer::{
+    encode_rgb_tile, encode_scalar_tile, ChannelStretch, EnhancementPreset, RgbEnhancement,
+    ScalarEnhancement,
 };
+use composat::recipe::{ChannelExpr, CompositeKind};
+use composat::{BandKey, ComposatError, PixelFormat, RecipeRegistry};
 use tempfile::TempDir;
 
 fn bk(s: &str) -> BandKey {
@@ -486,7 +488,8 @@ channel = { expr = "B99", min = 0.0, max = 1.0 }
 
 #[test]
 fn test_multi_sensor_builtin_parity() {
-    use composat::{ModifierKind, SensorKind, TrueColorGreenSpec};
+    use composat::recipe::{ModifierKind, TrueColorGreenSpec};
+    use composat::SensorKind;
 
     let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
     let abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
@@ -643,7 +646,7 @@ fn test_multi_sensor_builtin_parity() {
 
 #[test]
 fn test_day_reference_and_top_level_modifiers() {
-    use composat::{ModifierKind, TrueColorGreenSpec};
+    use composat::recipe::{ModifierKind, TrueColorGreenSpec};
 
     let mut reg = RecipeRegistry::builtin().unwrap();
     reg.load_toml_str(
