@@ -1,0 +1,161 @@
+# Built-in sensor-agnostic composite recipes (18 products).
+# Expressions reference standard spectral channel aliases mapped in recipes/sensors.toml.
+# Channel ranges and gammas follow EUMETSAT / NOAA / CIRA RGB Quick Guides.
+
+[composites.true_color]
+type = "true_color"
+description = "True Color RGB (SunZ + Rayleigh + HybridGreen + RatioSharpened + CIRA)"
+modifiers = ["sunz_corrected", "rayleigh_corrected"]
+red     = { band = "vis_red" }
+green   = { kind = "hybrid_green", base = "vis_green", nir = "nir_086", fraction = 0.15 }
+blue    = { band = "vis_blue" }
+sharpen = { high_res_band = "vis_red" }
+
+[composites.true_color_with_night_ir]
+type = "day_night"
+description = "True Color blended with Night IR cloud layer (optional --night-background)"
+day = "true_color"
+lim_low = 85.0
+lim_high = 88.0
+
+[composites.true_color_with_night_ir.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+
+[composites.geo_color]
+type = "day_night"
+description = "GeoColor day/night blend (NDVI hybrid green day + high/low IR night clouds)"
+lim_low = 78.0
+lim_high = 88.0
+modifiers = ["sunz_corrected", "rayleigh_corrected", "sunz_reduced"]
+red     = { band = "vis_red" }
+green   = { kind = "ndvi_hybrid_green", base = "vis_green", red = "vis_red", nir = "nir_086", ndvi_min = 0.0, ndvi_max = 1.0, limits = [0.15, 0.05], strength = 3.0 }
+blue    = { band = "vis_blue" }
+sharpen = { high_res_band = "vis_red" }
+
+[composites.geo_color.night]
+kind = "geo_color_night"
+low_btd = "ir_105 - ir_39"
+window_band = "ir_105"
+low_range = [0.0, 4.0]
+low_min_bt_k = 230.0
+low_color_rgb = [0.55, 0.75, 0.98]
+high_bt_min_limits = [210.0, 230.0]
+high_lat_limits = [30.0, 60.0]
+high_bt_max = 300.0
+high_stretch_min = 310.0
+high_stretch_max = 190.0
+
+[composites.colorized_ir_clouds]
+type = "colorized_band"
+description = "Colorized IR clouds (10.5um spectral cold cloud tops + greyscale warm surface)"
+channel = { expr = "ir_105" }
+palettes = [
+  { colors = "spectral", min_value = 193.15, max_value = 253.149999 },
+  { colors = "greys",    min_value = 253.15, max_value = 303.15 },
+]
+
+[composites.natural_color]
+type = "true_color"
+description = "Natural Color RGB (SunZ corrected 1.6/0.86/0.64um, red ratio-sharpened)"
+modifiers = ["sunz_corrected"]
+red         = { band = "nir_16" }
+green       = { band = "nir_086" }
+blue        = { band = "vis_red" }
+sharpen     = { high_res_band = "vis_red" }
+enhancement = { kind = "linear", min = 0.0, max = 120.0, gamma = 1.8 }
+
+[composites.airmass]
+type = "rgb_diff"
+description = "Airmass RGB (jet stream, stratospheric/tropospheric air boundaries)"
+red   = { expr = "wv_62 - wv_73",  min = -25.0, max = 0.0 }
+green = { expr = "ir_97 - ir_105", min = -40.0, max = 5.0 }
+blue  = { expr = "wv_62",          min = 243.0, max = 208.0 }
+
+[composites.dust]
+type = "rgb_diff"
+description = "Dust RGB (mineral dust plumes, blowing sand, day/night)"
+red   = { expr = "ir_123 - ir_105", min = -4.0,  max = 2.0 }
+green = { expr = "ir_105 - ir_86",  min = 0.0,   max = 15.0, gamma = 2.5 }
+blue  = { expr = "ir_105",          min = 261.0, max = 289.0 }
+
+[composites.ash]
+type = "rgb_diff"
+description = "Ash RGB (volcanic ash clouds and SO2 plumes, day/night)"
+red   = { expr = "ir_123 - ir_105", min = -4.0,  max = 2.0 }
+green = { expr = "ir_105 - ir_86",  min = -4.0,  max = 5.0 }
+blue  = { expr = "ir_105",          min = 243.0, max = 303.0 }
+
+[composites.night_microphysics]
+type = "rgb_diff"
+description = "Night Microphysics RGB (fog, low stratus, cloud phase at night)"
+red   = { expr = "ir_123 - ir_105", min = -4.0,  max = 2.0 }
+green = { expr = "ir_105 - ir_39",  min = 0.0,   max = 10.0 }
+blue  = { expr = "ir_105",          min = 243.0, max = 293.0 }
+
+[composites.fog]
+type = "rgb_diff"
+description = "Fog RGB (12.3-10.5um, 11.2-8.6um, 10.5um)"
+red   = { expr = "ir_123 - ir_105", min = -4.0,  max = 2.0 }
+green = { expr = "ir_112 - ir_86",  min = 0.0,   max = 6.0 }
+blue  = { expr = "ir_105",          min = 243.0, max = 283.0 }
+
+[composites.day_microphysics]
+type = "rgb_diff"
+description = "Day Microphysics RGB (SunZ 0.86um, 3.9um solar refl, 10.5um)"
+red   = { expr = "nir_086", modifiers = ["sunz_corrected"], min = 0.0, max = 100.0 }
+green = { kind = "nir_reflectance", nir = "ir_39", thermal = "ir_112", co2 = "ir_133", min = 0.0, max = 60.0, gamma = 2.5 }
+blue  = { expr = "ir_105", min = 203.0, max = 323.0 }
+
+[composites.convection]
+type = "rgb_diff"
+description = "Convection RGB (severe convective storms and overshooting tops, daytime)"
+red   = { expr = "wv_62 - wv_73",  min = -30.0, max = 0.0 }
+green = { expr = "ir_39 - ir_105", min = 0.0,   max = 55.0 }
+blue  = { expr = "nir_16 - vis_red", min = -70.0, max = 20.0 }
+
+[composites.fire_temperature]
+type = "rgb_diff"
+description = "Fire Temperature RGB (radiance 3.9, 2.2, 1.6um)"
+calibration = "radiance"
+red   = { expr = "ir_39",  min = 0.0, max = 3.5 }
+green = { expr = "nir_22", min = 0.0, max = 35.0 }
+blue  = { expr = "nir_16", min = 0.0, max = 85.0 }
+
+[composites.cloud_phase_distinction]
+type = "rgb_diff"
+description = "Day Cloud Phase Distinction RGB (inverted 10.5um, 0.64um, 1.6um)"
+red   = { expr = "ir_105",  min = 280.67, max = 219.62 }
+green = { expr = "vis_red", min = 0.0,    max = 78.0 }
+blue  = { expr = "nir_16",  min = 1.0,    max = 59.0 }
+
+[composites.cloudtop]
+type = "rgb_diff"
+description = "Cloud Top RGB (inverted 3.9, 11.2, 12.3um)"
+red   = { expr = "ir_39",  min = 310.0, max = 210.0 }
+green = { expr = "ir_112", min = 305.0, max = 205.0 }
+blue  = { expr = "ir_123", min = 303.0, max = 203.0 }
+
+[composites.simple_water_vapor]
+type = "rgb_diff"
+description = "Simple Water Vapor RGB (inverted 10.5, 6.2, 7.3um)"
+red   = { expr = "ir_105", min = 278.96, max = 202.29, gamma = 10.0 }
+green = { expr = "wv_62",  min = 242.67, max = 214.66, gamma = 5.5 }
+blue  = { expr = "wv_73",  min = 261.03, max = 245.12, gamma = 5.5 }
+
+[composites.differential_water_vapor]
+type = "rgb_diff"
+description = "Differential Water Vapor RGB (7.3-6.2um, 7.3um, 6.2um)"
+red   = { expr = "wv_73 - wv_62", min = 30.0,   max = -3.0,   gamma = 3.5 }
+green = { expr = "wv_73",         min = 278.15, max = 213.15, gamma = 2.5 }
+blue  = { expr = "wv_62",         min = 243.9,  max = 208.5,  gamma = 2.5 }
+
+[composites.snow]
+type = "rgb_diff"
+description = "Day Snow-Fog RGB (SunZ 0.86um, SunZ 1.6um, 3.9um solar refl)"
+red   = { expr = "nir_086", modifiers = ["sunz_corrected"], min = 0.0, max = 100.0, gamma = 1.7 }
+green = { expr = "nir_16",  modifiers = ["sunz_corrected"], min = 0.0, max = 70.0,  gamma = 1.7 }
+blue  = { kind = "nir_reflectance", nir = "ir_39", thermal = "ir_112", co2 = "ir_133", min = 0.0, max = 30.0, gamma = 1.7 }

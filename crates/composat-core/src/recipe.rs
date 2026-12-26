@@ -16,14 +16,10 @@ use crate::modifier::{
 };
 use crate::reader::SatelliteDataset;
 
-pub const BUILTIN_ENHANCEMENTS_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/enhancements.toml"));
-pub const BUILTIN_AHI_COMPOSITES_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/ahi_composites.toml"));
-pub const BUILTIN_ABI_COMPOSITES_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/abi_composites.toml"));
-pub const BUILTIN_FCI_COMPOSITES_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/fci_composites.toml"));
+pub const BUILTIN_SENSORS_TOML: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/sensors.toml"));
+pub const BUILTIN_COMPOSITES_TOML: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/composites.toml"));
 
 /// Parsed arithmetic channel expression over calibrated satellite bands.
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +191,43 @@ impl ChannelExpr {
     /// True if evaluating this expression requires observation angles.
     pub fn requires_angles(&self) -> bool {
         matches!(self, Self::NirReflectance { .. })
+    }
+
+    /// Rewrite every band key referenced by this expression using `f`.
+    pub fn map_bands<E>(
+        &self,
+        mut f: impl FnMut(&BandKey) -> std::result::Result<BandKey, E>,
+    ) -> std::result::Result<Self, E> {
+        match self {
+            Self::Band(b) => Ok(Self::Band(f(b)?)),
+            Self::Difference(a, b) => Ok(Self::Difference(f(a)?, f(b)?)),
+            Self::Linear(terms) => {
+                let mut out = Vec::with_capacity(terms.len());
+                for (w, b) in terms {
+                    out.push((*w, f(b)?));
+                }
+                Ok(Self::Linear(out))
+            }
+            Self::NirReflectance {
+                nir_band,
+                thermal_band,
+                co2_band,
+                config,
+            } => {
+                let nir_band = f(nir_band)?;
+                let thermal_band = f(thermal_band)?;
+                let co2_band = match co2_band {
+                    Some(b) => Some(f(b)?),
+                    None => None,
+                };
+                Ok(Self::NirReflectance {
+                    nir_band,
+                    thermal_band,
+                    co2_band,
+                    config: config.clone(),
+                })
+            }
+        }
     }
 }
 
@@ -685,7 +718,23 @@ impl CompositeRecipe {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct SensorsFile {
+    #[serde(default)]
+    sensors: BTreeMap<String, RawSensorConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSensorConfig {
+    #[serde(default)]
+    bands: BTreeMap<String, String>,
+    #[serde(default)]
+    overrides: BTreeMap<String, RawCompositePatch>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct RecipeFile {
+    #[serde(default)]
+    bands: BTreeMap<String, String>,
     #[serde(default)]
     enhancements: BTreeMap<String, RawEnhancementSpec>,
     #[serde(default)]
@@ -760,6 +809,8 @@ struct RawCompositeSpec {
     description: String,
     native_resolution_m: Option<u32>,
     calibration: Option<String>,
+    modifiers: Option<Vec<String>>,
+    day: Option<String>,
     red: Option<RawChannelSpec>,
     green: Option<RawChannelSpec>,
     blue: Option<RawChannelSpec>,
@@ -777,6 +828,136 @@ struct RawCompositeSpec {
     lim_low: Option<f32>,
     lim_high: Option<f32>,
     night: Option<RawNightLayerSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCompositePatch {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    description: Option<String>,
+    native_resolution_m: Option<u32>,
+    calibration: Option<String>,
+    modifiers: Option<Vec<String>>,
+    day: Option<String>,
+    red: Option<RawChannelSpec>,
+    green: Option<RawChannelSpec>,
+    blue: Option<RawChannelSpec>,
+    channel: Option<RawChannelSpec>,
+    palettes: Option<Vec<RawPaletteSegment>>,
+    atmosphere: Option<String>,
+    sharpen: Option<RawSharpenSpec>,
+    enhancement: Option<RawCompositeEnhancementSpec>,
+    sunz_correction_limit: Option<f32>,
+    sunz_max_sza: Option<f32>,
+    sunz_reduce_limit: Option<f32>,
+    sunz_reduce_max_sza: Option<f32>,
+    sunz_reduce_strength: Option<f32>,
+    lim_low: Option<f32>,
+    lim_high: Option<f32>,
+    night: Option<RawNightLayerSpec>,
+}
+
+impl RawCompositeSpec {
+    fn apply_patch(&mut self, patch: RawCompositePatch) {
+        if let Some(v) = patch.kind {
+            self.kind = v;
+        }
+        if let Some(v) = patch.description {
+            self.description = v;
+        }
+        if let Some(v) = patch.native_resolution_m {
+            self.native_resolution_m = Some(v);
+        }
+        if let Some(v) = patch.calibration {
+            self.calibration = Some(v);
+        }
+        if let Some(v) = patch.modifiers {
+            self.modifiers = Some(v);
+        }
+        if let Some(v) = patch.day {
+            self.day = Some(v);
+        }
+        if let Some(v) = patch.red {
+            self.red = Some(v);
+        }
+        if let Some(v) = patch.green {
+            self.green = Some(v);
+        }
+        if let Some(v) = patch.blue {
+            self.blue = Some(v);
+        }
+        if let Some(v) = patch.channel {
+            self.channel = Some(v);
+        }
+        if let Some(v) = patch.palettes {
+            self.palettes = Some(v);
+        }
+        if let Some(v) = patch.atmosphere {
+            self.atmosphere = Some(v);
+        }
+        if let Some(v) = patch.sharpen {
+            self.sharpen = Some(v);
+        }
+        if let Some(v) = patch.enhancement {
+            self.enhancement = Some(v);
+        }
+        if let Some(v) = patch.sunz_correction_limit {
+            self.sunz_correction_limit = Some(v);
+        }
+        if let Some(v) = patch.sunz_max_sza {
+            self.sunz_max_sza = Some(v);
+        }
+        if let Some(v) = patch.sunz_reduce_limit {
+            self.sunz_reduce_limit = Some(v);
+        }
+        if let Some(v) = patch.sunz_reduce_max_sza {
+            self.sunz_reduce_max_sza = Some(v);
+        }
+        if let Some(v) = patch.sunz_reduce_strength {
+            self.sunz_reduce_strength = Some(v);
+        }
+        if let Some(v) = patch.lim_low {
+            self.lim_low = Some(v);
+        }
+        if let Some(v) = patch.lim_high {
+            self.lim_high = Some(v);
+        }
+        if let Some(v) = patch.night {
+            self.night = Some(v);
+        }
+    }
+
+    fn from_patch(name: &str, patch: RawCompositePatch) -> Result<Self> {
+        let kind = patch.kind.ok_or_else(|| {
+            ComposatError::Recipe(format!(
+                "sensor override '{name}': new composite requires a 'type' field"
+            ))
+        })?;
+        Ok(Self {
+            kind,
+            description: patch.description.unwrap_or_default(),
+            native_resolution_m: patch.native_resolution_m,
+            calibration: patch.calibration,
+            modifiers: patch.modifiers,
+            day: patch.day,
+            red: patch.red,
+            green: patch.green,
+            blue: patch.blue,
+            channel: patch.channel,
+            palettes: patch.palettes,
+            atmosphere: patch.atmosphere,
+            sharpen: patch.sharpen,
+            enhancement: patch.enhancement,
+            sunz_correction_limit: patch.sunz_correction_limit,
+            sunz_max_sza: patch.sunz_max_sza,
+            sunz_reduce_limit: patch.sunz_reduce_limit,
+            sunz_reduce_max_sza: patch.sunz_reduce_max_sza,
+            sunz_reduce_strength: patch.sunz_reduce_strength,
+            lim_low: patch.lim_low,
+            lim_high: patch.lim_high,
+            night: patch.night,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -835,10 +1016,24 @@ fn validate_stretch(label: &str, stretch: ChannelStretch) -> Result<ChannelStret
     Ok(stretch)
 }
 
-/// Registry holding built-in and user-supplied composite recipes and enhancement presets.
+enum ResolveError {
+    UnmappedAlias(String),
+    Fatal(ComposatError),
+}
+
+impl From<ComposatError> for ResolveError {
+    fn from(e: ComposatError) -> Self {
+        Self::Fatal(e)
+    }
+}
+
+/// Registry holding built-in and user-supplied composite recipes, standard band aliases,
+/// and optional enhancement presets.
 #[derive(Clone, Debug)]
 pub struct RecipeRegistry {
     sensor: SensorKind,
+    band_aliases: BTreeMap<String, BandKey>,
+    known_aliases: BTreeSet<String>,
     enhancements: BTreeMap<String, ChannelStretch>,
     composites: BTreeMap<String, CompositeRecipe>,
 }
@@ -847,6 +1042,8 @@ impl Default for RecipeRegistry {
     fn default() -> Self {
         Self {
             sensor: SensorKind::Ahi,
+            band_aliases: BTreeMap::new(),
+            known_aliases: BTreeSet::new(),
             enhancements: BTreeMap::new(),
             composites: BTreeMap::new(),
         }
@@ -854,32 +1051,64 @@ impl Default for RecipeRegistry {
 }
 
 impl RecipeRegistry {
-    /// Load built-in enhancements and sensor-specific composite recipes.
+    /// Load standard spectral band aliases, generic composite recipes, and per-sensor overrides.
     pub fn builtin_for(sensor: SensorKind) -> Result<Self> {
         let mut reg = Self {
             sensor,
+            band_aliases: BTreeMap::new(),
+            known_aliases: BTreeSet::new(),
             enhancements: BTreeMap::new(),
             composites: BTreeMap::new(),
         };
-        reg.load_toml_str(BUILTIN_ENHANCEMENTS_TOML)?;
-        match sensor {
-            SensorKind::Ahi => {
-                reg.load_toml_str(BUILTIN_AHI_COMPOSITES_TOML)?;
-            }
-            SensorKind::Abi => {
-                reg.load_toml_str(BUILTIN_ABI_COMPOSITES_TOML)?;
-            }
-            SensorKind::Fci => {
-                reg.load_toml_str(BUILTIN_FCI_COMPOSITES_TOML)?;
-            }
-            SensorKind::Agri => {
-                // Sensor-specific composite TOML will be added alongside the AGRI reader.
+
+        let mut sensors_file: SensorsFile = toml::from_str(BUILTIN_SENSORS_TOML)
+            .map_err(|e| ComposatError::Recipe(format!("failed to parse built-in sensors.toml: {e}")))?;
+
+        // Validate all alias entries and collect the global union of standard alias names.
+        for (sensor_name, cfg) in &sensors_file.sensors {
+            for (alias, target) in &cfg.bands {
+                let alias_key = BandKey::parse_ident(alias).map_err(|e| {
+                    ComposatError::Recipe(format!(
+                        "sensors.{sensor_name}.bands: invalid alias '{alias}': {e}"
+                    ))
+                })?;
+                BandKey::parse_ident(target).map_err(|e| {
+                    ComposatError::Recipe(format!(
+                        "sensors.{sensor_name}.bands.{alias}: invalid target band '{target}': {e}"
+                    ))
+                })?;
+                reg.known_aliases.insert(alias_key.as_str().to_string());
             }
         }
+
+        let Some(sensor_cfg) = sensors_file.sensors.remove(sensor.lut_prefix()) else {
+            // Sensors without an entry in sensors.toml (e.g. AGRI) start with 0 built-in composites.
+            return Ok(reg);
+        };
+
+        for (alias, target) in sensor_cfg.bands {
+            reg.band_aliases
+                .insert(alias.trim().to_string(), BandKey::new(target.trim()));
+        }
+
+        let mut file: RecipeFile = toml::from_str(BUILTIN_COMPOSITES_TOML).map_err(|e| {
+            ComposatError::Recipe(format!("failed to parse built-in composites.toml: {e}"))
+        })?;
+
+        for (name, patch) in sensor_cfg.overrides {
+            if let Some(base) = file.composites.get_mut(&name) {
+                base.apply_patch(patch);
+            } else {
+                let created = RawCompositeSpec::from_patch(&name, patch)?;
+                file.composites.insert(name, created);
+            }
+        }
+
+        reg.merge_file(file, true)?;
         Ok(reg)
     }
 
-    /// Load the embedded default Himawari AHI enhancements and meteorological RGB recipes.
+    /// Load the embedded default Himawari AHI composite recipes.
     pub fn builtin() -> Result<Self> {
         Self::builtin_for(SensorKind::Ahi)
     }
@@ -889,18 +1118,23 @@ impl RecipeRegistry {
         self.sensor
     }
 
-    /// Merge enhancements and composites from a TOML string (overriding matching names).
+    #[inline]
+    pub fn band_aliases(&self) -> &BTreeMap<String, BandKey> {
+        &self.band_aliases
+    }
+
+    /// Merge band aliases, enhancements, and composites from a TOML string (overriding matching names).
     pub fn load_toml_str(&mut self, toml_str: &str) -> Result<()> {
         let file: RecipeFile = toml::from_str(toml_str)
             .map_err(|e| ComposatError::Recipe(format!("failed to parse TOML recipe: {e}")))?;
-        self.merge_file(file)
+        self.merge_file(file, false)
     }
 
-    /// Merge enhancements and composites from a YAML string (overriding matching names).
+    /// Merge band aliases, enhancements, and composites from a YAML string (overriding matching names).
     pub fn load_yaml_str(&mut self, yaml_str: &str) -> Result<()> {
         let file: RecipeFile = serde_saphyr::from_str(yaml_str)
             .map_err(|e| ComposatError::Recipe(format!("failed to parse YAML recipe: {e}")))?;
-        self.merge_file(file)
+        self.merge_file(file, false)
     }
 
     /// Load and merge a recipe file from disk, dispatching by extension (`.yaml`/`.yml` vs `.toml`).
@@ -922,7 +1156,50 @@ impl RecipeRegistry {
         }
     }
 
-    fn merge_file(&mut self, file: RecipeFile) -> Result<()> {
+    fn resolve_band_ident(
+        &self,
+        label: &str,
+        raw: &str,
+    ) -> std::result::Result<BandKey, ResolveError> {
+        let key = BandKey::parse_ident(raw.trim()).map_err(|e| {
+            ResolveError::Fatal(ComposatError::Recipe(format!(
+                "{label}: invalid band '{raw}': {e}"
+            )))
+        })?;
+        if let Some(mapped) = self.band_aliases.get(key.as_str()) {
+            return Ok(mapped.clone());
+        }
+        if self.known_aliases.contains(key.as_str()) {
+            return Err(ResolveError::UnmappedAlias(key.as_str().to_string()));
+        }
+        Ok(key)
+    }
+
+    fn resolve_expr_str(
+        &self,
+        label: &str,
+        input: &str,
+    ) -> std::result::Result<ChannelExpr, ResolveError> {
+        let expr = ChannelExpr::parse(input)
+            .map_err(|e| ResolveError::Fatal(ComposatError::Recipe(format!("{label}: {e}"))))?;
+        expr.map_bands(|b| self.resolve_band_ident(label, b.as_str()))
+    }
+
+    fn merge_file(&mut self, file: RecipeFile, skip_unsupported: bool) -> Result<()> {
+        for (alias, target) in file.bands {
+            let alias_key = BandKey::parse_ident(&alias).map_err(|e| {
+                ComposatError::Recipe(format!("invalid band alias '{alias}': {e}"))
+            })?;
+            let target_key = BandKey::parse_ident(&target).map_err(|e| {
+                ComposatError::Recipe(format!(
+                    "band alias '{alias}': invalid target band '{target}': {e}"
+                ))
+            })?;
+            self.known_aliases.insert(alias_key.as_str().to_string());
+            self.band_aliases
+                .insert(alias_key.as_str().to_string(), target_key);
+        }
+
         for (name, raw) in file.enhancements {
             let stretch = validate_stretch(
                 &format!("enhancement '{name}'"),
@@ -935,95 +1212,140 @@ impl RecipeRegistry {
             self.enhancements.insert(name, stretch);
         }
 
+        let mut pass1: Vec<(String, RawCompositeSpec)> = Vec::new();
+        let mut pass2: Vec<(String, RawCompositeSpec)> = Vec::new();
         for (name, raw) in file.composites {
-            if let Some(res) = raw.native_resolution_m {
-                if res == 0 {
-                    return Err(ComposatError::Recipe(format!(
-                        "composite '{name}': native_resolution_m must be > 0"
-                    )));
-                }
+            if raw.kind == "day_night" && raw.day.is_some() {
+                pass2.push((name, raw));
+            } else {
+                pass1.push((name, raw));
             }
-            let calibration = match raw.calibration.as_deref().map(str::trim) {
-                None | Some("physical") => CalibrationTarget::Physical,
-                Some("radiance") => CalibrationTarget::Radiance,
-                Some(other) => {
+        }
+
+        let mut skipped: BTreeSet<String> = BTreeSet::new();
+        for (name, raw) in pass1 {
+            match self.build_composite(&name, &raw, &skipped, skip_unsupported) {
+                Ok(recipe) => {
+                    self.composites.insert(name, recipe);
+                }
+                Err(ResolveError::UnmappedAlias(_)) if skip_unsupported => {
+                    skipped.insert(name);
+                }
+                Err(ResolveError::UnmappedAlias(alias)) => {
                     return Err(ComposatError::Recipe(format!(
-                        "composite '{name}': unsupported calibration '{other}' (expected 'physical' or 'radiance')"
+                        "composite '{name}': standard band alias '{alias}' is not mapped for sensor {}",
+                        self.sensor
                     )));
                 }
-            };
-            let kind = match raw.kind.as_str() {
-                "rgb_diff" => {
-                    let red = self.resolve_channel(&name, "red", raw.red)?;
-                    let green = self.resolve_channel(&name, "green", raw.green)?;
-                    let blue = self.resolve_channel(&name, "blue", raw.blue)?;
-                    CompositeKind::RgbDiff { red, green, blue }
+                Err(ResolveError::Fatal(e)) => return Err(e),
+            }
+        }
+
+        for (name, raw) in pass2 {
+            match self.build_composite(&name, &raw, &skipped, skip_unsupported) {
+                Ok(recipe) => {
+                    self.composites.insert(name, recipe);
                 }
-                "single_band" => {
-                    let channel = self.resolve_channel(&name, "channel", raw.channel)?;
-                    CompositeKind::SingleBand { channel }
+                Err(ResolveError::UnmappedAlias(_)) if skip_unsupported => {
+                    skipped.insert(name);
                 }
-                "colorized_band" => {
-                    let ch = raw.channel.as_ref().ok_or_else(|| {
-                        ComposatError::Recipe(format!(
-                            "composite '{name}': colorized_band requires 'channel'"
-                        ))
-                    })?;
-                    let expr = self.resolve_channel_expr(&format!("composite '{name}.channel'"), ch)?;
-                    let raw_pals = raw.palettes.as_ref().ok_or_else(|| {
-                        ComposatError::Recipe(format!(
-                            "composite '{name}': colorized_band requires 'palettes'"
-                        ))
-                    })?;
-                    let segments: Vec<ColormapSegmentSpec> = raw_pals
-                        .iter()
-                        .map(|p| ColormapSegmentSpec {
-                            palette: p.colors.clone(),
-                            min_value: p.min_value,
-                            max_value: p.max_value,
-                        })
-                        .collect();
-                    let colormap = Colormap::from_segments(&segments)?;
-                    CompositeKind::ColorizedBand { expr, colormap }
-                }
-                "true_color" => {
-                    let spec = self.resolve_true_color(&name, &raw)?;
-                    CompositeKind::TrueColor(spec)
-                }
-                "day_night" => {
-                    let spec = self.resolve_day_night(&name, &raw)?;
-                    CompositeKind::DayNight(spec)
-                }
-                other => {
+                Err(ResolveError::UnmappedAlias(alias)) => {
                     return Err(ComposatError::Recipe(format!(
-                        "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', 'colorized_band', 'true_color', or 'day_night')"
+                        "composite '{name}': standard band alias '{alias}' is not mapped for sensor {}",
+                        self.sensor
                     )));
                 }
-            };
-            self.composites.insert(
-                name.clone(),
-                CompositeRecipe {
-                    name,
-                    description: raw.description,
-                    native_resolution_m: raw.native_resolution_m,
-                    calibration,
-                    kind,
-                },
-            );
+                Err(ResolveError::Fatal(e)) => return Err(e),
+            }
         }
         Ok(())
+    }
+
+    fn build_composite(
+        &self,
+        name: &str,
+        raw: &RawCompositeSpec,
+        skipped: &BTreeSet<String>,
+        skip_unsupported: bool,
+    ) -> std::result::Result<CompositeRecipe, ResolveError> {
+        if let Some(res) = raw.native_resolution_m {
+            if res == 0 {
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                    "composite '{name}': native_resolution_m must be > 0"
+                ))));
+            }
+        }
+        let calibration = match raw.calibration.as_deref().map(str::trim) {
+            None | Some("physical") => CalibrationTarget::Physical,
+            Some("radiance") => CalibrationTarget::Radiance,
+            Some(other) => {
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                    "composite '{name}': unsupported calibration '{other}' (expected 'physical' or 'radiance')"
+                ))));
+            }
+        };
+        let kind = match raw.kind.as_str() {
+            "rgb_diff" => {
+                let red = self.resolve_channel(name, "red", raw.red.clone())?;
+                let green = self.resolve_channel(name, "green", raw.green.clone())?;
+                let blue = self.resolve_channel(name, "blue", raw.blue.clone())?;
+                CompositeKind::RgbDiff { red, green, blue }
+            }
+            "single_band" => {
+                let channel = self.resolve_channel(name, "channel", raw.channel.clone())?;
+                CompositeKind::SingleBand { channel }
+            }
+            "colorized_band" => {
+                let ch = raw.channel.as_ref().ok_or_else(|| {
+                    ComposatError::Recipe(format!(
+                        "composite '{name}': colorized_band requires 'channel'"
+                    ))
+                })?;
+                let expr = self.resolve_channel_expr(&format!("composite '{name}.channel'"), ch)?;
+                let raw_pals = raw.palettes.as_ref().ok_or_else(|| {
+                    ComposatError::Recipe(format!(
+                        "composite '{name}': colorized_band requires 'palettes'"
+                    ))
+                })?;
+                let segments: Vec<ColormapSegmentSpec> = raw_pals
+                    .iter()
+                    .map(|p| ColormapSegmentSpec {
+                        palette: p.colors.clone(),
+                        min_value: p.min_value,
+                        max_value: p.max_value,
+                    })
+                    .collect();
+                let colormap = Colormap::from_segments(&segments)?;
+                CompositeKind::ColorizedBand { expr, colormap }
+            }
+            "true_color" => {
+                let spec = self.resolve_true_color(name, raw)?;
+                CompositeKind::TrueColor(spec)
+            }
+            "day_night" => {
+                let spec = self.resolve_day_night(name, raw, skipped, skip_unsupported)?;
+                CompositeKind::DayNight(spec)
+            }
+            other => {
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                    "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', 'colorized_band', 'true_color', or 'day_night')"
+                ))));
+            }
+        };
+        Ok(CompositeRecipe {
+            name: name.to_string(),
+            description: raw.description.clone(),
+            native_resolution_m: raw.native_resolution_m,
+            calibration,
+            kind,
+        })
     }
 
     fn resolve_true_color(
         &self,
         comp_name: &str,
         raw: &RawCompositeSpec,
-    ) -> Result<TrueColorSpec> {
-        let parse_band = |label: &str, s: &str| -> Result<BandKey> {
-            BandKey::parse_ident(s.trim()).map_err(|e| {
-                ComposatError::Recipe(format!("{label}: invalid band '{s}': {e}"))
-            })
-        };
+    ) -> std::result::Result<TrueColorSpec, ResolveError> {
         let parse_mods = |label: &str, list: Option<&[String]>| -> Result<Vec<ModifierKind>> {
             let Some(items) = list else {
                 return Ok(Vec::new());
@@ -1043,7 +1365,20 @@ impl RecipeRegistry {
             }
             Ok(mods)
         };
-        let parse_single_tc = |ch_name: &str, raw_ch: Option<&RawChannelSpec>| -> Result<TrueColorBandSpec> {
+        let default_mods = parse_mods(
+            &format!("composite '{comp_name}'"),
+            raw.modifiers.as_deref(),
+        )?;
+        let resolve_mods =
+            |label: &str, list: Option<&[String]>| -> Result<Vec<ModifierKind>> {
+                match list {
+                    Some(items) => parse_mods(label, Some(items)),
+                    None => Ok(default_mods.clone()),
+                }
+            };
+        let parse_single_tc = |ch_name: &str,
+                               raw_ch: Option<&RawChannelSpec>|
+         -> std::result::Result<TrueColorBandSpec, ResolveError> {
             let ch = raw_ch.ok_or_else(|| {
                 ComposatError::Recipe(format!(
                     "composite '{comp_name}': missing required channel '{ch_name}'"
@@ -1053,8 +1388,8 @@ impl RecipeRegistry {
             let band_str = ch.band.as_deref().or(ch.expr.as_deref()).ok_or_else(|| {
                 ComposatError::Recipe(format!("{label}: missing 'band' field"))
             })?;
-            let band = parse_band(&label, band_str)?;
-            let modifiers = parse_mods(&label, ch.modifiers.as_deref())?;
+            let band = self.resolve_band_ident(&label, band_str)?;
+            let modifiers = resolve_mods(&label, ch.modifiers.as_deref())?;
             Ok(TrueColorBandSpec { band, modifiers })
         };
 
@@ -1075,15 +1410,15 @@ impl RecipeRegistry {
                 let nir_str = raw_g.nir.as_deref().ok_or_else(|| {
                     ComposatError::Recipe(format!("{g_label}: hybrid_green requires 'nir' band"))
                 })?;
-                let base = parse_band(&g_label, base_str)?;
-                let nir = parse_band(&g_label, nir_str)?;
+                let base = self.resolve_band_ident(&g_label, base_str)?;
+                let nir = self.resolve_band_ident(&g_label, nir_str)?;
                 let fraction = raw_g.fraction.unwrap_or(0.15);
                 if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{g_label}: hybrid_green fraction must be in [0, 1] (got {fraction})"
-                    )));
+                    ))));
                 }
-                let modifiers = parse_mods(&g_label, raw_g.modifiers.as_deref())?;
+                let modifiers = resolve_mods(&g_label, raw_g.modifiers.as_deref())?;
                 TrueColorGreenSpec::HybridGreen {
                     base,
                     nir,
@@ -1101,33 +1436,33 @@ impl RecipeRegistry {
                 let nir_str = raw_g.nir.as_deref().ok_or_else(|| {
                     ComposatError::Recipe(format!("{g_label}: ndvi_hybrid_green requires 'nir' band"))
                 })?;
-                let base = parse_band(&g_label, base_str)?;
-                let red_b = parse_band(&g_label, red_str)?;
-                let nir = parse_band(&g_label, nir_str)?;
+                let base = self.resolve_band_ident(&g_label, base_str)?;
+                let red_b = self.resolve_band_ident(&g_label, red_str)?;
+                let nir = self.resolve_band_ident(&g_label, nir_str)?;
                 let ndvi_min = raw_g.ndvi_min.unwrap_or(0.0);
                 let ndvi_max = raw_g.ndvi_max.unwrap_or(1.0);
                 let limits = raw_g.limits.unwrap_or([0.15, 0.05]);
                 let strength = raw_g.strength.unwrap_or(3.0);
                 if !ndvi_min.is_finite() || !ndvi_max.is_finite() || ndvi_max <= ndvi_min {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{g_label}: ndvi_hybrid_green requires ndvi_max > ndvi_min (got {ndvi_min}, {ndvi_max})"
-                    )));
+                    ))));
                 }
                 if !limits[0].is_finite()
                     || !limits[1].is_finite()
                     || !(0.0..=1.0).contains(&limits[0])
                     || !(0.0..=1.0).contains(&limits[1])
                 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{g_label}: ndvi_hybrid_green limits must be in [0, 1] (got {limits:?})"
-                    )));
+                    ))));
                 }
                 if !strength.is_finite() || strength <= 0.0 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{g_label}: ndvi_hybrid_green strength must be > 0 (got {strength})"
-                    )));
+                    ))));
                 }
-                let modifiers = parse_mods(&g_label, raw_g.modifiers.as_deref())?;
+                let modifiers = resolve_mods(&g_label, raw_g.modifiers.as_deref())?;
                 TrueColorGreenSpec::NdviHybridGreen {
                     base,
                     red: red_b,
@@ -1149,16 +1484,16 @@ impl RecipeRegistry {
                 let blue_str = raw_g.blue.as_deref().ok_or_else(|| {
                     ComposatError::Recipe(format!("{g_label}: synthetic_green requires 'blue' band"))
                 })?;
-                let red_b = parse_band(&g_label, red_str)?;
-                let nir = parse_band(&g_label, nir_str)?;
-                let blue_b = parse_band(&g_label, blue_str)?;
+                let red_b = self.resolve_band_ident(&g_label, red_str)?;
+                let nir = self.resolve_band_ident(&g_label, nir_str)?;
+                let blue_b = self.resolve_band_ident(&g_label, blue_str)?;
                 let weights = raw_g.weights.unwrap_or([0.45, 0.10, 0.45]);
                 if !weights.iter().all(|w| w.is_finite()) {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{g_label}: synthetic_green weights must be finite (got {weights:?})"
-                    )));
+                    ))));
                 }
-                let modifiers = parse_mods(&g_label, raw_g.modifiers.as_deref())?;
+                let modifiers = resolve_mods(&g_label, raw_g.modifiers.as_deref())?;
                 TrueColorGreenSpec::SyntheticGreen {
                     red: red_b,
                     blue: blue_b,
@@ -1168,9 +1503,9 @@ impl RecipeRegistry {
                 }
             }
             Some(other) => {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "{g_label}: unsupported green channel kind '{other}' (expected 'hybrid_green', 'ndvi_hybrid_green', or 'synthetic_green')"
-                )));
+                ))));
             }
             None => TrueColorGreenSpec::Single(parse_single_tc("green", Some(raw_g))?),
         };
@@ -1183,17 +1518,17 @@ impl RecipeRegistry {
         let mut sunz = SunZenithConfig::default();
         if let Some(lim) = raw.sunz_correction_limit {
             if !lim.is_finite() || lim <= 0.0 || lim >= 90.0 {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "composite '{comp_name}': sunz_correction_limit must be in (0, 90) (got {lim})"
-                )));
+                ))));
             }
             sunz.correction_limit_deg = lim;
         }
         if let Some(max_sza) = raw.sunz_max_sza {
             if !max_sza.is_finite() || max_sza <= sunz.correction_limit_deg {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "composite '{comp_name}': sunz_max_sza must be > sunz_correction_limit (got {max_sza})"
-                )));
+                ))));
             }
             sunz.max_sza_deg = Some(max_sza);
         }
@@ -1201,25 +1536,25 @@ impl RecipeRegistry {
         let mut sunz_reducer = SunZenithReducerConfig::default();
         if let Some(lim) = raw.sunz_reduce_limit {
             if !lim.is_finite() || lim < 0.0 || lim >= 180.0 {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "composite '{comp_name}': sunz_reduce_limit must be in [0, 180) (got {lim})"
-                )));
+                ))));
             }
             sunz_reducer.correction_limit_deg = lim;
         }
         if let Some(max_sza) = raw.sunz_reduce_max_sza {
             if !max_sza.is_finite() || max_sza <= sunz_reducer.correction_limit_deg {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "composite '{comp_name}': sunz_reduce_max_sza must be > sunz_reduce_limit (got {max_sza})"
-                )));
+                ))));
             }
             sunz_reducer.max_sza_deg = max_sza;
         }
         if let Some(strength) = raw.sunz_reduce_strength {
             if !strength.is_finite() || strength <= 0.0 {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "composite '{comp_name}': sunz_reduce_strength must be > 0 (got {strength})"
-                )));
+                ))));
             }
             sunz_reducer.strength = strength;
         }
@@ -1227,7 +1562,7 @@ impl RecipeRegistry {
         let sharpen = match &raw.sharpen {
             Some(s) => {
                 let high_res_band = match s.high_res_band.as_deref() {
-                    Some(b) => parse_band(&format!("composite '{comp_name}.sharpen'"), b)?,
+                    Some(b) => self.resolve_band_ident(&format!("composite '{comp_name}.sharpen'"), b)?,
                     None => red.band.clone(),
                 };
                 let max_ratio = s.max_ratio.unwrap_or(1.5);
@@ -1238,14 +1573,14 @@ impl RecipeRegistry {
                     || min_ratio < 0.0
                     || max_ratio <= min_ratio
                 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "composite '{comp_name}.sharpen': require 0 <= min_ratio < max_ratio (got {min_ratio}, {max_ratio})"
-                    )));
+                    ))));
                 }
                 if !min_low_res_refl.is_finite() || min_low_res_refl < 0.0 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "composite '{comp_name}.sharpen': min_low_res_refl must be >= 0 (got {min_low_res_refl})"
-                    )));
+                    ))));
                 }
                 SharpenSpec {
                     enabled: s.enabled,
@@ -1277,9 +1612,9 @@ impl RecipeRegistry {
                         )?,
                         (None, None) => PiecewiseLinearStretch::crefl_true_color(),
                         _ => {
-                            return Err(ComposatError::Recipe(format!(
+                            return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                                 "composite '{comp_name}.enhancement': piecewise_linear requires both 'xp' and 'fp' (or neither for default)"
-                            )));
+                            ))));
                         }
                     };
                     RgbEnhancement::PiecewiseLinear(pw)
@@ -1300,9 +1635,9 @@ impl RecipeRegistry {
                     }
                 }
                 other => {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "composite '{comp_name}.enhancement': unknown kind '{other}' (expected 'cira_stretch', 'piecewise_linear', or 'linear')"
-                    )));
+                    ))));
                 }
             },
         };
@@ -1320,8 +1655,41 @@ impl RecipeRegistry {
         })
     }
 
-    fn resolve_day_night(&self, comp_name: &str, raw: &RawCompositeSpec) -> Result<DayNightSpec> {
-        let day = self.resolve_true_color(comp_name, raw)?;
+    fn resolve_day_night(
+        &self,
+        comp_name: &str,
+        raw: &RawCompositeSpec,
+        skipped: &BTreeSet<String>,
+        skip_unsupported: bool,
+    ) -> std::result::Result<DayNightSpec, ResolveError> {
+        let day = if let Some(day_name) = raw.day.as_deref() {
+            if raw.red.is_some() || raw.green.is_some() || raw.blue.is_some() {
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                    "composite '{comp_name}': 'day = \"{day_name}\"' cannot be combined with inline red/green/blue channels"
+                ))));
+            }
+            let day_name = day_name.trim();
+            match self.composites.get(day_name) {
+                Some(recipe) => match &recipe.kind {
+                    CompositeKind::TrueColor(spec) => spec.clone(),
+                    _ => {
+                        return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                            "composite '{comp_name}': day = '{day_name}' must reference a 'true_color' composite"
+                        ))));
+                    }
+                },
+                None if skip_unsupported && skipped.contains(day_name) => {
+                    return Err(ResolveError::UnmappedAlias(day_name.to_string()));
+                }
+                None => {
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                        "composite '{comp_name}': day = '{day_name}' references unknown composite"
+                    ))));
+                }
+            }
+        } else {
+            self.resolve_true_color(comp_name, raw)?
+        };
         let lim_low_deg = raw.lim_low.unwrap_or(85.0);
         let lim_high_deg = raw.lim_high.unwrap_or(88.0);
         if !lim_low_deg.is_finite()
@@ -1330,9 +1698,9 @@ impl RecipeRegistry {
             || !(0.0..=180.0).contains(&lim_high_deg)
             || lim_low_deg >= lim_high_deg
         {
-            return Err(ComposatError::Recipe(format!(
+            return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                 "composite '{comp_name}': require 0 <= lim_low < lim_high <= 180 (got {lim_low_deg}, {lim_high_deg})"
-            )));
+            ))));
         }
 
         let raw_night = raw.night.as_ref().ok_or_else(|| {
@@ -1344,9 +1712,9 @@ impl RecipeRegistry {
         let background_rgb = raw_night.background_rgb.unwrap_or([0.0, 0.0, 0.0]);
         for c in background_rgb {
             if !c.is_finite() || !(0.0..=1.0).contains(&c) {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "{n_label}: background_rgb values must be in [0, 1] (got {background_rgb:?})"
-                )));
+                ))));
             }
         }
 
@@ -1372,15 +1740,11 @@ impl RecipeRegistry {
                 let btd_str = raw_night.low_btd.as_deref().ok_or_else(|| {
                     ComposatError::Recipe(format!("{n_label}: geo_color_night requires 'low_btd'"))
                 })?;
-                let low_btd = ChannelExpr::parse(btd_str).map_err(|e| {
-                    ComposatError::Recipe(format!("{n_label}.low_btd: {e}"))
-                })?;
+                let low_btd = self.resolve_expr_str(&format!("{n_label}.low_btd"), btd_str)?;
                 let win_str = raw_night.window_band.as_deref().ok_or_else(|| {
                     ComposatError::Recipe(format!("{n_label}: geo_color_night requires 'window_band'"))
                 })?;
-                let window_band = BandKey::parse_ident(win_str.trim()).map_err(|e| {
-                    ComposatError::Recipe(format!("{n_label}.window_band: invalid band '{win_str}': {e}"))
-                })?;
+                let window_band = self.resolve_band_ident(&format!("{n_label}.window_band"), win_str)?;
                 let low_range = raw_night.low_range.unwrap_or([0.0, 4.0]);
                 let low_gamma = raw_night.low_gamma.unwrap_or(1.0);
                 let low_min_bt_k = raw_night.low_min_bt_k.unwrap_or(230.0);
@@ -1396,35 +1760,35 @@ impl RecipeRegistry {
                     || !low_range[1].is_finite()
                     || low_range[1] <= low_range[0]
                 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: low_range requires low_range[1] > low_range[0] (got {low_range:?})"
-                    )));
+                    ))));
                 }
                 if !low_gamma.is_finite() || low_gamma <= 0.0 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: low_gamma must be > 0 (got {low_gamma})"
-                    )));
+                    ))));
                 }
                 if !high_lat_limits[0].is_finite()
                     || !high_lat_limits[1].is_finite()
                     || high_lat_limits[1] <= high_lat_limits[0]
                 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: high_lat_limits requires high_lat_limits[1] > high_lat_limits[0] (got {high_lat_limits:?})"
-                    )));
+                    ))));
                 }
                 if !high_gamma.is_finite() || high_gamma <= 0.0 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: high_gamma must be > 0 (got {high_gamma})"
-                    )));
+                    ))));
                 }
                 if !high_stretch_min.is_finite()
                     || !high_stretch_max.is_finite()
                     || (high_stretch_max - high_stretch_min).abs() == 0.0
                 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: high_stretch_min and high_stretch_max must be finite and distinct (got {high_stretch_min}, {high_stretch_max})"
-                    )));
+                    ))));
                 }
                 if !high_bt_max.is_finite()
                     || !high_bt_min_limits[0].is_finite()
@@ -1432,20 +1796,20 @@ impl RecipeRegistry {
                     || high_bt_max <= high_bt_min_limits[0]
                     || high_bt_max <= high_bt_min_limits[1]
                 {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: high_bt_max ({high_bt_max}) must exceed both high_bt_min_limits ({high_bt_min_limits:?})"
-                    )));
+                    ))));
                 }
                 if !low_min_bt_k.is_finite() {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{n_label}: low_min_bt_k must be finite"
-                    )));
+                    ))));
                 }
                 for c in low_color_rgb {
                     if !c.is_finite() || !(0.0..=1.0).contains(&c) {
-                        return Err(ComposatError::Recipe(format!(
+                        return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                             "{n_label}: low_color_rgb values must be in [0, 1] (got {low_color_rgb:?})"
-                        )));
+                        ))));
                     }
                 }
 
@@ -1466,9 +1830,9 @@ impl RecipeRegistry {
                 })
             }
             other => {
-                return Err(ComposatError::Recipe(format!(
+                return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                     "{n_label}: unsupported night layer kind '{other}' (expected 'night_ir_alpha' or 'geo_color_night')"
-                )));
+                ))));
             }
         };
 
@@ -1480,7 +1844,11 @@ impl RecipeRegistry {
         })
     }
 
-    fn resolve_channel_expr(&self, label: &str, raw: &RawChannelSpec) -> Result<ChannelExpr> {
+    fn resolve_channel_expr(
+        &self,
+        label: &str,
+        raw: &RawChannelSpec,
+    ) -> std::result::Result<ChannelExpr, ResolveError> {
         if let Some(kind) = raw.kind.as_deref() {
             match kind.trim() {
                 "nir_reflectance" => {
@@ -1492,32 +1860,26 @@ impl RecipeRegistry {
                             "{label}: nir_reflectance requires 'thermal' band"
                         ))
                     })?;
-                    let nir_band = BandKey::parse_ident(nir_s.trim()).map_err(|e| {
-                        ComposatError::Recipe(format!("{label}: invalid nir band '{nir_s}': {e}"))
-                    })?;
-                    let thermal_band = BandKey::parse_ident(th_s.trim()).map_err(|e| {
-                        ComposatError::Recipe(format!("{label}: invalid thermal band '{th_s}': {e}"))
-                    })?;
+                    let nir_band = self.resolve_band_ident(label, nir_s)?;
+                    let thermal_band = self.resolve_band_ident(label, th_s)?;
                     let co2_band = match raw.co2.as_deref() {
-                        Some(s) => Some(BandKey::parse_ident(s.trim()).map_err(|e| {
-                            ComposatError::Recipe(format!("{label}: invalid co2 band '{s}': {e}"))
-                        })?),
+                        Some(s) => Some(self.resolve_band_ident(label, s)?),
                         None => None,
                     };
                     let mut config = NirReflectanceConfig::default();
                     if let Some(st) = raw.sunz_threshold {
                         if !st.is_finite() || st <= 0.0 || st >= 90.0 {
-                            return Err(ComposatError::Recipe(format!(
+                            return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                                 "{label}: sunz_threshold must be in (0, 90) (got {st})"
-                            )));
+                            ))));
                         }
                         config.sunz_threshold_deg = st;
                     }
                     if let Some(ml) = raw.masking_limit {
                         if !ml.is_finite() || ml <= 0.0 || ml > 180.0 {
-                            return Err(ComposatError::Recipe(format!(
+                            return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                                 "{label}: masking_limit must be in (0, 180] (got {ml})"
-                            )));
+                            ))));
                         }
                         config.masking_limit_deg = Some(ml);
                     }
@@ -1529,9 +1891,9 @@ impl RecipeRegistry {
                     });
                 }
                 other => {
-                    return Err(ComposatError::Recipe(format!(
+                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                         "{label}: unsupported channel kind '{other}' (expected 'nir_reflectance')"
-                    )));
+                    ))));
                 }
             }
         }
@@ -1540,7 +1902,7 @@ impl RecipeRegistry {
                 "{label}: missing required 'expr' (or 'kind = \"nir_reflectance\"') field"
             ))
         })?;
-        ChannelExpr::parse(expr_str).map_err(|e| ComposatError::Recipe(format!("{label}: {e}")))
+        self.resolve_expr_str(label, expr_str)
     }
 
     fn resolve_channel(
@@ -1548,7 +1910,7 @@ impl RecipeRegistry {
         comp_name: &str,
         ch_name: &str,
         raw_opt: Option<RawChannelSpec>,
-    ) -> Result<ChannelSpec> {
+    ) -> std::result::Result<ChannelSpec, ResolveError> {
         let raw = raw_opt.ok_or_else(|| {
             ComposatError::Recipe(format!(
                 "composite '{comp_name}': missing required channel '{ch_name}'"
@@ -1564,9 +1926,9 @@ impl RecipeRegistry {
                     "sunz_corrected" => modifiers.push(ModifierKind::SunzCorrected),
                     "sunz_reduced" => modifiers.push(ModifierKind::SunzReduced),
                     other => {
-                        return Err(ComposatError::Recipe(format!(
+                        return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
                             "{label}: unsupported channel modifier '{other}' (expected 'sunz_corrected' or 'sunz_reduced')"
-                        )));
+                        ))));
                     }
                 }
             }
@@ -1614,7 +1976,8 @@ impl RecipeRegistry {
     }
 
     /// Resolve a registered composite by name, or fall back to a single-band recipe matching
-    /// any available band in `dataset` (case-insensitive). Registered recipes take precedence.
+    /// any available band in `dataset` (case-insensitive) or any mapped standard band alias.
+    /// Registered recipes take precedence over native band names, which take precedence over aliases.
     pub fn resolve_for_dataset(
         &self,
         name: &str,
@@ -1630,11 +1993,18 @@ impl RecipeRegistry {
                 return Ok(CompositeRecipe::for_band_meta(meta));
             }
         }
+        for (alias, mapped) in &self.band_aliases {
+            if alias.eq_ignore_ascii_case(trimmed) {
+                if let Ok(meta) = dataset.band_meta(mapped) {
+                    return Ok(CompositeRecipe::for_band_meta(meta));
+                }
+            }
+        }
         Err(ComposatError::CompositeNotFound(name.to_string()))
     }
 
     /// Resolve a registered composite by name, or fall back to a single-band AHI recipe when
-    /// `self.sensor == SensorKind::Ahi` and `name` is an AHI band code (`B01`..`B16`).
+    /// `self.sensor == SensorKind::Ahi` and `name` is an AHI band code (`B01`..`B16`) or mapped alias.
     pub fn resolve(&self, name: &str) -> Result<CompositeRecipe> {
         if let Some(recipe) = self.composites.get(name) {
             return Ok(recipe.clone());
@@ -1644,6 +2014,13 @@ impl RecipeRegistry {
             if trimmed.starts_with('B') || trimmed.starts_with('b') {
                 if let Ok(band) = BandId::from_str(trimmed) {
                     return Ok(CompositeRecipe::for_band(band));
+                }
+            }
+            for (alias, mapped) in &self.band_aliases {
+                if alias.eq_ignore_ascii_case(trimmed) {
+                    if let Ok(band) = BandId::from_str(mapped.as_str()) {
+                        return Ok(CompositeRecipe::for_band(band));
+                    }
                 }
             }
         }

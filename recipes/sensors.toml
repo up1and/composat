@@ -1,0 +1,64 @@
+# Standard spectral channel alias mappings and minimal per-sensor composite overrides.
+# New sensors (e.g. AGRI) can be added here alongside their reader without duplicating composites.toml.
+
+[sensors.ahi.bands]
+vis_blue  = "B01"
+vis_green = "B02"
+vis_red   = "B03"
+nir_086   = "B04"
+nir_16    = "B05"
+nir_22    = "B06"
+ir_39     = "B07"
+wv_62     = "B08"
+wv_69     = "B09"
+wv_73     = "B10"
+ir_86     = "B11"
+ir_97     = "B12"
+ir_105    = "B13"
+ir_112    = "B14"
+ir_123    = "B15"
+ir_133    = "B16"
+
+[sensors.fci.bands]
+vis_blue  = "vis_04"
+vis_green = "vis_05"
+vis_red   = "vis_06"
+nir_086   = "vis_08"
+nir_16    = "nir_16"
+nir_22    = "nir_22"
+ir_39     = "ir_38"
+wv_62     = "wv_63"
+wv_73     = "wv_73"
+ir_86     = "ir_87"
+ir_97     = "ir_97"
+ir_105    = "ir_105"
+ir_112    = "ir_105" # FCI has no 11.2 um band; reuse 10.5 um window channel.
+ir_123    = "ir_123"
+ir_133    = "ir_133"
+
+[sensors.abi.bands]
+vis_blue  = "C01"
+vis_red   = "C02"
+nir_086   = "C03"
+nir_16    = "C05"
+nir_22    = "C06"
+ir_39     = "C07"
+wv_62     = "C08"
+wv_69     = "C09"
+wv_73     = "C10"
+ir_86     = "C11"
+ir_97     = "C12"
+ir_105    = "C13"
+ir_112    = "C14"
+ir_123    = "C15"
+ir_133    = "C16"
+
+# ABI lacks a native ~0.51 um green band; override green with CIMSS synthetic green.
+# Top-level modifiers are inherited from composites.toml; true_color_with_night_ir follows via day = "true_color".
+[sensors.abi.overrides.true_color]
+description = "True Color RGB (SunZ + Rayleigh + CIMSS SyntheticGreen + RatioSharpened + CIRA)"
+green = { kind = "synthetic_green", red = "vis_red", nir = "nir_086", blue = "vis_blue", weights = [0.45, 0.10, 0.45] }
+
+[sensors.abi.overrides.geo_color]
+description = "GeoColor day/night blend (CIMSS SyntheticGreen day + high/low IR night clouds)"
+green = { kind = "synthetic_green", red = "vis_red", nir = "nir_086", blue = "vis_blue", weights = [0.45, 0.10, 0.45] }

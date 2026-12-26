@@ -209,8 +209,18 @@ fn test_builtin_recipes_load_and_validate() {
 fn test_external_toml_and_yaml_override_and_validation_errors() {
     let mut reg = RecipeRegistry::builtin().unwrap();
 
-    // Override `dust` and add weighted `hybrid_test` via TOML.
+    // Override `dust` and add weighted `hybrid_test` via TOML, using custom `[enhancements]`.
     let toml_override = r#"
+[enhancements.split_window_diff]
+min = -4.0
+max = 2.0
+gamma = 1.0
+
+[enhancements.dust_green_gamma]
+min = 0.0
+max = 15.0
+gamma = 2.5
+
 [composites.dust]
 type = "rgb_diff"
 description = "Custom Dust"
@@ -418,4 +428,299 @@ channel = { expr = "B99", min = 0.0, max = 1.0 }
     let err = evaluate_composite_tile(recipe, &map, PixelFormat::Rgba8, &mut scratch, &mut out)
         .expect_err("missing band B99 must fail");
     assert!(matches!(err, ComposatError::BandNotFound(ref k) if k == "B99"));
+}
+
+#[test]
+fn test_multi_sensor_builtin_parity() {
+    use composat_core::{ModifierKind, SensorKind, TrueColorGreenSpec};
+
+    let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
+    let abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
+    let fci = RecipeRegistry::builtin_for(SensorKind::Fci).unwrap();
+    let agri = RecipeRegistry::builtin_for(SensorKind::Agri).unwrap();
+
+    assert_eq!(ahi.list().len(), 18);
+    assert_eq!(abi.list().len(), 18);
+    assert_eq!(fci.list().len(), 18);
+    assert_eq!(agri.list().len(), 0);
+
+    // Same composite names across AHI, ABI, and FCI.
+    let names = |r: &RecipeRegistry| -> Vec<String> {
+        r.list().into_iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names(&ahi), names(&abi));
+    assert_eq!(names(&ahi), names(&fci));
+
+    // True color green variant & Rayleigh bands.
+    match &ahi.get("true_color").unwrap().kind {
+        CompositeKind::TrueColor(spec) => {
+            assert_eq!(spec.red.band, bk("B03"));
+            assert_eq!(spec.blue.band, bk("B01"));
+            assert!(matches!(
+                &spec.green,
+                TrueColorGreenSpec::HybridGreen { base, nir, fraction, modifiers }
+                if *base == bk("B02") && *nir == bk("B04") && (*fraction - 0.15).abs() < 1e-6
+                    && modifiers == &[ModifierKind::SunzCorrected, ModifierKind::RayleighCorrected]
+            ));
+            assert_eq!(spec.sharpen.high_res_band, bk("B03"));
+        }
+        _ => panic!("expected AHI true_color to be TrueColor"),
+    }
+    assert_eq!(ahi.get("true_color").unwrap().rayleigh_bands(), bks(&["B01", "B02", "B03"]));
+
+    match &abi.get("true_color").unwrap().kind {
+        CompositeKind::TrueColor(spec) => {
+            assert_eq!(spec.red.band, bk("C02"));
+            assert_eq!(spec.blue.band, bk("C01"));
+            assert!(matches!(
+                &spec.green,
+                TrueColorGreenSpec::SyntheticGreen { red, nir, blue, weights, modifiers }
+                if *red == bk("C02") && *nir == bk("C03") && *blue == bk("C01")
+                    && *weights == [0.45, 0.10, 0.45]
+                    && modifiers == &[ModifierKind::SunzCorrected, ModifierKind::RayleighCorrected]
+            ));
+            assert_eq!(spec.sharpen.high_res_band, bk("C02"));
+        }
+        _ => panic!("expected ABI true_color to be TrueColor"),
+    }
+    assert_eq!(abi.get("true_color").unwrap().rayleigh_bands(), bks(&["C01", "C02"]));
+
+    match &fci.get("true_color").unwrap().kind {
+        CompositeKind::TrueColor(spec) => {
+            assert_eq!(spec.red.band, bk("vis_06"));
+            assert_eq!(spec.blue.band, bk("vis_04"));
+            assert!(matches!(
+                &spec.green,
+                TrueColorGreenSpec::HybridGreen { base, nir, .. }
+                if *base == bk("vis_05") && *nir == bk("vis_08")
+            ));
+            assert_eq!(spec.sharpen.high_res_band, bk("vis_06"));
+        }
+        _ => panic!("expected FCI true_color to be TrueColor"),
+    }
+    assert_eq!(fci.get("true_color").unwrap().rayleigh_bands(), bks(&["vis_04", "vis_05", "vis_06"]));
+
+    // GeoColor green variant & inherited modifiers (including sunz_reduced).
+    for (reg, is_synthetic) in [(&ahi, false), (&fci, false), (&abi, true)] {
+        match &reg.get("geo_color").unwrap().kind {
+            CompositeKind::DayNight(dn) => {
+                assert_eq!(dn.lim_low_deg, 78.0);
+                assert_eq!(dn.lim_high_deg, 88.0);
+                let expected_mods = [
+                    ModifierKind::SunzCorrected,
+                    ModifierKind::RayleighCorrected,
+                    ModifierKind::SunzReduced,
+                ];
+                assert_eq!(dn.day.red.modifiers, expected_mods);
+                assert_eq!(dn.day.blue.modifiers, expected_mods);
+                match &dn.day.green {
+                    TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => {
+                        assert!(is_synthetic);
+                        assert_eq!(modifiers, &expected_mods);
+                    }
+                    TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } => {
+                        assert!(!is_synthetic);
+                        assert_eq!(modifiers, &expected_mods);
+                    }
+                    other => panic!("unexpected geo_color green: {other:?}"),
+                }
+            }
+            _ => panic!("expected geo_color to be DayNight"),
+        }
+    }
+
+    // true_color_with_night_ir day spec must match true_color spec verbatim on all 3 sensors.
+    for reg in [&ahi, &abi, &fci] {
+        let tc_spec = match &reg.get("true_color").unwrap().kind {
+            CompositeKind::TrueColor(s) => s,
+            _ => panic!("expected TrueColor"),
+        };
+        let tcn_day = match &reg.get("true_color_with_night_ir").unwrap().kind {
+            CompositeKind::DayNight(dn) => &dn.day,
+            _ => panic!("expected DayNight"),
+        };
+        assert_eq!(tc_spec, tcn_day, "day spec mismatch on {}", reg.sensor());
+    }
+
+    // natural_color must sharpen with red (0.64um), not nir_16.
+    assert_eq!(
+        match &ahi.get("natural_color").unwrap().kind {
+            CompositeKind::TrueColor(s) => s.sharpen.high_res_band.clone(),
+            _ => panic!("expected TrueColor"),
+        },
+        bk("B03")
+    );
+    assert_eq!(
+        match &abi.get("natural_color").unwrap().kind {
+            CompositeKind::TrueColor(s) => s.sharpen.high_res_band.clone(),
+            _ => panic!("expected TrueColor"),
+        },
+        bk("C02")
+    );
+    assert_eq!(
+        match &fci.get("natural_color").unwrap().kind {
+            CompositeKind::TrueColor(s) => s.sharpen.high_res_band.clone(),
+            _ => panic!("expected TrueColor"),
+        },
+        bk("vis_06")
+    );
+
+    // FCI maps ir_112 -> ir_105 for fog, day_microphysics, cloudtop, and snow.
+    assert_eq!(fci.get("fog").unwrap().required_bands(), bks(&["ir_105", "ir_123", "ir_87"]));
+    assert_eq!(
+        fci.get("day_microphysics").unwrap().required_bands(),
+        bks(&["ir_105", "ir_133", "ir_38", "vis_08"])
+    );
+    assert_eq!(
+        fci.get("cloudtop").unwrap().required_bands(),
+        bks(&["ir_105", "ir_123", "ir_38"])
+    );
+    assert_eq!(
+        fci.get("snow").unwrap().required_bands(),
+        bks(&["ir_105", "ir_133", "ir_38", "nir_16", "vis_08"])
+    );
+
+    // ABI spot checks for alias mapping.
+    assert_eq!(abi.get("dust").unwrap().required_bands(), bks(&["C11", "C13", "C15"]));
+    assert_eq!(abi.get("airmass").unwrap().required_bands(), bks(&["C08", "C10", "C12", "C13"]));
+    assert_eq!(abi.get("fire_temperature").unwrap().required_bands(), bks(&["C05", "C06", "C07"]));
+    assert_eq!(abi.get("fire_temperature").unwrap().calibration_target(), CalibrationTarget::Radiance);
+}
+
+#[test]
+fn test_day_reference_and_top_level_modifiers() {
+    use composat_core::{ModifierKind, TrueColorGreenSpec};
+
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.aaa_night]
+type = "day_night"
+day = "zzz_day"
+[composites.aaa_night.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+
+[composites.zzz_day]
+type = "true_color"
+modifiers = ["sunz_corrected", "rayleigh_corrected"]
+red   = { band = "vis_red" }
+green = { band = "vis_green", modifiers = [] }
+blue  = { band = "vis_blue" }
+"#,
+    )
+    .unwrap();
+
+    let day_spec = match &reg.get("zzz_day").unwrap().kind {
+        CompositeKind::TrueColor(s) => s.clone(),
+        _ => panic!("expected TrueColor"),
+    };
+    assert_eq!(
+        day_spec.red.modifiers,
+        vec![ModifierKind::SunzCorrected, ModifierKind::RayleighCorrected]
+    );
+    assert_eq!(
+        day_spec.blue.modifiers,
+        vec![ModifierKind::SunzCorrected, ModifierKind::RayleighCorrected]
+    );
+    match &day_spec.green {
+        TrueColorGreenSpec::Single(ch) => assert!(ch.modifiers.is_empty()),
+        _ => panic!("expected Single green"),
+    }
+
+    let night_day_spec = match &reg.get("aaa_night").unwrap().kind {
+        CompositeKind::DayNight(dn) => dn.day.clone(),
+        _ => panic!("expected DayNight"),
+    };
+    assert_eq!(day_spec, night_day_spec);
+
+    // Invalid day references and mixing day with inline channels must fail.
+    for bad in [
+        r#"
+[composites.bad_day_missing]
+type = "day_night"
+day = "does_not_exist"
+[composites.bad_day_missing.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
+        r#"
+[composites.bad_day_wrong_type]
+type = "day_night"
+day = "dust"
+[composites.bad_day_wrong_type.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
+        r#"
+[composites.bad_day_with_inline]
+type = "day_night"
+day = "true_color"
+red = { band = "vis_red" }
+[composites.bad_day_with_inline.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
+    ] {
+        let mut r = RecipeRegistry::builtin().unwrap();
+        let err = r.load_toml_str(bad).expect_err("must reject invalid day_night");
+        assert!(matches!(err, ComposatError::Recipe(_)), "unexpected err: {err:?}");
+    }
+}
+
+#[test]
+fn test_standard_aliases_in_external_recipes_and_single_band_resolve() {
+    use composat_core::SensorKind;
+
+    let custom = r#"
+[composites.custom_split]
+type = "single_band"
+channel = { expr = "ir_123 - ir_105", min = -4.0, max = 2.0 }
+"#;
+
+    for (sensor, expected_a, expected_b) in [
+        (SensorKind::Ahi, "B15", "B13"),
+        (SensorKind::Abi, "C15", "C13"),
+        (SensorKind::Fci, "ir_123", "ir_105"),
+    ] {
+        let mut reg = RecipeRegistry::builtin_for(sensor).unwrap();
+        reg.load_toml_str(custom).unwrap();
+        match &reg.get("custom_split").unwrap().kind {
+            CompositeKind::SingleBand { channel } => {
+                assert_eq!(channel.expr, ChannelExpr::Difference(bk(expected_a), bk(expected_b)));
+            }
+            _ => panic!("expected SingleBand"),
+        }
+    }
+
+    // External recipe using unmapped standard alias `vis_green` on ABI must error immediately.
+    let mut abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
+    let err = abi
+        .load_toml_str(
+            r#"
+[composites.needs_green]
+type = "single_band"
+channel = { expr = "vis_green", min = 0.0, max = 100.0 }
+"#,
+        )
+        .expect_err("unmapped vis_green alias on ABI must fail");
+    assert!(matches!(err, ComposatError::Recipe(_)));
+
+    // Single-band resolve supports standard aliases on AHI.
+    let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
+    let resolved = ahi.resolve("ir_105").unwrap();
+    assert!(resolved.is_single_band());
+    assert_eq!(resolved.required_bands(), bks(&["B13"]));
 }

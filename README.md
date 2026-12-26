@@ -21,10 +21,8 @@ composat/
 │   ├── composat-core/   # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF writer
 │   └── composat-cli/    # Command-line interface (binary name: composat)
 ├── recipes/
-│   ├── enhancements.toml     # Shared enhancement presets
-│   ├── ahi_composites.toml   # Built-in Himawari AHI composites (18)
-│   ├── abi_composites.toml   # Built-in GOES ABI composites (18)
-│   └── fci_composites.toml   # Built-in Meteosat-12 FCI composites (18)
+│   ├── sensors.toml      # Standard spectral band aliases & minimal per-sensor overrides
+│   └── composites.toml   # Shared sensor-agnostic composite recipes (18)
 └── scripts/
     └── pyspectral_h5_to_rlut.py  # One-time Python helper to export Rayleigh .rlut lookup tables
 ```
@@ -147,12 +145,12 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 
 ## Built-in Composites
 
-Each supported sensor ships 18 built-in composites in [recipes/ahi_composites.toml](recipes/ahi_composites.toml), [recipes/abi_composites.toml](recipes/abi_composites.toml), and [recipes/fci_composites.toml](recipes/fci_composites.toml):
+All 18 built-in composites are defined once in [recipes/composites.toml](recipes/composites.toml) using standard spectral channel aliases (`vis_blue`, `vis_green`, `vis_red`, `nir_086`, `ir_39`, `ir_105`, `ir_112`, `ir_123`, ...). Per-sensor band mappings and minimal overrides live in [recipes/sensors.toml](recipes/sensors.toml):
 
 - **True Color & Day/Night**: `true_color`, `true_color_with_night_ir`, `geo_color`, `natural_color`, `colorized_ir_clouds`
 - **Meteorological RGBs**: `airmass`, `dust`, `ash`, `night_microphysics`, `fog`, `day_microphysics`, `convection`, `fire_temperature`, `cloud_phase_distinction`, `cloudtop`, `simple_water_vapor`, `differential_water_vapor`, `snow`
 
-Run `composat list-composites --sensor <ahi|abi|fci>` to inspect the exact band mappings and descriptions. ABI (`C01`–`C16`) uses 3-band synthetic green for true color; FCI (`vis_04`–`ir_133`) uses real green `vis_05`.
+Run `composat list-composites --sensor <ahi|abi|fci>` to inspect the exact resolved band mappings and descriptions. ABI (`C01`–`C16`) overrides `true_color` and `geo_color` to use 3-band synthetic green; FCI (`vis_04`–`ir_133`) maps `ir_112` to `ir_105` and uses real green `vis_05`. External `--recipe` files may use either standard spectral aliases or sensor-native band codes.
 
 ### Custom Recipes
 

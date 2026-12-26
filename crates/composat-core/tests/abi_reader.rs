@@ -248,6 +248,8 @@ fn test_synthetic_abi_calibration_chunk_cache_and_recipes() {
         let r = reg.resolve_for_dataset(name, ds.as_ref()).unwrap();
         assert_eq!(r.name, name);
     }
+    let alias_r = reg.resolve_for_dataset("ir_105", ds.as_ref()).unwrap();
+    assert_eq!(alias_r.required_bands(), vec![BandKey::new("C13")]);
 }
 
 #[test]
