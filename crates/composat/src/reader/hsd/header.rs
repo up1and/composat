@@ -4,9 +4,10 @@ use std::path::Path;
 
 use bzip2::read::MultiBzDecoder;
 
-use crate::band::{BandId, ByteOrder};
+use crate::band::ByteOrder;
 use crate::error::{Result, ComposatError};
 use crate::geo::{GeosProjection, SweepAxis};
+use crate::reader::hsd::band::BandId;
 
 impl GeosProjection {
     /// Construct a `GeosProjection` directly from JMA HSD Block #3 metadata (`+sweep=y`).

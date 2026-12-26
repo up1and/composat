@@ -741,7 +741,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
-    let b13_key = composat::BandKey::from(composat::BandId::B13);
+    let b13_key = composat::BandKey::new("B13");
     let b13_src =
         composat::store::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::Auto)
             .open_band(&b13_key)
@@ -873,7 +873,7 @@ fn test_scene_reuses_bandstore_across_different_target_areas() {
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
     let b13_meta = scene
         .dataset()
-        .band_meta(&composat::BandKey::from(composat::BandId::B13))
+        .band_meta(&composat::BandKey::new("B13"))
         .unwrap();
     let native_b13 = b13_meta.area.clone();
     let geos = native_b13.projection_arc();

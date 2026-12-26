@@ -1,11 +1,11 @@
-use composat::band::CalibrationTarget;
+use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::compositor::{evaluate_composite_tile, BandTileMap, CompositeScratch};
 use composat::enhancer::{
     encode_rgb_tile, encode_scalar_tile, ChannelStretch, EnhancementPreset, RgbEnhancement,
     ScalarEnhancement,
 };
-use composat::recipe::{ChannelExpr, CompositeKind};
-use composat::{BandKey, ComposatError, PixelFormat, RecipeRegistry};
+use composat::recipe::{ChannelExpr, CompositeKind, CompositeRecipe};
+use composat::{AreaDefinition, BandKey, BandMeta, ComposatError, PixelFormat, RecipeRegistry};
 use tempfile::TempDir;
 
 fn bk(s: &str) -> BandKey {
@@ -212,40 +212,34 @@ fn test_builtin_recipes_load_and_validate() {
 
     let conv = reg.get("convection").unwrap();
     assert_eq!(conv.native_resolution_m, None);
-    assert_eq!(conv.default_native_resolution_m(), Some(500));
     assert_eq!(
         conv.required_bands(),
         bks(&["B03", "B05", "B07", "B08", "B10", "B13"])
     );
 
-    // Built-in composites default to each composite's finest band resolution.
-    for (name, expected_res) in [
-        ("true_color", 500),
-        ("true_color_with_night_ir", 500),
-        ("geo_color", 500),
-        ("natural_color", 500),
-        ("convection", 500),
-        ("cloud_phase_distinction", 500),
-        ("day_microphysics", 1000),
-        ("snow", 1000),
-        ("colorized_ir_clouds", 2000),
-        ("airmass", 2000),
-        ("dust", 2000),
-        ("ash", 2000),
-        ("night_microphysics", 2000),
-        ("fog", 2000),
-        ("fire_temperature", 2000),
-        ("cloudtop", 2000),
-        ("simple_water_vapor", 2000),
-        ("differential_water_vapor", 2000),
+    // Built-in composites do not hardcode native_resolution_m (derived from dataset at render time).
+    for name in [
+        "true_color",
+        "true_color_with_night_ir",
+        "geo_color",
+        "natural_color",
+        "convection",
+        "cloud_phase_distinction",
+        "day_microphysics",
+        "snow",
+        "colorized_ir_clouds",
+        "airmass",
+        "dust",
+        "ash",
+        "night_microphysics",
+        "fog",
+        "fire_temperature",
+        "cloudtop",
+        "simple_water_vapor",
+        "differential_water_vapor",
     ] {
         let comp = reg.get(name).unwrap();
         assert_eq!(comp.native_resolution_m, None, "{name} should not hardcode native_resolution_m");
-        assert_eq!(
-            comp.default_native_resolution_m(),
-            Some(expected_res),
-            "{name} expected finest resolution {expected_res}"
-        );
     }
 }
 
@@ -295,7 +289,6 @@ blue  = { expr = "B01", min = 0.0, max = 100.0 }
     }
     let hybrid = reg.get("hybrid_test").unwrap();
     assert_eq!(hybrid.native_resolution_m, Some(2000));
-    assert_eq!(hybrid.default_native_resolution_m(), Some(2000));
     if let CompositeKind::RgbDiff { green, .. } = &hybrid.kind {
         assert!(matches!(green.expr, ChannelExpr::Linear(_)));
     }
@@ -418,18 +411,29 @@ fn test_single_band_resolve_and_encode() {
     let reg = RecipeRegistry::builtin().unwrap();
     assert_eq!(reg.list().len(), 18);
 
-    for (query, expected_band, expected_res) in [
-        ("B13", "B13", 2000),
-        ("b07", "B07", 2000),
-        ("B03", "B03", 500),
+    let dummy_area =
+        AreaDefinition::from_lonlat_bbox("dummy", "EPSG:4326", [100.0, 10.0, 110.0, 20.0], 4, 4)
+            .unwrap();
+    for (query, expected_band, wavelength_um, expected_res, quantity) in [
+        ("B13", "B13", 10.407, 2000, PhysicalQuantity::BrightnessTemperatureK),
+        ("b07", "B07", 3.885, 2000, PhysicalQuantity::BrightnessTemperatureK),
+        ("B03", "B03", 0.64, 500, PhysicalQuantity::ReflectancePercent),
     ] {
-        let recipe = reg.resolve(query).unwrap();
+        let meta = BandMeta {
+            key: bk(expected_band),
+            area: dummy_area.clone(),
+            central_wavelength_um: wavelength_um,
+            nominal_resolution_m: expected_res,
+            quantity,
+        };
+        let recipe = CompositeRecipe::for_band_meta(&meta);
         assert!(recipe.is_single_band());
         assert_eq!(recipe.required_bands(), bks(&[expected_band]));
-        assert_eq!(recipe.default_native_resolution_m(), Some(expected_res));
+        assert_eq!(recipe.native_resolution_m, Some(expected_res));
         assert_eq!(recipe.calibration_target(), CalibrationTarget::Physical);
+        assert_eq!(reg.required_bands_for(query).unwrap(), bks(&[expected_band]));
     }
-    assert!(reg.resolve("nonexistent_band").is_err());
+    assert!(reg.required_bands_for("nonexistent_band").is_err());
 
     // Direct encode_scalar_tile for Float32 (preserves raw values & NaN) and Gray8 (inverted + gamma).
     let vals = [320.0f32, 255.0, 190.0, f32::NAN];
@@ -775,11 +779,9 @@ channel = { expr = "vis_green", min = 0.0, max = 100.0 }
         .expect_err("unmapped vis_green alias on ABI must fail");
     assert!(matches!(err, ComposatError::Recipe(_)));
 
-    // Single-band resolve supports standard aliases on AHI.
+    // required_bands_for supports standard aliases on AHI.
     let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
-    let resolved = ahi.resolve("ir_105").unwrap();
-    assert!(resolved.is_single_band());
-    assert_eq!(resolved.required_bands(), bks(&["B13"]));
+    assert_eq!(ahi.required_bands_for("ir_105").unwrap(), bks(&["B13"]));
 }
 
 #[test]
@@ -830,8 +832,17 @@ fn test_unified_enhancement_presets_and_overrides() {
         _ => panic!("expected DayNight"),
     }
 
-    // Applying ir_clouds_spectral to resolved ir_105 (B13) renders exact colormap RGBA and rejects Gray8.
-    let ir105 = reg.resolve("ir_105").unwrap();
+    // Applying ir_clouds_spectral to single-band B13 renders exact colormap RGBA and rejects Gray8.
+    let dummy_area =
+        AreaDefinition::from_lonlat_bbox("dummy", "EPSG:4326", [100.0, 10.0, 110.0, 20.0], 4, 4)
+            .unwrap();
+    let ir105 = CompositeRecipe::for_band_meta(&BandMeta {
+        key: bk("B13"),
+        area: dummy_area,
+        central_wavelength_um: 10.407,
+        nominal_resolution_m: 2000,
+        quantity: PhysicalQuantity::BrightnessTemperatureK,
+    });
     let ir105_colored = reg.apply_enhancement(&ir105, "ir_clouds_spectral").unwrap();
     assert!(matches!(
         ir105_colored.validate_format(PixelFormat::Gray8 { nodata: 0 }),

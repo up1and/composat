@@ -10,12 +10,11 @@ use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
 use composat::reader::hsd::{
-    mjd_to_utc_string, read_hsd_header_from_path, Calibrator, HsdDataset,
+    mjd_to_utc_string, read_hsd_header_from_path, BandId, Calibrator, HsdDataset,
 };
 use composat::store::BandStore;
 use composat::{
-    ahi_segments_for_bbox, BandId, BandKey, BandStoreMode, CalibMode, ComposatError,
-    SatelliteDataset,
+    ahi_segments_for_bbox, BandKey, BandStoreMode, CalibMode, ComposatError, SatelliteDataset,
 };
 use tempfile::TempDir;
 

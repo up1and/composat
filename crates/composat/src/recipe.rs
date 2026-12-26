@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::str::FromStr;
 
 use serde::Deserialize;
 
-use crate::band::{BandId, BandKey, BandMeta, CalibrationTarget, PhysicalQuantity, SensorKind};
+use crate::band::{BandKey, BandMeta, CalibrationTarget, PhysicalQuantity, SensorKind};
 use crate::enhancer::{
     ChannelStretch, Colormap, ColormapSegmentSpec, EnhancementPreset, PiecewiseLinearStretch,
     PixelFormat, RgbEnhancement, ScalarEnhancement,
@@ -527,41 +526,6 @@ impl CompositeRecipe {
         }
     }
 
-    /// Build a single-band recipe for a raw calibrated AHI band (`B01..B16`).
-    ///
-    /// Default stretch bounds apply to `gray8`/`rgba8`/`rgb8` output; `float32` ignores stretch
-    /// and writes physical values (`%` reflectance for VNIR, `K` brightness temperature for IR).
-    pub fn for_band(band: BandId) -> Self {
-        let (min, max) = match band {
-            BandId::B01
-            | BandId::B02
-            | BandId::B03
-            | BandId::B04
-            | BandId::B05
-            | BandId::B06 => (0.0, 100.0),
-            BandId::B07 => (330.0, 200.0),
-            BandId::B08 => (260.0, 195.0),
-            BandId::B09 => (275.0, 200.0),
-            BandId::B10 => (285.0, 205.0),
-            BandId::B12 | BandId::B16 => (290.0, 195.0),
-            BandId::B11 | BandId::B13 | BandId::B14 | BandId::B15 => (320.0, 190.0),
-        };
-        let key = BandKey::from(band);
-        Self {
-            name: band.code().to_string(),
-            description: format!("Single-band AHI {} ({})", band.code(), band.quantity()),
-            native_resolution_m: Some(band.nominal_resolution_m()),
-            calibration: CalibrationTarget::Physical,
-            kind: CompositeKind::SingleBand {
-                channel: ChannelSpec {
-                    expr: ChannelExpr::Band(key),
-                    modifiers: Vec::new(),
-                },
-                enhancement: ScalarEnhancement::Linear(ChannelStretch::new(min, max, 1.0)),
-            },
-        }
-    }
-
     /// Sorted, deduplicated list of all input bands required by this composite.
     pub fn required_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
@@ -759,25 +723,6 @@ impl CompositeRecipe {
             .filter_map(|b| dataset.band_meta(b).ok().map(|m| m.nominal_resolution_m))
             .min()
             .unwrap_or(2000)
-    }
-
-    /// Resolve the default native output resolution when no dataset is attached:
-    /// returns explicit `native_resolution_m` if set, or infers AHI resolution when all
-    /// required bands are AHI `BandId` codes.
-    pub fn default_native_resolution_m(&self) -> Option<u32> {
-        if let Some(res) = self.native_resolution_m {
-            return Some(res);
-        }
-        let bands = self.required_bands();
-        if bands.is_empty() {
-            return None;
-        }
-        let mut min_res = u32::MAX;
-        for b in &bands {
-            let id = BandId::from_str(b.as_str()).ok()?;
-            min_res = min_res.min(id.nominal_resolution_m());
-        }
-        Some(min_res)
     }
 }
 
@@ -2144,30 +2089,6 @@ impl RecipeRegistry {
         Err(ComposatError::CompositeNotFound(name.to_string()))
     }
 
-    /// Resolve a registered composite by name, or fall back to a single-band AHI recipe when
-    /// `self.sensor == SensorKind::Ahi` and `name` is an AHI band code (`B01`..`B16`) or mapped alias.
-    pub fn resolve(&self, name: &str) -> Result<CompositeRecipe> {
-        if let Some(recipe) = self.composites.get(name) {
-            return Ok(recipe.clone());
-        }
-        if self.sensor == SensorKind::Ahi {
-            let trimmed = name.trim();
-            if trimmed.starts_with('B') || trimmed.starts_with('b') {
-                if let Ok(band) = BandId::from_str(trimmed) {
-                    return Ok(CompositeRecipe::for_band(band));
-                }
-            }
-            for (alias, mapped) in &self.band_aliases {
-                if alias.eq_ignore_ascii_case(trimmed) {
-                    if let Ok(band) = BandId::from_str(mapped.as_str()) {
-                        return Ok(CompositeRecipe::for_band(band));
-                    }
-                }
-            }
-        }
-        Err(ComposatError::CompositeNotFound(name.to_string()))
-    }
-
     #[inline]
     pub fn enhancement(&self, name: &str) -> Option<&NamedEnhancement> {
         self.enhancements.get(name)
@@ -2201,9 +2122,6 @@ impl RecipeRegistry {
     /// native band code, or mapped standard spectral band alias.
     pub fn required_bands_for(&self, name: &str) -> Result<Vec<BandKey>> {
         if let Some(recipe) = self.composites.get(name) {
-            return Ok(recipe.required_bands());
-        }
-        if let Ok(recipe) = self.resolve(name) {
             return Ok(recipe.required_bands());
         }
         let trimmed = name.trim();

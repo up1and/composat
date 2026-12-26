@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::band::{BandId, BandKey, BandMeta, SensorKind};
+use crate::band::{BandKey, BandMeta, SensorKind};
 use crate::error::{Result, ComposatError};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
+use crate::reader::hsd::band::BandId;
 use crate::reader::hsd::header::{is_bzip2_file, read_hsd_header_from_path, HsdHeader};
 use crate::reader::hsd::source::HsdBandSource;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};

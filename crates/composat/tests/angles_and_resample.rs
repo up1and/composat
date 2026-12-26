@@ -16,7 +16,7 @@ use composat::resample::{
     detect_strategy, BandResampler, ResampleScratch, ResampleStrategy, TileCoordMap, TileRect,
 };
 use composat::store::BandStore;
-use composat::{AreaDefinition, BandId, BandKey, BandStoreMode, CalibMode, ResampleMethod};
+use composat::{AreaDefinition, BandKey, BandStoreMode, CalibMode, ResampleMethod};
 use tempfile::TempDir;
 
 fn push_ascii(buf: &mut Vec<u8>, s: &str, len: usize) {
@@ -316,8 +316,8 @@ fn test_native_multires_resample_parity_and_nan_safety() {
     let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
     let store = BandStore::new(ds, BandStoreMode::Auto);
 
-    let b05 = BandKey::from(BandId::B05);
-    let b01 = BandKey::from(BandId::B01);
+    let b05 = BandKey::new("B05");
+    let b01 = BandKey::new("B01");
     let coarse = BandResampler::new(&store, &b05, CalibMode::Nominal).unwrap();
     let fine = BandResampler::new(&store, &b01, CalibMode::Nominal).unwrap();
 
@@ -444,8 +444,8 @@ fn test_cross_projection_resample_4326_and_lcc_minimal_io() {
 
     let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
     let store = BandStore::new(ds, BandStoreMode::Auto);
-    let b01 = BandKey::from(BandId::B01);
-    let b02 = BandKey::from(BandId::B02);
+    let b01 = BandKey::new("B01");
+    let b02 = BandKey::new("B02");
     let r1 = BandResampler::new(&store, &b01, CalibMode::Nominal).unwrap();
     let r2 = BandResampler::new(&store, &b02, CalibMode::Nominal).unwrap();
 

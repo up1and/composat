@@ -14,8 +14,8 @@ use composat::reader::hsd::header::{
 };
 use composat::recipe::CompositeKind;
 use composat::{
-    BandId, BandKey, ComposatError, Compression, PixelFormat, RayleighMode, RecipeRegistry,
-    RenderOptions, Scene, SensorKind, TiffLayout,
+    BandKey, ComposatError, Compression, PixelFormat, RayleighMode, RecipeRegistry, RenderOptions,
+    Scene, SensorKind, TiffLayout,
 };
 use tempfile::TempDir;
 use tiff::decoder::{Decoder, DecodingResult};
@@ -275,9 +275,9 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     let tau_r = analytic_rayleigh_optical_depth(0.6391);
     assert!(tau_b > tau_g && tau_g > tau_r && tau_r > 0.0);
 
-    let b01 = BandKey::from(BandId::B01);
-    let b02 = BandKey::from(BandId::B02);
-    let b03 = BandKey::from(BandId::B03);
+    let b01 = BandKey::new("B01");
+    let b02 = BandKey::new("B02");
+    let b03 = BandKey::new("B03");
 
     // Missing LUT must fail cleanly in LutRequired mode with actionable instructions.
     let empty_dir = TempDir::new().unwrap();
@@ -639,13 +639,13 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
     let b15 = [283.0f32, 283.0, 200.0, f32::NAN];
 
     let mut map = BandTileMap::new();
-    map.insert(BandKey::from(BandId::B01), &b01);
-    map.insert(BandKey::from(BandId::B02), &b02);
-    map.insert(BandKey::from(BandId::B03), &b03);
-    map.insert(BandKey::from(BandId::B04), &b04);
-    map.insert(BandKey::from(BandId::B07), &b07);
-    map.insert(BandKey::from(BandId::B13), &b13);
-    map.insert(BandKey::from(BandId::B15), &b15);
+    map.insert(BandKey::new("B01"), &b01);
+    map.insert(BandKey::new("B02"), &b02);
+    map.insert(BandKey::new("B03"), &b03);
+    map.insert(BandKey::new("B04"), &b04);
+    map.insert(BandKey::new("B07"), &b07);
+    map.insert(BandKey::new("B13"), &b13);
+    map.insert(BandKey::new("B15"), &b15);
 
     let angles = TileAngles {
         width: 4,
@@ -656,9 +656,9 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
         latitude: vec![20.0, 20.0, 20.0, f32::NAN],
     };
 
-    let b01_k = BandKey::from(BandId::B01);
-    let b02_k = BandKey::from(BandId::B02);
-    let b03_k = BandKey::from(BandId::B03);
+    let b01_k = BandKey::new("B01");
+    let b02_k = BandKey::new("B02");
+    let b03_k = BandKey::new("B03");
     let ray = RayleighBandSet::load_for_bands(
         SensorKind::Ahi,
         &[b01_k.clone(), b02_k.clone(), b03_k.clone()],
@@ -757,7 +757,10 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
     let b06 = [250u16; 16];
     write_synth_vnir_bz2(tmp.path(), "B06.DAT.bz2", 6, 2.257, 4, 4, 20_466_275, 2.5, &b06);
     let ds = HsdDataset::from_dir(tmp.path()).unwrap();
-    let hdr = ds.band(BandId::B06).unwrap().first_header();
+    let hdr = ds
+        .band(composat::reader::hsd::BandId::B06)
+        .unwrap()
+        .first_header();
     let cal_phys = Calibrator::from_header(hdr, CalibMode::Nominal).unwrap();
     let cal_rad =
         Calibrator::from_header_with_target(hdr, CalibMode::Nominal, CalibrationTarget::Radiance)

@@ -1,6 +1,7 @@
-use crate::band::{BandId, BandKey, PhysicalQuantity};
+use crate::band::{BandKey, PhysicalQuantity};
 pub use crate::band::{CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::{Result, ComposatError};
+use crate::reader::hsd::band::BandId;
 use crate::reader::hsd::header::{BandCalibrationHeader, CalibrationInfo, HsdHeader};
 
 /// Radiometric calibrator converting raw `u16` counts into physical units.

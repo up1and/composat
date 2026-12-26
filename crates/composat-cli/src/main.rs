@@ -926,7 +926,7 @@ fn cmd_list_composites(
         let req = comp.required_bands();
         let bands: Vec<&str> = req.iter().map(BandKey::as_str).collect();
         let res_str = comp
-            .default_native_resolution_m()
+            .native_resolution_m
             .map(|r| r.to_string())
             .unwrap_or_else(|| "auto".to_string());
         println!(

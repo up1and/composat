@@ -24,7 +24,7 @@ pub mod scheduler;
 pub mod store;
 pub mod writer;
 
-pub use band::{BandId, BandKey, BandMeta, CalibMode, SensorKind};
+pub use band::{BandKey, BandMeta, CalibMode, SensorKind};
 pub use enhancer::PixelFormat;
 pub use error::{ComposatError, Result};
 pub use geo::{AreaDefinition, CrsDescriptor};
