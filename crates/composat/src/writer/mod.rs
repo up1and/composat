@@ -1,3 +1,4 @@
+pub(crate) mod atomic;
 pub mod cog;
 pub mod geokeys;
 pub mod geotiff_encoder;

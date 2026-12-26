@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -9,6 +8,7 @@ use weezl::BitOrder;
 
 use crate::enhancer::PixelFormat;
 use crate::error::{ComposatError, Result};
+use crate::writer::atomic::AtomicFile;
 use crate::writer::geokeys::GeoTiffMetadata;
 use crate::writer::tiff_ifd::{
     build_ifd_entries, ifd_alignment, inline_value_limit, patch_first_ifd_offset, resolve_bigtiff,
@@ -117,7 +117,7 @@ impl FromStr for BigTiffMode {
 
 /// Low-level streaming Classic TIFF / BigTIFF encoder isolated from the rest of `composat`.
 pub(crate) struct GeoTiffEncoder {
-    writer: BufWriter<File>,
+    writer: AtomicFile,
     width: usize,
     height: usize,
     layout: TiffLayout,
@@ -177,13 +177,7 @@ impl GeoTiffEncoder {
 
         let bigtiff = resolve_bigtiff(width, height, format, bigtiff_mode, bigtiff_threshold_bytes);
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let file = File::create(path)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut writer = AtomicFile::create(path)?;
 
         // Write header with placeholder IFD offset (patched in `finish`).
         let mut write_pos = 0u64;
@@ -342,6 +336,7 @@ impl GeoTiffEncoder {
             self.bigtiff,
         )?;
         patch_first_ifd_offset(&mut self.writer, ifd_offset, self.bigtiff)?;
+        self.writer.persist()?;
 
         Ok(())
     }

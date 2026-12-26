@@ -2132,3 +2132,81 @@ fn test_auto_store_mode_forwards_cache_dir_and_lru_budget() {
     assert_eq!(scene.store_stats().segments_decompressed, 1);
     assert_eq!(rep2.store_stats.lru_hits, 0, "expected lru_budget_bytes=0 to disable LRU hits");
 }
+
+fn list_composat_tmp_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".composat_") && name.ends_with(".tmp"))
+        .collect()
+}
+
+#[test]
+fn test_atomic_output_cleanup_and_overwrite() {
+    let dir = TempDir::new().unwrap();
+    let area = AreaDefinition::from_lonlat_bbox(
+        "atomic_test",
+        "EPSG:4326",
+        [100.0, 20.0, 101.0, 21.0],
+        16,
+        16,
+    )
+    .unwrap();
+    let opts = GeoTiffOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 16,
+            tile_height: 16,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Gray8 { nodata: 0 },
+        ..GeoTiffOptions::default()
+    };
+
+    // 1. Dropping an unfinished GeoTiffWriter leaves neither target nor temp file in nested dir.
+    let nested_dir = dir.path().join("nested").join("out");
+    let new_path = nested_dir.join("unfinished.tif");
+    {
+        let mut w = GeoTiffWriter::create(&new_path, &area, opts).unwrap();
+        let tile = vec![7u8; 16 * 16];
+        w.write_tile(0, 0, 16, 16, &tile).unwrap();
+    }
+    assert!(!new_path.exists());
+    assert!(list_composat_tmp_files(&nested_dir).is_empty());
+
+    // 2. Dropping an unfinished GeoTiffWriter preserves an existing target file.
+    let existing_path = dir.path().join("existing.tif");
+    let sentinel = b"original-contents";
+    std::fs::write(&existing_path, sentinel).unwrap();
+    {
+        let _w = GeoTiffWriter::create(&existing_path, &area, opts).unwrap();
+    }
+    assert_eq!(std::fs::read(&existing_path).unwrap(), sentinel);
+    assert!(list_composat_tmp_files(dir.path()).is_empty());
+
+    // 3. Failing CogWriter::finish_owned preserves existing target file and leaves no temp file.
+    let cog_opts = CogOptions {
+        tile_width: 16,
+        tile_height: 16,
+        compression: Compression::Deflate,
+        format: PixelFormat::Gray8 { nodata: 0 },
+        ..CogOptions::default()
+    };
+    let cog = CogWriter::create(&existing_path, &area, cog_opts).unwrap();
+    assert!(cog.finish_owned().is_err());
+    assert_eq!(std::fs::read(&existing_path).unwrap(), sentinel);
+    assert!(list_composat_tmp_files(dir.path()).is_empty());
+
+    // 4. Finished GeoTiffWriter atomically replaces existing file with a valid TIFF.
+    let mut w = GeoTiffWriter::create(&existing_path, &area, opts).unwrap();
+    let tile = vec![123u8; 16 * 16];
+    w.write_tile(0, 0, 16, 16, &tile).unwrap();
+    w.finish_owned().unwrap();
+    assert!(list_composat_tmp_files(dir.path()).is_empty());
+    let mut decoder = Decoder::new(File::open(&existing_path).unwrap()).unwrap();
+    assert_eq!(decoder.dimensions().unwrap(), (16, 16));
+    match decoder.read_image().unwrap() {
+        DecodingResult::U8(px) => assert_eq!(px, tile),
+        other => panic!("unexpected decoded result: {other:?}"),
+    }
+}

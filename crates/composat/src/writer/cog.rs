@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::enhancer::PixelFormat;
 use crate::error::{ComposatError, Result};
 use crate::geo::AreaDefinition;
+use crate::writer::atomic::AtomicFile;
 use crate::writer::geokeys::{build_geotiff_metadata, GeoTiffMetadata};
 use crate::writer::geotiff_encoder::{
     encode_tiled_block, BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
@@ -289,13 +290,7 @@ impl CogWriter {
 
         self.bigtiff_flag.store(bigtiff, Ordering::Relaxed);
 
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let file = File::create(&self.path)?;
-        let mut out = BufWriter::with_capacity(256 * 1024, file);
+        let mut out = AtomicFile::create(&self.path)?;
         let mut write_pos = 0u64;
 
         // 1. TIFF / BigTIFF header
@@ -362,8 +357,8 @@ impl CogWriter {
             }
         }
 
-        out.flush()?;
         debug_assert_eq!(write_pos, plan.total_size);
+        out.persist()?;
         Ok(())
     }
 

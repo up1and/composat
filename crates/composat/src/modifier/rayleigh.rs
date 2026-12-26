@@ -316,14 +316,7 @@ impl RayleighLut {
     }
 
     pub fn write_to_file(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        fs::write(path, self.to_bytes())?;
-        Ok(())
+        crate::writer::atomic::AtomicFile::write_bytes(path, &self.to_bytes())
     }
 
     /// Trilinearly interpolate Rayleigh path reflectance (%) at the given viewing geometry.
