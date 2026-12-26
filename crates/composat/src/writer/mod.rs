@@ -1,6 +1,7 @@
 pub mod cog;
 pub mod geokeys;
 pub mod geotiff_encoder;
+pub(crate) mod tiff_ifd;
 
 use std::path::Path;
 

@@ -8,19 +8,16 @@ use std::sync::Arc;
 use crate::enhancer::PixelFormat;
 use crate::error::{ComposatError, Result};
 use crate::geo::AreaDefinition;
-use crate::writer::geokeys::{
-    build_geotiff_metadata, GeoTiffMetadata, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS,
-    TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
-};
+use crate::writer::geokeys::{build_geotiff_metadata, GeoTiffMetadata};
 use crate::writer::geotiff_encoder::{
-    encode_tiled_block, BigTiffMode, Compression, IfdEntry, TiffLayout,
-    BIGTIFF_AUTO_THRESHOLD_BYTES,
+    encode_tiled_block, BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
+};
+use crate::writer::tiff_ifd::{
+    align_up, build_ifd_entries, header_size, ifd_alignment, ifd_table_size, inline_value_limit,
+    resolve_bigtiff, write_ifd_table, write_padding_to, write_tiff_header, IfdEntry, IfdParams,
+    TAG_TILE_BYTE_COUNTS, TAG_TILE_OFFSETS,
 };
 use crate::writer::{GeoTiffOptions, ImageWriter};
-
-const TAG_NEW_SUBFILE_TYPE: u16 = 254;
-const TAG_TILE_OFFSETS: u16 = 324;
-const TAG_TILE_BYTE_COUNTS: u16 = 325;
 
 /// GDAL Ghost Header body (77 bytes; trailing space aligns full ghost header to 120 bytes).
 const GDAL_GHOST_BODY: &[u8] =
@@ -200,15 +197,13 @@ impl CogWriter {
             tempfile::tempfile()?
         };
 
-        let bpp = options.format.bytes_per_pixel() as u64;
-        let est_uncompressed = (width as u64)
-            .saturating_mul(height as u64)
-            .saturating_mul(bpp);
-        let bigtiff = match options.bigtiff {
-            BigTiffMode::Always => true,
-            BigTiffMode::Never => false,
-            BigTiffMode::Auto => est_uncompressed >= options.bigtiff_threshold_bytes,
-        };
+        let bigtiff = resolve_bigtiff(
+            width,
+            height,
+            options.format,
+            options.bigtiff,
+            options.bigtiff_threshold_bytes,
+        );
 
         Ok(Self {
             path: path.as_ref().to_path_buf(),
@@ -304,19 +299,7 @@ impl CogWriter {
         let mut write_pos = 0u64;
 
         // 1. TIFF / BigTIFF header
-        if bigtiff {
-            out.write_all(b"II")?;
-            out.write_all(&43u16.to_le_bytes())?;
-            out.write_all(&8u16.to_le_bytes())?;
-            out.write_all(&0u16.to_le_bytes())?;
-            out.write_all(&plan.ifd_offsets[0].to_le_bytes())?;
-            write_pos += 16;
-        } else {
-            out.write_all(b"II")?;
-            out.write_all(&42u16.to_le_bytes())?;
-            out.write_all(&(plan.ifd_offsets[0] as u32).to_le_bytes())?;
-            write_pos += 8;
-        }
+        write_tiff_header(&mut out, &mut write_pos, plan.ifd_offsets[0], bigtiff)?;
 
         // 2. Optional GDAL ghost header
         if !ghost_header.is_empty() {
@@ -324,8 +307,8 @@ impl CogWriter {
             write_pos += ghost_header.len() as u64;
         }
 
-        let inline_limit = if bigtiff { 8usize } else { 4usize };
-        let ifd_align = if bigtiff { 8u64 } else { 4u64 };
+        let inline_limit = inline_value_limit(bigtiff);
+        let ifd_align = ifd_alignment(bigtiff);
 
         // 3. Section 1: IFD tables + non-tile out-of-line tag payloads
         for (i, ifd) in plan.ifds.iter().enumerate() {
@@ -521,27 +504,6 @@ fn is_tile_array_tag(tag: u16) -> bool {
     tag == TAG_TILE_OFFSETS || tag == TAG_TILE_BYTE_COUNTS
 }
 
-#[inline]
-fn align_up(pos: u64, align: u64) -> u64 {
-    let rem = pos % align;
-    if rem == 0 {
-        pos
-    } else {
-        pos + (align - rem)
-    }
-}
-
-fn write_padding_to<W: Write>(out: &mut W, write_pos: &mut u64, align: u64) -> Result<()> {
-    let target = align_up(*write_pos, align);
-    if target > *write_pos {
-        let pad = (target - *write_pos) as usize;
-        let zeros = [0u8; 8];
-        out.write_all(&zeros[..pad])?;
-        *write_pos = target;
-    }
-    Ok(())
-}
-
 struct PlannedIfd {
     entries: Vec<IfdEntry>,
     value_offsets: Vec<u64>,
@@ -559,97 +521,6 @@ enum LayoutError {
     Other(ComposatError),
 }
 
-fn build_ifd_entries(
-    level: &PyramidLevel,
-    is_main: bool,
-    options: &CogOptions,
-    metadata: &GeoTiffMetadata,
-    tile_offsets: &[u64],
-    tile_counts: &[u64],
-    bigtiff: bool,
-) -> Result<Vec<IfdEntry>> {
-    let spp = options.format.samples_per_pixel() as u16;
-    let bits = vec![options.format.bits_per_sample(); spp as usize];
-    let sample_fmt = if matches!(options.format, PixelFormat::Float32) {
-        3u16
-    } else {
-        1u16
-    };
-    let sample_formats = vec![sample_fmt; spp as usize];
-    let photometric = if options.format.is_single_band() {
-        1u16 // MinIsBlack
-    } else {
-        2u16 // RGB
-    };
-
-    let mut entries = Vec::with_capacity(if is_main { 24 } else { 16 });
-    if !is_main {
-        entries.push(IfdEntry::long(TAG_NEW_SUBFILE_TYPE, 1)); // Reduced-resolution image
-    }
-    entries.push(IfdEntry::long(256, level.width as u32));
-    entries.push(IfdEntry::long(257, level.height as u32));
-    entries.push(IfdEntry::shorts(258, &bits));
-    entries.push(IfdEntry::short(259, options.compression.tiff_tag_value()));
-    entries.push(IfdEntry::short(262, photometric));
-    entries.push(IfdEntry::short(277, spp));
-    entries.push(IfdEntry::short(284, 1)); // Chunky
-    entries.push(IfdEntry::short(
-        317,
-        options.compression.predictor_tag_value_for(options.format),
-    ));
-    entries.push(IfdEntry::long(322, options.tile_width as u32));
-    entries.push(IfdEntry::long(323, options.tile_height as u32));
-    entries.push(IfdEntry::offsets_or_counts(
-        TAG_TILE_OFFSETS,
-        tile_offsets,
-        bigtiff,
-    )?);
-    entries.push(IfdEntry::offsets_or_counts(
-        TAG_TILE_BYTE_COUNTS,
-        tile_counts,
-        bigtiff,
-    )?);
-    if matches!(options.format, PixelFormat::Rgba8) {
-        entries.push(IfdEntry::short(338, 2)); // EXTRASAMPLE_UNASSALPHA
-    }
-    entries.push(IfdEntry::shorts(339, &sample_formats));
-
-    if is_main {
-        entries.push(IfdEntry::doubles(
-            TAG_MODEL_PIXEL_SCALE,
-            &metadata.pixel_scale,
-        ));
-        entries.push(IfdEntry::doubles(TAG_MODEL_TIEPOINT, &metadata.tiepoint));
-        entries.push(IfdEntry::shorts(
-            TAG_GEO_KEY_DIRECTORY,
-            &metadata.geo_key_directory,
-        ));
-        if !metadata.geo_double_params.is_empty() {
-            entries.push(IfdEntry::doubles(
-                TAG_GEO_DOUBLE_PARAMS,
-                &metadata.geo_double_params,
-            ));
-        }
-        if let Some(ref ascii) = metadata.geo_ascii_params {
-            entries.push(IfdEntry::ascii(TAG_GEO_ASCII_PARAMS, ascii.clone()));
-        }
-        match options.format {
-            PixelFormat::Rgb8 { nodata } | PixelFormat::Gray8 { nodata } => {
-                let mut s = nodata.to_string().into_bytes();
-                s.push(0);
-                entries.push(IfdEntry::ascii(TAG_GDAL_NODATA, s));
-            }
-            PixelFormat::Float32 => {
-                entries.push(IfdEntry::ascii(TAG_GDAL_NODATA, b"nan\0".to_vec()));
-            }
-            PixelFormat::Rgba8 => {}
-        }
-    }
-
-    entries.sort_by_key(|e| e.tag);
-    Ok(entries)
-}
-
 fn plan_cog_layout(
     levels: &[PyramidLevel],
     options: &CogOptions,
@@ -657,9 +528,13 @@ fn plan_cog_layout(
     ghost_len: u64,
     bigtiff: bool,
 ) -> std::result::Result<CogLayoutPlan, LayoutError> {
-    let header_len = if bigtiff { 16u64 } else { 8u64 };
-    let inline_limit = if bigtiff { 8usize } else { 4usize };
-    let ifd_align = if bigtiff { 8u64 } else { 4u64 };
+    let header_len = header_size(bigtiff);
+    let inline_limit = inline_value_limit(bigtiff);
+    let ifd_align = ifd_alignment(bigtiff);
+    let layout = TiffLayout::Tiled {
+        tile_width: options.tile_width,
+        tile_height: options.tile_height,
+    };
 
     let mut ifds = Vec::with_capacity(levels.len());
     for (i, lvl) in levels.iter().enumerate() {
@@ -669,15 +544,18 @@ fn plan_cog_layout(
             .map(|e| e.expect("verified complete").len)
             .collect();
         let placeholder_offsets = vec![0u64; tile_counts.len()];
-        let entries = build_ifd_entries(
-            lvl,
-            i == 0,
-            options,
-            metadata,
-            &placeholder_offsets,
-            &tile_counts,
+        let entries = build_ifd_entries(&IfdParams {
+            width: lvl.width,
+            height: lvl.height,
+            layout,
+            compression: options.compression,
+            format: options.format,
+            block_offsets: &placeholder_offsets,
+            block_counts: &tile_counts,
             bigtiff,
-        )
+            new_subfile_type: if i == 0 { None } else { Some(1) },
+            geotiff: if i == 0 { Some(metadata) } else { None },
+        })
         .map_err(LayoutError::Other)?;
         let value_offsets = vec![0u64; entries.len()];
         ifds.push(PlannedIfd {
@@ -693,12 +571,7 @@ fn plan_cog_layout(
     for ifd in &mut ifds {
         pos = align_up(pos, ifd_align);
         ifd_offsets.push(pos);
-        let table_size = if bigtiff {
-            8 + 20 * (ifd.entries.len() as u64) + 8
-        } else {
-            2 + 12 * (ifd.entries.len() as u64) + 4
-        };
-        pos += table_size;
+        pos += ifd_table_size(ifd.entries.len(), bigtiff);
         for (j, entry) in ifd.entries.iter().enumerate() {
             if !is_tile_array_tag(entry.tag) && entry.data.len() > inline_limit {
                 pos = align_up(pos, 2);
@@ -756,57 +629,6 @@ fn plan_cog_layout(
         tile_offsets,
         total_size: pos,
     })
-}
-
-fn write_ifd_table<W: Write>(
-    out: &mut W,
-    write_pos: &mut u64,
-    entries: &[IfdEntry],
-    value_offsets: &[u64],
-    next_ifd: u64,
-    bigtiff: bool,
-) -> Result<()> {
-    if bigtiff {
-        out.write_all(&(entries.len() as u64).to_le_bytes())?;
-        *write_pos += 8;
-        for (entry, &val_off) in entries.iter().zip(value_offsets.iter()) {
-            out.write_all(&entry.tag.to_le_bytes())?;
-            out.write_all(&entry.field_type.to_le_bytes())?;
-            out.write_all(&entry.count.to_le_bytes())?;
-            if entry.data.len() <= 8 {
-                let mut inline = [0u8; 8];
-                inline[..entry.data.len()].copy_from_slice(&entry.data);
-                out.write_all(&inline)?;
-            } else {
-                out.write_all(&val_off.to_le_bytes())?;
-            }
-            *write_pos += 20;
-        }
-        out.write_all(&next_ifd.to_le_bytes())?;
-        *write_pos += 8;
-    } else {
-        out.write_all(&(entries.len() as u16).to_le_bytes())?;
-        *write_pos += 2;
-        for (entry, &val_off) in entries.iter().zip(value_offsets.iter()) {
-            let count_u32 = u32::try_from(entry.count).map_err(|_| {
-                ComposatError::Writer(format!("tag {} count exceeds u32", entry.tag))
-            })?;
-            out.write_all(&entry.tag.to_le_bytes())?;
-            out.write_all(&entry.field_type.to_le_bytes())?;
-            out.write_all(&count_u32.to_le_bytes())?;
-            if entry.data.len() <= 4 {
-                let mut inline = [0u8; 4];
-                inline[..entry.data.len()].copy_from_slice(&entry.data);
-                out.write_all(&inline)?;
-            } else {
-                out.write_all(&(val_off as u32).to_le_bytes())?;
-            }
-            *write_pos += 12;
-        }
-        out.write_all(&(next_ifd as u32).to_le_bytes())?;
-        *write_pos += 4;
-    }
-    Ok(())
 }
 
 /// Exact 2×2 box-filter downsampler handling odd edge pixels (2×1, 1×2, 1×1).
