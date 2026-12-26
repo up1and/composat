@@ -1,4 +1,4 @@
-/target/
+target/
 /data/
 luts/
 __pycache__/
@@ -7,3 +7,9 @@ __pycache__/
 *.png
 .DS_Store
 Thumbs.db
+.venv/
+.pytest_cache/
+*.whl
+crates/composat-py/Cargo.lock
+crates/composat-py/python/composat/*.so
+crates/composat-py/python/composat/*.pyd

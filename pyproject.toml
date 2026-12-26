@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "composat"
+version = "0.1.0"
+description = "Pure-Rust, low-memory geostationary satellite imagery processor (Himawari AHI, GOES ABI, Meteosat FCI)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+
+[tool.maturin]
+manifest-path = "crates/composat-py/Cargo.toml"
+python-source = "crates/composat-py/python"
+module-name = "composat._composat"
+features = ["pyo3/extension-module"]

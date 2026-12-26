@@ -1,0 +1,223 @@
+import bz2
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+import composat
+
+BLOCK1_LEN = 282
+BLOCK2_LEN = 50
+BLOCK3_LEN = 127
+BLOCK4_LEN = 139
+BLOCK5_LEN = 147
+BLOCK6_LEN = 259
+BLOCK7_LEN = 47
+
+
+def _ascii(text: str, length: int) -> bytes:
+    raw = text.encode("ascii")[:length]
+    return raw.ljust(length, b" ")
+
+
+def _write_synth_ir_bz2(
+    path: Path,
+    band_number: int = 13,
+    wavelength_um: float = 10.407,
+    width: int = 32,
+    height: int = 32,
+) -> None:
+    pixels = [1000] * (width * height)
+    total_header_len = (
+        BLOCK1_LEN
+        + BLOCK2_LEN
+        + BLOCK3_LEN
+        + BLOCK4_LEN
+        + BLOCK5_LEN
+        + BLOCK6_LEN
+        + BLOCK7_LEN
+    )
+    total_data_len = len(pixels) * 2
+    buf = bytearray()
+
+    # Block #1 (282 bytes)
+    buf += struct.pack("<BHHB", 1, BLOCK1_LEN, 11, 0)
+    buf += _ascii("Himawari-9", 16)
+    buf += _ascii("MSC", 16)
+    buf += _ascii("FLDK", 4)
+    buf += _ascii("  ", 2)
+    buf += struct.pack("<HdddII", 220, 61399.097, 61399.098, 61399.099, total_header_len, total_data_len)
+    buf += b"\x00" * 4
+    buf += _ascii("1.3", 32)
+    buf += _ascii(path.name, 128)
+    buf += b"\x00" * 40
+
+    # Block #2 (50 bytes)
+    buf += struct.pack("<BHHHHB", 2, BLOCK2_LEN, 16, width, height, 0)
+    buf += b"\x00" * 40
+
+    # Block #3 (127 bytes)
+    buf += struct.pack(
+        "<BHdIIffdddddddHH",
+        3,
+        BLOCK3_LEN,
+        140.7,
+        20_466_275,
+        20_466_275,
+        width / 2.0 + 0.5,
+        height / 2.0 + 0.5,
+        42164.0,
+        6378.137,
+        6356.7523,
+        0.00669438444,
+        0.993305616,
+        1.006739501,
+        1737122264.0,
+        1,
+        4,
+    )
+    buf += b"\x00" * 40
+
+    # Block #4 (139 bytes)
+    buf += struct.pack("<BH", 4, BLOCK4_LEN)
+    buf += struct.pack("<dddddddddddd", 61399.0975, 140.7, 0.0, 42164.0, 140.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    buf += b"\x00" * 40
+
+    # Block #5 (147 bytes, IR constants)
+    buf += struct.pack(
+        "<BHHdHHHddddddddddd",
+        5,
+        BLOCK5_LEN,
+        band_number,
+        wavelength_um,
+        12,
+        65535,
+        65534,
+        0.0,  # gain
+        7.0,  # offset (radiance)
+        0.0,  # c0
+        1.0,  # c1
+        0.0,  # c2
+        0.0,
+        0.0,
+        0.0,
+        299_792_458.0,
+        6.626_070_15e-34,
+        1.380_649e-23,
+    )
+    buf += b"\x00" * 40
+
+    # Block #6 (259 bytes)
+    buf += struct.pack("<BH", 6, BLOCK6_LEN)
+    buf += b"\x00" * (BLOCK6_LEN - 3)
+
+    # Block #7 (47 bytes)
+    buf += struct.pack("<BHBBH", 7, BLOCK7_LEN, 1, 1, 1)
+    buf += b"\x00" * 40
+
+    # Pixel payload (uint16 LE)
+    buf += struct.pack(f"<{len(pixels)}H", *pixels)
+
+    path.write_bytes(bz2.compress(bytes(buf)))
+
+
+class ComposatBindingTest(unittest.TestCase):
+    def test_ahi_segments_for_bbox(self) -> None:
+        self.assertEqual(composat.ahi_segments_for_bbox([75.0, 0.0, 160.0, 55.0]), [1, 2, 3, 4, 5])
+        with self.assertRaises(composat.ComposatError):
+            composat.ahi_segments_for_bbox([160.0, 0.0, 75.0, 55.0])
+
+    def test_required_bands(self) -> None:
+        single = composat.required_bands("dust", sensor="ahi")
+        self.assertIn("B13", single)
+        self.assertIn("B15", single)
+
+        multi = composat.required_bands(["dust", "dust", "B13"], sensor="ahi")
+        self.assertEqual(len(multi), len(set(multi)))
+        self.assertEqual(multi, single)
+
+        abi = composat.required_bands("dust", sensor="abi")
+        self.assertIn("C13", abi)
+        fci = composat.required_bands("dust", sensor="fci")
+        self.assertIn("ir_105", fci)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe_path = Path(tmp) / "custom.toml"
+            recipe_path.write_text(
+                '[composites.custom_ir]\ntype = "rgb_diff"\n'
+                'red = { expr = "ir_105", min = 200.0, max = 300.0 }\n'
+                'green = { expr = "ir_123", min = 200.0, max = 300.0 }\n'
+                'blue = { expr = "ir_105 - ir_123", min = -4.0, max = 4.0 }\n',
+                encoding="utf-8",
+            )
+            custom = composat.required_bands("custom_ir", sensor="ahi", recipes=recipe_path)
+            self.assertEqual(custom, ["B13", "B15"])
+
+        with self.assertRaises(ValueError):
+            composat.required_bands("dust", sensor="unknown")
+
+    def test_area_and_request(self) -> None:
+        area = composat.AreaDefinition.from_lonlat_bbox("test", "EPSG:4326", [100.0, 10.0, 140.0, 40.0], 40, 30)
+        self.assertEqual(area.name, "test")
+        self.assertEqual((area.width, area.height), (40, 30))
+        self.assertEqual(area.extent, [100.0, 10.0, 140.0, 40.0])
+        self.assertAlmostEqual(area.pixel_size[0], 1.0)
+        self.assertAlmostEqual(area.pixel_size[1], 1.0)
+
+        area_res = composat.AreaDefinition.from_lonlat_bbox_resolution("res", "EPSG:4326", [100.0, 10.0, 101.0, 11.0], 11132.0)
+        self.assertEqual((area_res.width, area_res.height), (10, 10))
+
+        with self.assertRaises(composat.ComposatError):
+            composat.AreaDefinition.from_proj4("bad", "EPSG:4326", 0, 10, [0.0, 0.0, 1.0, 1.0])
+
+        req = composat.CompositeRequest("B13", "/tmp/out.tif", target_area=area, enhancement="default")
+        self.assertEqual(req.composite, "B13")
+        self.assertEqual(req.output_path, "/tmp/out.tif")
+        self.assertIsNotNone(req.target_area)
+        self.assertEqual(req.enhancement, "default")
+
+    def test_scene_open_missing_path(self) -> None:
+        with self.assertRaises(composat.ComposatError):
+            composat.Scene.open("/tmp/definitely_missing_composat_dataset")
+
+    def test_scene_hsd_render_cog_and_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hsd_path = root / "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2"
+            _write_synth_ir_bz2(hsd_path, band_number=13, wavelength_um=10.407, width=32, height=32)
+
+            scene = composat.Scene.from_hsd_files([hsd_path], store_mode="memory", memory_mb=16)
+            self.assertEqual(scene.sensor, "AHI")
+            self.assertEqual(scene.platform, "Himawari-9")
+            self.assertEqual(scene.available_bands, ["B13"])
+            self.assertIn("dust", scene.composites)
+
+            # Use a tiny EPSG:4326 area inside the synthetic disk to exercise persistent BandStore caching.
+            area = composat.AreaDefinition.from_lonlat_bbox("mini", "EPSG:4326", [139.0, -1.0, 142.0, 1.0], 16, 16)
+            out1 = root / "b13_cog.tif"
+            r1 = scene.render("B13", out1, target_area=area, format="float32", tile_size=16, cog=True)
+            self.assertTrue(out1.exists() and out1.stat().st_size > 0)
+            self.assertEqual((r1.width, r1.height), (16, 16))
+            self.assertEqual(r1.overview_count, 0)
+            self.assertGreaterEqual(r1.store_stats.segments_decompressed, 1)
+            decompressed_after_first = scene.store_stats().segments_decompressed
+
+            out2 = root / "b13_a.tif"
+            out3 = root / "b13_b.tif"
+            reports = scene.render_many(
+                [("B13", out2), composat.CompositeRequest("B13", out3, target_area=area)],
+                target_area=area,
+                format="gray8",
+                tile_size=16,
+                cog=False,
+            )
+            self.assertEqual(len(reports), 2)
+            self.assertTrue(out2.exists() and out3.exists())
+            self.assertEqual(scene.store_stats().segments_decompressed, decompressed_after_first)
+
+            scene.clear_cache()
+            self.assertEqual(scene.store_stats().segments_decompressed, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

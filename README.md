@@ -18,14 +18,16 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 ```text
 composat/
 ├── crates/
-│   ├── composat/   # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF writer
-│   └── composat-cli/    # Command-line interface (binary name: composat)
+│   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF/COG writer
+│   ├── composat-cli/   # Command-line interface (binary name: composat)
+│   └── composat-py/    # Optional PyO3 Python bindings
 ├── recipes/
 │   ├── sensors.toml      # Standard spectral band aliases & minimal per-sensor overrides
 │   ├── enhancements.toml # Shared named curve & colormap enhancement presets
 │   └── composites.toml   # Shared sensor-agnostic composite recipes (18)
-└── scripts/
-    └── pyspectral_h5_to_rlut.py  # One-time Python helper to export Rayleigh .rlut lookup tables
+├── scripts/
+│   └── pyspectral_h5_to_rlut.py  # One-time Python helper to export Rayleigh .rlut lookup tables
+└── pyproject.toml      # Maturin build configuration for Python package
 ```
 
 ## Build & Test
@@ -197,7 +199,7 @@ fn main() -> composat::Result<()> {
 
     let options = RenderOptions {
         native_resolution_m: Some(1000),
-        rayleigh_mode: RayleighMode::AnalyticFallback,
+        rayleigh_mode: RayleighMode::LutOrAnalytic,
         ..RenderOptions::default()
     };
 
@@ -215,6 +217,33 @@ fn main() -> composat::Result<()> {
     Ok(())
 }
 ```
+
+## Using from Python
+
+Build and install the extension module (requires Python >= 3.9 and [maturin](https://www.maturin.rs/)):
+
+```bash
+pip install .
+# or for local development:
+maturin develop --release
+```
+
+```python
+import composat
+
+scene = composat.Scene.open("data/hsd/HS_H09_20261225_0220_FLDK", lut_dir="./luts")
+area = composat.AreaDefinition.from_lonlat_bbox_resolution(
+    "east_asia", "EPSG:4326", [75, 0, 160, 55], 2000.0
+)
+reports = scene.render_many(
+    [("true_color", "output/true_color.tif"), ("dust", "output/dust.tif")],
+    target_area=area,
+    cog=True,
+    rayleigh="lut_or_analytic",
+)
+```
+
+For selective regional downloads (e.g. fetching only needed Himawari AHI bands and HSD segments from object storage before rendering), use `composat.required_bands(["true_color", "dust"], sensor="ahi")` and `composat.ahi_segments_for_bbox([75, 0, 160, 55])`, then pass the downloaded paths to `composat.Scene.from_hsd_files(...)`.
 
 ## License
 

@@ -4,6 +4,7 @@ members = [
     "crates/composat",
     "crates/composat-cli",
 ]
+exclude = ["crates/composat-py"]
 
 [workspace.package]
 version = "0.1.0"
