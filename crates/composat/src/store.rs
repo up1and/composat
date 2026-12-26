@@ -65,6 +65,22 @@ pub struct StoreStats {
     pub lru_misses: u64,
 }
 
+impl StoreStats {
+    /// Compute per-render counter deltas since `before`, preserving `self.bytes_in_memory`
+    /// as the current live gauge snapshot.
+    pub fn delta_since(self, before: Self) -> Self {
+        Self {
+            segments_decompressed: self
+                .segments_decompressed
+                .saturating_sub(before.segments_decompressed),
+            bytes_spilled: self.bytes_spilled.saturating_sub(before.bytes_spilled),
+            bytes_in_memory: self.bytes_in_memory,
+            lru_hits: self.lru_hits.saturating_sub(before.lru_hits),
+            lru_misses: self.lru_misses.saturating_sub(before.lru_misses),
+        }
+    }
+}
+
 /// Thread-safe atomic backing counters shared across all `BandSource` instances in a `BandStore`.
 #[derive(Default)]
 pub struct AtomicStoreStats {

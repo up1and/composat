@@ -12,6 +12,7 @@ use composat::{
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 create_exception!(_composat, ComposatError, PyRuntimeError);
 
@@ -289,6 +290,19 @@ impl From<CoreStoreStats> for StoreStats {
     }
 }
 
+fn store_stats_to_dict<'py>(
+    py: Python<'py>,
+    stats: CoreStoreStats,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("segments_decompressed", stats.segments_decompressed)?;
+    d.set_item("bytes_spilled", stats.bytes_spilled)?;
+    d.set_item("bytes_in_memory", stats.bytes_in_memory)?;
+    d.set_item("lru_hits", stats.lru_hits)?;
+    d.set_item("lru_misses", stats.lru_misses)?;
+    Ok(d)
+}
+
 #[pymethods]
 impl StoreStats {
     #[getter]
@@ -314,6 +328,10 @@ impl StoreStats {
     #[getter]
     fn lru_misses(&self) -> u64 {
         self.inner.lru_misses
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        store_stats_to_dict(py, self.inner)
     }
 
     fn __repr__(&self) -> String {
@@ -363,6 +381,11 @@ impl RenderReport {
     }
 
     #[getter]
+    fn file_bytes(&self) -> u64 {
+        self.inner.file_bytes
+    }
+
+    #[getter]
     fn is_bigtiff(&self) -> bool {
         self.inner.is_bigtiff
     }
@@ -374,32 +397,74 @@ impl RenderReport {
 
     #[getter]
     fn tiles_written(&self) -> usize {
-        self.inner.stats.tiles_written
+        self.inner.tiles_written
     }
 
     #[getter]
     fn used_native_streaming(&self) -> bool {
-        self.inner.stats.used_native_streaming
+        self.inner.used_native_streaming
     }
 
     #[getter]
     fn used_analytic_rayleigh(&self) -> bool {
-        self.inner.stats.used_analytic_rayleigh
+        self.inner.used_analytic_rayleigh
     }
 
     #[getter]
     fn sharpened(&self) -> bool {
-        self.inner.stats.sharpened
+        self.inner.sharpened
+    }
+
+    #[getter]
+    fn prepare_seconds(&self) -> f64 {
+        self.inner.timings.prepare.as_secs_f64()
+    }
+
+    #[getter]
+    fn render_seconds(&self) -> f64 {
+        self.inner.timings.render.as_secs_f64()
+    }
+
+    #[getter]
+    fn finalize_seconds(&self) -> f64 {
+        self.inner.timings.finalize.as_secs_f64()
     }
 
     #[getter]
     fn elapsed_seconds(&self) -> f64 {
-        self.inner.elapsed.as_secs_f64()
+        self.inner.timings.total.as_secs_f64()
     }
 
     #[getter]
     fn store_stats(&self) -> StoreStats {
         StoreStats::from(self.inner.store_stats)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("composite", &self.inner.composite)?;
+        d.set_item(
+            "output_path",
+            self.inner.output_path.to_string_lossy().into_owned(),
+        )?;
+        d.set_item("width", self.inner.width)?;
+        d.set_item("height", self.inner.height)?;
+        d.set_item("file_bytes", self.inner.file_bytes)?;
+        d.set_item("is_bigtiff", self.inner.is_bigtiff)?;
+        d.set_item("overview_count", self.inner.overview_count)?;
+        d.set_item("tiles_written", self.inner.tiles_written)?;
+        d.set_item("used_native_streaming", self.inner.used_native_streaming)?;
+        d.set_item("used_analytic_rayleigh", self.inner.used_analytic_rayleigh)?;
+        d.set_item("sharpened", self.inner.sharpened)?;
+        d.set_item("prepare_seconds", self.inner.timings.prepare.as_secs_f64())?;
+        d.set_item("render_seconds", self.inner.timings.render.as_secs_f64())?;
+        d.set_item(
+            "finalize_seconds",
+            self.inner.timings.finalize.as_secs_f64(),
+        )?;
+        d.set_item("elapsed_seconds", self.inner.timings.total.as_secs_f64())?;
+        d.set_item("store_stats", store_stats_to_dict(py, self.inner.store_stats)?)?;
+        Ok(d)
     }
 
     fn __repr__(&self) -> String {
@@ -410,7 +475,7 @@ impl RenderReport {
             self.inner.width,
             self.inner.height,
             self.inner.overview_count,
-            self.inner.elapsed.as_secs_f64(),
+            self.inner.timings.total.as_secs_f64(),
         )
     }
 }

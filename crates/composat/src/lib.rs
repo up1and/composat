@@ -33,7 +33,6 @@ pub use reader::hsd::ahi_segments_for_bbox;
 pub use reader::SatelliteDataset;
 pub use recipe::RecipeRegistry;
 pub use resample::ResampleMethod;
-pub use scene::{RenderOptions, RenderReport, Scene};
-pub use scheduler::RenderStats;
+pub use scene::{RenderOptions, RenderReport, RenderTimings, Scene};
 pub use store::{BandStoreMode, StoreStats};
 pub use writer::{BigTiffMode, Compression, TiffLayout};

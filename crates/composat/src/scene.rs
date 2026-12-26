@@ -16,7 +16,7 @@ use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
-use crate::scheduler::{resolve_thread_count, RenderStats, ScheduleOptions, TileScheduler};
+use crate::scheduler::{resolve_thread_count, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
@@ -69,6 +69,15 @@ impl Default for RenderOptions {
     }
 }
 
+/// Phase breakdown of wall-clock durations for a single `Scene::render` call.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderTimings {
+    pub prepare: Duration,
+    pub render: Duration,
+    pub finalize: Duration,
+    pub total: Duration,
+}
+
 /// Report returned per composite rendered by `Scene`.
 #[derive(Clone, Debug)]
 pub struct RenderReport {
@@ -76,11 +85,17 @@ pub struct RenderReport {
     pub output_path: PathBuf,
     pub width: usize,
     pub height: usize,
+    pub file_bytes: u64,
     pub is_bigtiff: bool,
     pub overview_count: usize,
-    pub stats: RenderStats,
+    pub tiles_written: usize,
+    pub used_native_streaming: bool,
+    pub used_analytic_rayleigh: bool,
+    pub sharpened: bool,
+    pub timings: RenderTimings,
+    /// Per-render `BandStore` delta (`bytes_in_memory` holds the current snapshot).
+    /// Use [`Scene::store_stats`] for cumulative lifetime totals.
     pub store_stats: StoreStats,
-    pub elapsed: Duration,
 }
 
 struct CachedThreadPool {
@@ -453,6 +468,7 @@ impl Scene {
         output_path: impl AsRef<Path>,
         options: &RenderOptions,
     ) -> Result<RenderReport> {
+        let t_total = Instant::now();
         let prepared = self.prepare_render(composite, options)?;
         let out_path = output_path.as_ref();
 
@@ -508,7 +524,6 @@ impl Scene {
             _ => None,
         };
 
-        let t0 = Instant::now();
         let gt_opts = GeoTiffOptions {
             layout: options.layout,
             compression: options.compression,
@@ -535,6 +550,8 @@ impl Scene {
                 0,
             )
         };
+        let scene_prepare = t_total.elapsed();
+        let store_before = store.stats();
         let stats = TileScheduler::render_composite(
             store.as_ref(),
             &prepared.recipe,
@@ -543,16 +560,28 @@ impl Scene {
             sched_opts,
         )?;
         let is_bigtiff = bigtiff_flag.load(Ordering::Relaxed);
+        let store_stats = store.stats().delta_since(store_before);
+        let file_bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        let timings = RenderTimings {
+            prepare: scene_prepare + stats.prepare_elapsed,
+            render: stats.render_elapsed,
+            finalize: stats.finalize_elapsed,
+            total: t_total.elapsed(),
+        };
         Ok(RenderReport {
             composite: composite.to_string(),
             output_path: out_path.to_path_buf(),
             width: prepared.target_area.width(),
             height: prepared.target_area.height(),
+            file_bytes,
             is_bigtiff,
             overview_count,
-            stats,
-            store_stats: store.stats(),
-            elapsed: t0.elapsed(),
+            tiles_written: stats.tiles_written,
+            used_native_streaming: stats.used_native_streaming,
+            used_analytic_rayleigh: stats.used_analytic_rayleigh,
+            sharpened: stats.sharpened,
+            timings,
+            store_stats,
         })
     }
 

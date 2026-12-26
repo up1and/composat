@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
@@ -84,6 +85,9 @@ pub struct RenderStats {
     pub used_native_streaming: bool,
     pub used_analytic_rayleigh: bool,
     pub sharpened: bool,
+    pub prepare_elapsed: Duration,
+    pub render_elapsed: Duration,
+    pub finalize_elapsed: Duration,
 }
 
 /// Approximate ground pixel size (meters) of `area` for deciding 500 m sharpening eligibility.
@@ -123,6 +127,7 @@ impl TileScheduler {
         mut writer: Box<dyn ImageWriter>,
         options: ScheduleOptions,
     ) -> Result<RenderStats> {
+        let t_prep = Instant::now();
         let required_bands = recipe.required_bands();
         if required_bands.is_empty() {
             return Err(ComposatError::Recipe(format!(
@@ -193,7 +198,9 @@ impl TileScheduler {
                 && matches!(store.mode(), BandStoreMode::NativeStreaming)
                 && dataset.access_pattern() == BandAccessPattern::SequentialSegments
             {
-                let stats = Self::render_native_streaming(
+                let prepare_elapsed = t_prep.elapsed();
+                let t_render = Instant::now();
+                let mut stats = Self::render_native_streaming(
                     store,
                     recipe,
                     &required_bands,
@@ -207,7 +214,13 @@ impl TileScheduler {
                     nir_wavelength_um,
                     writer.as_mut(),
                 )?;
+                let t_fin = Instant::now();
+                let render_elapsed = t_fin.saturating_duration_since(t_render);
                 writer.finish()?;
+                let finalize_elapsed = t_fin.elapsed();
+                stats.prepare_elapsed = prepare_elapsed;
+                stats.render_elapsed = render_elapsed;
+                stats.finalize_elapsed = finalize_elapsed;
                 return Ok(stats);
             }
         }
@@ -276,16 +289,22 @@ impl TileScheduler {
             }
         };
 
-        let (write_res, prod_res): (Result<usize>, Result<()>) = std::thread::scope(|s| {
-            let writer_handle = s.spawn(move || -> Result<usize> {
-                let mut written = 0usize;
-                for tile in rx.iter() {
-                    writer.write_tile(tile.tx, tile.ty, tile.w, tile.h, &tile.bytes)?;
-                    written += 1;
-                }
-                writer.finish()?;
-                Ok(written)
-            });
+        let prepare_elapsed = t_prep.elapsed();
+        let t_render = Instant::now();
+        let (write_res, prod_res): (Result<(usize, Duration, Duration)>, Result<()>) =
+            std::thread::scope(|s| {
+                let writer_handle = s.spawn(move || -> Result<(usize, Duration, Duration)> {
+                    let mut written = 0usize;
+                    for tile in rx.iter() {
+                        writer.write_tile(tile.tx, tile.ty, tile.w, tile.h, &tile.bytes)?;
+                        written += 1;
+                    }
+                    let t_fin = Instant::now();
+                    let render_elapsed = t_fin.saturating_duration_since(t_render);
+                    writer.finish()?;
+                    let finalize_elapsed = t_fin.elapsed();
+                    Ok((written, render_elapsed, finalize_elapsed))
+                });
 
             let prod_res = pool.install(|| {
                 let band_count = band_resamplers.len();
@@ -413,7 +432,7 @@ impl TileScheduler {
         });
 
         prod_res?;
-        let written = write_res?;
+        let (written, render_elapsed, finalize_elapsed) = write_res?;
         debug_assert_eq!(written, total_jobs);
 
         Ok(RenderStats {
@@ -423,6 +442,9 @@ impl TileScheduler {
             used_native_streaming: false,
             used_analytic_rayleigh,
             sharpened: enable_sharpen,
+            prepare_elapsed,
+            render_elapsed,
+            finalize_elapsed,
         })
     }
 
@@ -549,6 +571,9 @@ impl TileScheduler {
             used_native_streaming: true,
             used_analytic_rayleigh,
             sharpened: enable_sharpen,
+            prepare_elapsed: Duration::ZERO,
+            render_elapsed: Duration::ZERO,
+            finalize_elapsed: Duration::ZERO,
         })
     }
 }

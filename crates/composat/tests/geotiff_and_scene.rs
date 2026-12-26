@@ -506,9 +506,17 @@ fn test_scene_shared_bandstore_and_explicit_native_streaming() {
         .collect();
     assert_eq!(reports.len(), 3);
     // 4 unique `.DAT.bz2` segments across 3 composites sharing B13 & B15 -> decompressed ONCE each!
-    assert_eq!(reports[2].store_stats.segments_decompressed, 4);
+    assert_eq!(reports[0].store_stats.segments_decompressed, 3);
+    assert_eq!(reports[1].store_stats.segments_decompressed, 0);
+    assert_eq!(reports[2].store_stats.segments_decompressed, 1);
+    assert_eq!(scene.store_stats().segments_decompressed, 4);
 
     for rep in &reports {
+        assert_eq!(
+            rep.file_bytes,
+            std::fs::metadata(&rep.output_path).unwrap().len()
+        );
+        assert!(rep.timings.total >= rep.timings.finalize);
         let img = decode_with_tiff_crate(&rep.output_path);
         assert_eq!(img.len(), (w as usize) * (h as usize) * 4);
         // Top-left Space Mask pixel must be transparent.
@@ -540,7 +548,7 @@ fn test_scene_shared_bandstore_and_explicit_native_streaming() {
             },
         )
         .unwrap();
-    assert!(stream_rep.stats.used_native_streaming);
+    assert!(stream_rep.used_native_streaming);
     assert_eq!(stream_rep.store_stats.bytes_spilled, 0);
     let stream_img = decode_with_tiff_crate(&stream_out);
     assert_eq!(&stream_img[0..4], &[0, 0, 0, 0]);
@@ -802,7 +810,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
             },
         )
         .unwrap();
-    assert!(stream_rep.stats.used_native_streaming);
+    assert!(stream_rep.used_native_streaming);
     let mut dec = Decoder::new(File::open(&stream_out).unwrap()).unwrap();
     match dec.read_image().unwrap() {
         DecodingResult::F32(vals) => {
@@ -915,7 +923,9 @@ fn test_scene_reuses_bandstore_across_different_target_areas() {
     assert_eq!((rep_hi.width, rep_hi.height), (96, 96));
     assert_eq!((rep_lo.width, rep_lo.height), (24, 24));
     // `dust` and `ash` share B11, B13, B15 (3 unique segments), decompressed once each.
-    assert_eq!(rep_lo.store_stats.segments_decompressed, 3);
+    assert_eq!(rep_hi.store_stats.segments_decompressed, 3);
+    assert_eq!(rep_lo.store_stats.segments_decompressed, 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1157,7 +1167,7 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
             },
         )
         .unwrap();
-    assert!(!gap_report.stats.used_native_streaming);
+    assert!(!gap_report.used_native_streaming);
     let gap_rgba = decode_with_tiff_crate(&gap_out);
     let opaque_count = gap_rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
     let transparent_count = gap_rgba.chunks_exact(4).filter(|px| px[3] == 0).count();
@@ -1945,16 +1955,17 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     let strip_rep1 = scene
         .render("dust", out_dir.join("dust_strip_1.tif"), &stripped_opts)
         .unwrap();
-    assert!(!strip_rep1.stats.used_native_streaming);
+    assert!(!strip_rep1.used_native_streaming);
     assert_eq!(strip_rep1.store_stats.segments_decompressed, 3);
     assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     let strip_rep2 = scene
         .render("ash", out_dir.join("ash_strip_2.tif"), &stripped_opts)
         .unwrap();
-    assert!(!strip_rep2.stats.used_native_streaming);
-    assert_eq!(strip_rep2.store_stats.segments_decompressed, 3);
-    assert!(strip_rep2.store_stats.lru_hits > strip_rep1.store_stats.lru_hits);
+    assert!(!strip_rep2.used_native_streaming);
+    assert_eq!(strip_rep2.store_stats.segments_decompressed, 0);
+    assert!(strip_rep2.store_stats.lru_hits > 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     // 2. Subsequent tiled render() calls continue reusing the same persistent BandStore.
     let tiled_opts = RenderOptions {
@@ -1971,18 +1982,22 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     let rep1 = scene
         .render("dust", out_dir.join("dust_1.tif"), &tiled_opts)
         .unwrap();
-    assert_eq!(rep1.store_stats.segments_decompressed, 3);
+    assert_eq!(rep1.store_stats.segments_decompressed, 0);
+    assert!(rep1.store_stats.lru_hits > 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     let rep2 = scene
         .render("ash", out_dir.join("ash_2.tif"), &tiled_opts)
         .unwrap();
-    assert_eq!(rep2.store_stats.segments_decompressed, 3);
-    assert!(rep2.store_stats.lru_hits > rep1.store_stats.lru_hits);
+    assert_eq!(rep2.store_stats.segments_decompressed, 0);
+    assert!(rep2.store_stats.lru_hits > 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     let rep3 = scene
         .render("night_microphysics", out_dir.join("night_3.tif"), &tiled_opts)
         .unwrap();
-    assert_eq!(rep3.store_stats.segments_decompressed, 4);
+    assert_eq!(rep3.store_stats.segments_decompressed, 1);
+    assert_eq!(scene.store_stats().segments_decompressed, 4);
 
     // 3. clear_cache() drops the persistent BandStore and resets cumulative stats.
     scene.clear_cache();
@@ -1991,6 +2006,7 @@ fn test_scene_reuses_bandstore_across_render_calls() {
         .render("dust", out_dir.join("dust_4.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(rep4.store_stats.segments_decompressed, 3);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     // 4. with_band_store resets cached store and works with MemoryBounded.
     let scene = scene.with_band_store(composat::BandStoreMode::MemoryBounded {
@@ -2007,7 +2023,9 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     let mem_rep2 = scene
         .render("ash", out_dir.join("ash_mem2.tif"), &tiled_opts)
         .unwrap();
-    assert_eq!(mem_rep2.store_stats.segments_decompressed, 3);
+    assert_eq!(mem_rep2.store_stats.segments_decompressed, 0);
+    assert!(mem_rep2.store_stats.bytes_in_memory > 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 }
 
 #[test]
@@ -2110,6 +2128,7 @@ fn test_auto_store_mode_forwards_cache_dir_and_lru_budget() {
     assert!(cache_dir.is_dir(), "expected auto cache_dir to be created for spill files");
     assert!(rep1.store_stats.bytes_spilled > 0);
     assert_eq!(rep1.store_stats.segments_decompressed, 1);
-    assert_eq!(rep2.store_stats.segments_decompressed, 1);
+    assert_eq!(rep2.store_stats.segments_decompressed, 0);
+    assert_eq!(scene.store_stats().segments_decompressed, 1);
     assert_eq!(rep2.store_stats.lru_hits, 0, "expected lru_budget_bytes=0 to disable LRU hits");
 }

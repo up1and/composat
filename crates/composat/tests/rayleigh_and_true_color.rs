@@ -467,8 +467,8 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
         )
         .unwrap();
     assert_eq!((rep_500.width, rep_500.height), (64, 64));
-    assert!(!rep_500.stats.used_analytic_rayleigh);
-    assert!(rep_500.stats.sharpened);
+    assert!(!rep_500.used_analytic_rayleigh);
+    assert!(rep_500.sharpened);
 
     let img_500 = decode_u8_tiff(&out_500);
     let px = |x: usize, y: usize| -> &[u8] {
@@ -501,7 +501,7 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
         )
         .unwrap();
     assert_eq!((rep_1000.width, rep_1000.height), (32, 32));
-    assert!(!rep_1000.stats.sharpened);
+    assert!(!rep_1000.sharpened);
 
     // 3. Custom true_color_raw (SunZ only) works without .rlut files.
     let raw_recipe_path = tmp.path().join("tc_raw.toml");
@@ -541,8 +541,8 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
         )
         .unwrap();
     assert_eq!((rep_raw.width, rep_raw.height), (32, 32));
-    assert!(!rep_raw.stats.used_analytic_rayleigh);
-    assert!(!rep_raw.stats.sharpened);
+    assert!(!rep_raw.used_analytic_rayleigh);
+    assert!(!rep_raw.sharpened);
 }
 
 #[test]
@@ -597,7 +597,7 @@ fn test_sunz_reducer_and_natural_color_blue_sharpening() {
         )
         .unwrap();
     assert_eq!((rep.width, rep.height), (64, 64));
-    assert!(rep.stats.sharpened);
+    assert!(rep.sharpened);
 
     let img = decode_u8_tiff(&out_nat);
     let px = |x: usize, y: usize| -> &[u8] {
@@ -929,7 +929,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
 
     let out1 = out_dir.join("out1.tif");
     let rep1 = scene.render("true_color", &out1, &base_opts).unwrap();
-    assert!(!rep1.stats.used_analytic_rayleigh);
+    assert!(!rep1.used_analytic_rayleigh);
     let expected_img = decode_u8_tiff(&out1);
 
     // Overwrite all .rlut files with corrupt bytes; any subsequent disk read fails immediately.
@@ -945,7 +945,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
         scene.render("true_color", &out3, &base_opts).unwrap(),
     ];
     for rep in &batch_reports {
-        assert!(!rep.stats.used_analytic_rayleigh);
+        assert!(!rep.used_analytic_rayleigh);
         assert_eq!(decode_u8_tiff(&rep.output_path), expected_img);
     }
 
@@ -961,7 +961,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
             },
         )
         .unwrap();
-    assert!(!rep4.stats.used_analytic_rayleigh);
+    assert!(!rep4.used_analytic_rayleigh);
     assert_eq!(decode_u8_tiff(&out4), expected_img);
 
     // Switching RayleighMode bypasses LutRequired cache entries.
@@ -976,7 +976,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
             },
         )
         .unwrap();
-    assert!(rep_analytic.stats.used_analytic_rayleigh);
+    assert!(rep_analytic.used_analytic_rayleigh);
 
     // clear_cache() invalidates the Rayleigh LUT cache so the corrupt files on disk are hit.
     scene.clear_cache();

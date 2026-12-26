@@ -1,4 +1,5 @@
 import bz2
+import json
 import struct
 import tempfile
 import unittest
@@ -223,9 +224,21 @@ class ComposatBindingTest(unittest.TestCase):
             )
             self.assertTrue(out1.exists() and out1.stat().st_size > 0)
             self.assertEqual((r1.width, r1.height), (16, 16))
+            self.assertEqual(r1.file_bytes, out1.stat().st_size)
             self.assertEqual(r1.overview_count, 0)
+            self.assertGreaterEqual(r1.prepare_seconds, 0.0)
+            self.assertGreaterEqual(r1.render_seconds, 0.0)
+            self.assertGreaterEqual(r1.finalize_seconds, 0.0)
+            self.assertGreaterEqual(r1.elapsed_seconds, r1.finalize_seconds)
             self.assertGreaterEqual(r1.store_stats.segments_decompressed, 1)
             decompressed_after_first = scene.store_stats().segments_decompressed
+
+            report_dict = r1.to_dict()
+            self.assertIsInstance(report_dict["store_stats"], dict)
+            self.assertEqual(report_dict["store_stats"], r1.store_stats.to_dict())
+            self.assertEqual(report_dict["file_bytes"], r1.file_bytes)
+            self.assertEqual(report_dict["elapsed_seconds"], r1.elapsed_seconds)
+            json.dumps(report_dict)
 
             # Invalid enum values raise ValueError via core FromStr parsing.
             for kwargs in (
@@ -245,6 +258,8 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual(r2.composite, "B13")
             self.assertEqual(r3.composite, "B13")
             self.assertTrue(out2.exists() and out3.exists())
+            self.assertEqual(r2.store_stats.segments_decompressed, 0)
+            self.assertGreater(r2.store_stats.bytes_in_memory, 0)
             self.assertEqual(scene.store_stats().segments_decompressed, decompressed_after_first)
 
             scene.clear_cache()
@@ -257,7 +272,8 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertFalse(s1.used_native_streaming)
             self.assertFalse(s2.used_native_streaming)
             self.assertEqual(s1.store_stats.segments_decompressed, 1)
-            self.assertEqual(s2.store_stats.segments_decompressed, 1)
+            self.assertEqual(s2.store_stats.segments_decompressed, 0)
+            self.assertEqual(auto_scene.store_stats().segments_decompressed, 1)
 
             # Default store_mode="auto" forwards cache_dir and memory_mb to SpillBacked.
             auto_cache = root / "auto_cache"
@@ -267,7 +283,8 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertTrue(auto_cache.is_dir())
             self.assertGreater(az1.store_stats.bytes_spilled, 0)
             self.assertEqual(az1.store_stats.segments_decompressed, 1)
-            self.assertEqual(az2.store_stats.segments_decompressed, 1)
+            self.assertEqual(az2.store_stats.segments_decompressed, 0)
+            self.assertEqual(auto_zero.store_stats().segments_decompressed, 1)
             self.assertEqual(auto_zero.store_stats().lru_hits, 0)
 
             auto_cached = composat.Scene.open([hsd_path], memory_mb=16)

@@ -223,13 +223,9 @@ pub fn run(args: RenderArgs) -> CliResult {
     }
 
     let t0 = Instant::now();
-    let mut last_store_stats = None;
     for (name, out_path, opts) in &jobs {
         let r = scene.render(name, out_path, opts)?;
-        let file_bytes = std::fs::metadata(&r.output_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let rayleigh_label = if r.stats.used_analytic_rayleigh {
+        let rayleigh_label = if r.used_analytic_rayleigh {
             "analytic"
         } else if scene
             .registry()
@@ -250,23 +246,20 @@ pub fn run(args: RenderArgs) -> CliResult {
             r.is_bigtiff,
             opts.cog,
             r.overview_count,
-            r.stats.used_native_streaming,
+            r.used_native_streaming,
             rayleigh_label,
-            r.stats.sharpened,
-            (file_bytes as f64) / (1024.0 * 1024.0),
-            r.stats.tiles_written,
-            r.elapsed
-        );
-        last_store_stats = Some(r.store_stats);
-    }
-    if let Some(stats) = last_store_stats {
-        println!(
-            "Batch done ({} composite(s)) in {:.2?} | store={:?}",
-            jobs.len(),
-            t0.elapsed(),
-            stats
+            r.sharpened,
+            (r.file_bytes as f64) / (1024.0 * 1024.0),
+            r.tiles_written,
+            r.timings.total
         );
     }
+    println!(
+        "Batch done ({} composite(s)) in {:.2?} | store={:?}",
+        jobs.len(),
+        t0.elapsed(),
+        scene.store_stats()
+    );
     Ok(())
 }
 
