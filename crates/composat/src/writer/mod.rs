@@ -1,3 +1,4 @@
+pub mod cog;
 pub mod geokeys;
 pub mod geotiff_encoder;
 
@@ -6,6 +7,7 @@ use std::path::Path;
 use crate::enhancer::PixelFormat;
 use crate::error::{Result, ComposatError};
 use crate::geo::AreaDefinition;
+pub use crate::writer::cog::{compute_overview_dimensions, CogOptions, CogWriter};
 use crate::writer::geokeys::build_geotiff_metadata;
 pub use crate::writer::geokeys::{
     GeoTiffMetadata, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS,

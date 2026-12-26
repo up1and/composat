@@ -158,6 +158,9 @@ enum Commands {
         /// Override visual enhancement preset (e.g. `crefl_true_color` or `true_color=crefl_true_color,ir_105=ir_clouds_spectral`).
         #[arg(long)]
         enhancement: Option<String>,
+        /// Write Cloud Optimized GeoTIFF (2x2 overviews + IFDs-before-data layout; requires tiled layout).
+        #[arg(long, default_value_t = false)]
+        cog: bool,
         /// Optional external TOML/YAML recipe override file.
         #[arg(long)]
         recipe: Option<PathBuf>,
@@ -269,6 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resolution,
             no_sharpen,
             enhancement,
+            cog,
             recipe,
             threads,
         } => cmd_render(
@@ -294,6 +298,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resolution,
             no_sharpen,
             enhancement,
+            cog,
             recipe,
             threads,
         )?,
@@ -1041,6 +1046,7 @@ fn cmd_render(
     resolution: Option<u32>,
     no_sharpen: bool,
     enhancement: Option<String>,
+    cog: bool,
     recipe: Option<PathBuf>,
     threads: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1153,6 +1159,7 @@ fn cmd_render(
         },
         bigtiff: BigTiffMode::Auto,
         bigtiff_threshold_bytes: composat::BIGTIFF_AUTO_THRESHOLD_BYTES,
+        cog,
         resample_method: match method {
             CliResampleMethod::Nearest => ResampleMethod::Nearest,
             CliResampleMethod::Bilinear => ResampleMethod::Bilinear,
@@ -1182,12 +1189,14 @@ fn cmd_render(
             "none"
         };
         println!(
-            "Rendered {:<26} -> {} | {}x{} | bigtiff={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            "Rendered {:<26} -> {} | {}x{} | bigtiff={} | cog={} | overviews={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
             r.composite,
             r.output_path.display(),
             r.width,
             r.height,
             r.is_bigtiff,
+            options.cog,
+            r.overview_count,
             r.stats.used_native_streaming,
             rayleigh_label,
             r.stats.sharpened,

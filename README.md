@@ -115,6 +115,11 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c B07,B13 --format float32 \
   --proj EPSG:3857 --bbox 75,0,160,55 --resolution 2000 \
   --out-dir output/single_band_f32/
+
+# Export Cloud Optimized GeoTIFF (2x2 overviews + IFDs-before-data layout)
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c dust --cog --tile-size 512 --compression deflate \
+  -o output/dust_cog.tif
 ```
 
 Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <meters>` to override each composite's default finest band resolution.
@@ -143,6 +148,7 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 | `--rayleigh-fallback` | Missing `.rlut` policy: `none` (error) / `analytic` | `none` |
 | `--no-sharpen` | Disable RatioSharpenedRGB sharpening for `true_color` | `false` |
 | `--enhancement` | Override visual enhancement preset (`preset` or `comp=preset,...`) | recipe default |
+| `--cog` | Write Cloud Optimized GeoTIFF (2×2 overviews + IFDs-before-data layout; requires tiled layout) | `false` |
 | `--memory-limit` | `MemoryBounded` cache budget (e.g. `512`, `512M`, `1G`) | auto |
 | `--cache-dir` | Directory for temporary spill files | system temp dir |
 | `--recipe` | External TOML / YAML recipe override file | - |

@@ -72,7 +72,8 @@ pub use store::{
     StoreStats, CACHE_BLOCK_ROWS, DEFAULT_LRU_BUDGET_BYTES,
 };
 pub use writer::{
-    BigTiffMode, Compression, GeoTiffMetadata, GeoTiffOptions, GeoTiffWriter, ImageWriter,
-    TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS,
-    TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
+    compute_overview_dimensions, BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffMetadata,
+    GeoTiffOptions, GeoTiffWriter, ImageWriter, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
+    TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY,
+    TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
 };

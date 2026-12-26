@@ -89,15 +89,15 @@ const TYPE_LONG: u16 = 4;
 const TYPE_DOUBLE: u16 = 12;
 const TYPE_LONG8: u16 = 16;
 
-struct IfdEntry {
-    tag: u16,
-    field_type: u16,
-    count: u64,
-    data: Vec<u8>,
+pub(crate) struct IfdEntry {
+    pub(crate) tag: u16,
+    pub(crate) field_type: u16,
+    pub(crate) count: u64,
+    pub(crate) data: Vec<u8>,
 }
 
 impl IfdEntry {
-    fn short(tag: u16, v: u16) -> Self {
+    pub(crate) fn short(tag: u16, v: u16) -> Self {
         Self {
             tag,
             field_type: TYPE_SHORT,
@@ -106,7 +106,7 @@ impl IfdEntry {
         }
     }
 
-    fn shorts(tag: u16, vals: &[u16]) -> Self {
+    pub(crate) fn shorts(tag: u16, vals: &[u16]) -> Self {
         let mut data = Vec::with_capacity(vals.len() * 2);
         for &v in vals {
             data.extend_from_slice(&v.to_le_bytes());
@@ -119,7 +119,7 @@ impl IfdEntry {
         }
     }
 
-    fn long(tag: u16, v: u32) -> Self {
+    pub(crate) fn long(tag: u16, v: u32) -> Self {
         Self {
             tag,
             field_type: TYPE_LONG,
@@ -128,7 +128,7 @@ impl IfdEntry {
         }
     }
 
-    fn offsets_or_counts(tag: u16, vals: &[u64], bigtiff: bool) -> Result<Self> {
+    pub(crate) fn offsets_or_counts(tag: u16, vals: &[u64], bigtiff: bool) -> Result<Self> {
         if bigtiff {
             let mut data = Vec::with_capacity(vals.len() * 8);
             for &v in vals {
@@ -159,7 +159,7 @@ impl IfdEntry {
         }
     }
 
-    fn doubles(tag: u16, vals: &[f64]) -> Self {
+    pub(crate) fn doubles(tag: u16, vals: &[f64]) -> Self {
         let mut data = Vec::with_capacity(vals.len() * 8);
         for &v in vals {
             data.extend_from_slice(&v.to_le_bytes());
@@ -172,7 +172,7 @@ impl IfdEntry {
         }
     }
 
-    fn ascii(tag: u16, bytes: Vec<u8>) -> Self {
+    pub(crate) fn ascii(tag: u16, bytes: Vec<u8>) -> Self {
         Self {
             tag,
             field_type: TYPE_ASCII,
@@ -332,57 +332,35 @@ impl GeoTiffEncoder {
             )));
         }
 
-        let (enc_width, enc_height, src_slice) = match self.layout {
+        let payload = match self.layout {
             TiffLayout::Tiled {
                 tile_width,
                 tile_height,
-            } => {
-                if w == tile_width && h == tile_height {
-                    (tile_width, tile_height, raw_bytes)
+            } => encode_tiled_block(
+                raw_bytes,
+                w,
+                h,
+                tile_width,
+                tile_height,
+                self.format,
+                self.compression,
+                &mut self.pad_buf,
+                &mut self.pred_buf,
+                &mut self.comp_buf,
+            )?,
+            TiffLayout::Stripped { .. } => {
+                if self.compression == Compression::None {
+                    raw_bytes
                 } else {
-                    if w > tile_width || h > tile_height {
-                        return Err(ComposatError::Writer(format!(
-                            "tile {w}x{h} exceeds configured {tile_width}x{tile_height}"
-                        )));
+                    if matches!(self.format, PixelFormat::Float32) {
+                        apply_floating_point_predictor_f32(raw_bytes, w, h, &mut self.pred_buf);
+                    } else {
+                        apply_horizontal_predictor_u8(raw_bytes, w, h, spp, &mut self.pred_buf);
                     }
-                    let full_len = tile_width * tile_height * bpp;
-                    self.pad_buf.clear();
-                    self.pad_buf.resize(full_len, 0);
-                    let src_stride = w * bpp;
-                    let dst_stride = tile_width * bpp;
-                    for row in 0..h {
-                        let s0 = row * src_stride;
-                        let d0 = row * dst_stride;
-                        self.pad_buf[d0..d0 + src_stride]
-                            .copy_from_slice(&raw_bytes[s0..s0 + src_stride]);
-                    }
-                    (tile_width, tile_height, self.pad_buf.as_slice())
+                    compress_block(self.compression, &self.pred_buf, &mut self.comp_buf)?;
+                    self.comp_buf.as_slice()
                 }
             }
-            TiffLayout::Stripped { .. } => (w, h, raw_bytes),
-        };
-
-        let payload = if self.compression == Compression::None {
-            src_slice
-        } else {
-            if matches!(self.format, PixelFormat::Float32) {
-                apply_floating_point_predictor_f32(
-                    src_slice,
-                    enc_width,
-                    enc_height,
-                    &mut self.pred_buf,
-                );
-            } else {
-                apply_horizontal_predictor_u8(
-                    src_slice,
-                    enc_width,
-                    enc_height,
-                    spp,
-                    &mut self.pred_buf,
-                );
-            }
-            compress_block(self.compression, &self.pred_buf, &mut self.comp_buf)?;
-            self.comp_buf.as_slice()
         };
 
         self.writer.write_all(payload)?;
@@ -587,8 +565,59 @@ impl GeoTiffEncoder {
     }
 }
 
+/// Pad a partial edge tile to `tile_width × tile_height`, apply predictor, and compress.
+/// Returns a slice borrowing either `raw_bytes`, `pad_buf`, or `comp_buf`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_tiled_block<'a>(
+    raw_bytes: &'a [u8],
+    w: usize,
+    h: usize,
+    tile_width: usize,
+    tile_height: usize,
+    format: PixelFormat,
+    compression: Compression,
+    pad_buf: &'a mut Vec<u8>,
+    pred_buf: &mut Vec<u8>,
+    comp_buf: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    let spp = format.samples_per_pixel();
+    let bpp = format.bytes_per_pixel();
+    let src_slice = if w == tile_width && h == tile_height {
+        raw_bytes
+    } else {
+        if w > tile_width || h > tile_height {
+            return Err(ComposatError::Writer(format!(
+                "tile {w}x{h} exceeds configured {tile_width}x{tile_height}"
+            )));
+        }
+        let full_len = tile_width * tile_height * bpp;
+        pad_buf.clear();
+        pad_buf.resize(full_len, 0);
+        let src_stride = w * bpp;
+        let dst_stride = tile_width * bpp;
+        for row in 0..h {
+            let s0 = row * src_stride;
+            let d0 = row * dst_stride;
+            pad_buf[d0..d0 + src_stride].copy_from_slice(&raw_bytes[s0..s0 + src_stride]);
+        }
+        pad_buf.as_slice()
+    };
+
+    if compression == Compression::None {
+        Ok(src_slice)
+    } else {
+        if matches!(format, PixelFormat::Float32) {
+            apply_floating_point_predictor_f32(src_slice, tile_width, tile_height, pred_buf);
+        } else {
+            apply_horizontal_predictor_u8(src_slice, tile_width, tile_height, spp, pred_buf);
+        }
+        compress_block(compression, pred_buf, comp_buf)?;
+        Ok(comp_buf.as_slice())
+    }
+}
+
 /// Apply TIFF horizontal differencing (`Predictor = 2`) row-by-row per sample.
-fn apply_horizontal_predictor_u8(
+pub(crate) fn apply_horizontal_predictor_u8(
     src: &[u8],
     width: usize,
     height: usize,
@@ -610,7 +639,7 @@ fn apply_horizontal_predictor_u8(
 
 /// Apply TIFF Tech Note 3 floating-point predictor (`Predictor = 3`) for 1-channel LE `f32`:
 /// scatter bytes into 4 big-endian byte planes (MSB first) then apply horizontal byte differencing.
-fn apply_floating_point_predictor_f32(
+pub(crate) fn apply_floating_point_predictor_f32(
     src: &[u8],
     width: usize,
     height: usize,
@@ -638,7 +667,7 @@ fn apply_floating_point_predictor_f32(
     }
 }
 
-fn compress_block(codec: Compression, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn compress_block(codec: Compression, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     out.clear();
     match codec {
         Compression::None => {

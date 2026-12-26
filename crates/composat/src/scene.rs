@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,8 @@ use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
 use crate::scheduler::{RenderStats, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats, DEFAULT_LRU_BUDGET_BYTES};
 use crate::writer::{
-    BigTiffMode, Compression, GeoTiffOptions, GeoTiffWriter, TiffLayout,
-    BIGTIFF_AUTO_THRESHOLD_BYTES,
+    BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
+    TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
 
 /// A single composite output request executed by `Scene::render_many`.
@@ -66,6 +67,8 @@ pub struct RenderOptions {
     pub format: PixelFormat,
     pub bigtiff: BigTiffMode,
     pub bigtiff_threshold_bytes: u64,
+    /// Write Cloud Optimized GeoTIFF (2×2 overviews + IFDs-before-data layout). Requires tiled layout.
+    pub cog: bool,
     pub resample_method: ResampleMethod,
     pub calib_mode: CalibMode,
     pub rayleigh_mode: RayleighMode,
@@ -84,6 +87,7 @@ impl Default for RenderOptions {
             format: PixelFormat::Rgba8,
             bigtiff: BigTiffMode::Auto,
             bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
+            cog: false,
             resample_method: ResampleMethod::Bilinear,
             calib_mode: CalibMode::Nominal,
             rayleigh_mode: RayleighMode::LutRequired,
@@ -101,6 +105,7 @@ pub struct RenderReport {
     pub width: usize,
     pub height: usize,
     pub is_bigtiff: bool,
+    pub overview_count: usize,
     pub stats: RenderStats,
     pub store_stats: StoreStats,
     pub elapsed: Duration,
@@ -239,6 +244,12 @@ impl Scene {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
+        if options.cog && !matches!(options.layout, TiffLayout::Tiled { .. }) {
+            return Err(ComposatError::Writer(
+                "COG output requires tiled layout (cannot combine cog with stripped layout)"
+                    .to_string(),
+            ));
+        }
 
         // Pre-validate all composites, required bands, target areas, and Rayleigh LUTs
         // BEFORE opening any output GeoTIFF so missing LUTs leave no partial files on disk.
@@ -337,34 +348,55 @@ impl Scene {
             night_background: self.night_background.clone(),
         };
 
+        let cog_spool_dir: Option<&Path> = match &self.store_mode {
+            BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
+            BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
+            _ => None,
+        };
+
         let mut reports = Vec::with_capacity(resolved.len());
         for (req, recipe, target_area) in resolved {
             let t0 = Instant::now();
-            let writer = GeoTiffWriter::create(
-                &req.output_path,
-                &target_area,
-                GeoTiffOptions {
-                    layout: options.layout,
-                    compression: options.compression,
-                    format: options.format,
-                    bigtiff: options.bigtiff,
-                    bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
-                },
-            )?;
-            let is_bigtiff = writer.is_bigtiff();
+            let gt_opts = GeoTiffOptions {
+                layout: options.layout,
+                compression: options.compression,
+                format: options.format,
+                bigtiff: options.bigtiff,
+                bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
+            };
+            let (writer, bigtiff_flag, overview_count): (
+                Box<dyn ImageWriter>,
+                Option<Arc<std::sync::atomic::AtomicBool>>,
+                usize,
+            ) = if options.cog {
+                let cog_opts = CogOptions::try_from(gt_opts)?;
+                let w = CogWriter::create_in(&req.output_path, &target_area, cog_opts, cog_spool_dir)?;
+                let flag = w.bigtiff_flag();
+                let ovs = w.overview_dimensions().len();
+                (Box::new(w), Some(flag), ovs)
+            } else {
+                let w = GeoTiffWriter::create(&req.output_path, &target_area, gt_opts)?;
+                let is_big = w.is_bigtiff();
+                let flag = Arc::new(std::sync::atomic::AtomicBool::new(is_big));
+                (Box::new(w), Some(flag), 0)
+            };
             let stats = TileScheduler::render_composite(
                 &store,
                 &recipe,
                 &target_area,
-                Box::new(writer),
+                writer,
                 sched_opts.clone(),
             )?;
+            let is_bigtiff = bigtiff_flag
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false);
             reports.push(RenderReport {
                 composite: req.composite.clone(),
                 output_path: req.output_path.clone(),
                 width: target_area.width(),
                 height: target_area.height(),
                 is_bigtiff,
+                overview_count,
                 stats,
                 store_stats: store.stats(),
                 elapsed: t0.elapsed(),
