@@ -173,6 +173,20 @@ pub enum CalibMode {
     Update,
 }
 
+impl FromStr for CalibMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "nominal" => Ok(Self::Nominal),
+            "update" => Ok(Self::Update),
+            other => Err(format!(
+                "unsupported calib mode '{other}' (expected nominal or update)"
+            )),
+        }
+    }
+}
+
 /// Radiometric calibration output quantity selector.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CalibrationTarget {

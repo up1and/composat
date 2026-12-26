@@ -92,40 +92,7 @@ class RenderReport:
 class Scene:
     @staticmethod
     def open(
-        path: PathLike,
-        *,
-        lut_dir: PathLike | None = None,
-        recipes: PathLike | None = None,
-        night_background: PathLike | None = None,
-        store_mode: str = "auto",
-        memory_mb: int | None = None,
-        cache_dir: PathLike | None = None,
-    ) -> Scene: ...
-    @staticmethod
-    def from_hsd_files(
-        paths: Sequence[PathLike],
-        *,
-        lut_dir: PathLike | None = None,
-        recipes: PathLike | None = None,
-        night_background: PathLike | None = None,
-        store_mode: str = "auto",
-        memory_mb: int | None = None,
-        cache_dir: PathLike | None = None,
-    ) -> Scene: ...
-    @staticmethod
-    def from_abi_files(
-        paths: Sequence[PathLike],
-        *,
-        lut_dir: PathLike | None = None,
-        recipes: PathLike | None = None,
-        night_background: PathLike | None = None,
-        store_mode: str = "auto",
-        memory_mb: int | None = None,
-        cache_dir: PathLike | None = None,
-    ) -> Scene: ...
-    @staticmethod
-    def from_fci_files(
-        paths: Sequence[PathLike],
+        path_or_paths: PathLike | Sequence[PathLike],
         *,
         lut_dir: PathLike | None = None,
         recipes: PathLike | None = None,

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::band::{BandKey, CalibMode};
+use crate::band::{BandKey, CalibMode, SensorKind};
 use crate::compositor::NightBackground;
 use crate::enhancer::PixelFormat;
 use crate::error::{Result, ComposatError};
@@ -144,25 +144,60 @@ impl Scene {
         if p.is_dir() && is_hsd_dir(p) {
             return Self::from_hsd_dir(p);
         }
-        if p.is_file() && is_hsd_file(p) {
-            return Self::from_hsd_files(&[p.to_path_buf()]);
-        }
         if p.is_dir() && is_abi_dir(p) {
             return Self::from_abi_dir(p);
-        }
-        if p.is_file() && is_abi_file(p) {
-            return Self::from_abi_files(&[p.to_path_buf()]);
         }
         if p.is_dir() && is_fci_dir(p) {
             return Self::from_fci_dir(p);
         }
-        if p.is_file() && is_fci_file(p) {
-            return Self::from_fci_files(&[p.to_path_buf()]);
+        if p.is_file() {
+            return Self::open_files(&[p.to_path_buf()]);
         }
         Err(ComposatError::Store(format!(
             "unsupported or unrecognized satellite dataset path '{}'",
             p.display()
         )))
+    }
+
+    /// Auto-detect satellite dataset format from a non-empty, homogeneous list of files.
+    pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
+        if paths.is_empty() {
+            return Err(ComposatError::Store(
+                "no satellite dataset files provided".to_string(),
+            ));
+        }
+
+        let mut detected: Option<SensorKind> = None;
+        for p in paths {
+            let sensor = if is_hsd_file(p) {
+                SensorKind::Ahi
+            } else if is_abi_file(p) {
+                SensorKind::Abi
+            } else if is_fci_file(p) {
+                SensorKind::Fci
+            } else {
+                return Err(ComposatError::Store(format!(
+                    "unsupported or unrecognized satellite dataset file '{}'",
+                    p.display()
+                )));
+            };
+            if let Some(first) = detected {
+                if sensor != first {
+                    return Err(ComposatError::Store(format!(
+                        "mixed satellite dataset formats in file list: {first} and {sensor}"
+                    )));
+                }
+            } else {
+                detected = Some(sensor);
+            }
+        }
+
+        match detected.unwrap() {
+            SensorKind::Ahi => Self::from_hsd_files(paths),
+            SensorKind::Abi => Self::from_abi_files(paths),
+            SensorKind::Fci => Self::from_fci_files(paths),
+            SensorKind::Agri => unreachable!("open_files does not classify AGRI files"),
+        }
     }
 
     pub fn from_hsd_dir(dir: impl AsRef<Path>) -> Result<Self> {

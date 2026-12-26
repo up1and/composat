@@ -241,7 +241,7 @@ for name in ("true_color", "dust"):
     )
 ```
 
-For selective regional downloads (e.g. fetching only needed Himawari AHI bands and HSD segments from object storage before rendering), use `composat.required_bands(["true_color", "dust"], sensor="ahi")` and `composat.ahi_segments_for_bbox([75, 0, 160, 55])`, then pass the downloaded paths to `composat.Scene.from_hsd_files(...)`.
+For selective regional downloads (e.g. fetching only needed Himawari AHI bands and HSD segments from object storage before rendering), use `composat.required_bands(["true_color", "dust"], sensor="ahi")` and `composat.ahi_segments_for_bbox([75, 0, 160, 55])`, then pass the downloaded paths to `composat.Scene.open(...)`.
 
 ## License
 

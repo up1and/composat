@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "composat"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Pure-Rust, low-memory geostationary satellite imagery processor (Himawari AHI, GOES ABI, Meteosat FCI)"
 readme = "README.md"
 requires-python = ">=3.9"

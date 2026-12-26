@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::band::{BandKey, SensorKind};
@@ -36,6 +37,21 @@ pub enum RayleighMode {
     LutOrAnalytic,
     /// Always use the analytic single-scattering approximation (never search disk for `.rlut`).
     AnalyticOnly,
+}
+
+impl FromStr for RayleighMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "lut_required" => Ok(Self::LutRequired),
+            "lut_or_analytic" => Ok(Self::LutOrAnalytic),
+            "analytic_only" => Ok(Self::AnalyticOnly),
+            other => Err(format!(
+                "unsupported rayleigh mode '{other}' (expected lut_required, lut_or_analytic, or analytic_only)"
+            )),
+        }
+    }
 }
 
 /// Parameters controlling Rayleigh path reflectance subtraction and high-zenith damping.

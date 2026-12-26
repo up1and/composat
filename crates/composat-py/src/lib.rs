@@ -23,18 +23,6 @@ fn normalize_opt(s: &str) -> String {
     s.trim().to_ascii_lowercase().replace('-', "_")
 }
 
-fn parse_compression(s: &str) -> PyResult<Compression> {
-    match normalize_opt(s).as_str() {
-        "none" => Ok(Compression::None),
-        "deflate" => Ok(Compression::Deflate),
-        "lzw" => Ok(Compression::Lzw),
-        "zstd" => Ok(Compression::Zstd),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported compression '{other}' (expected none, deflate, lzw, or zstd)"
-        ))),
-    }
-}
-
 fn parse_pixel_format(s: &str, nodata: u8) -> PyResult<PixelFormat> {
     match normalize_opt(s).as_str() {
         "rgba8" => Ok(PixelFormat::Rgba8),
@@ -43,48 +31,6 @@ fn parse_pixel_format(s: &str, nodata: u8) -> PyResult<PixelFormat> {
         "float32" => Ok(PixelFormat::Float32),
         other => Err(PyValueError::new_err(format!(
             "unsupported format '{other}' (expected rgba8, rgb8, gray8, or float32)"
-        ))),
-    }
-}
-
-fn parse_bigtiff(s: &str) -> PyResult<BigTiffMode> {
-    match normalize_opt(s).as_str() {
-        "auto" => Ok(BigTiffMode::Auto),
-        "never" => Ok(BigTiffMode::Never),
-        "always" => Ok(BigTiffMode::Always),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported bigtiff mode '{other}' (expected auto, never, or always)"
-        ))),
-    }
-}
-
-fn parse_resample(s: &str) -> PyResult<ResampleMethod> {
-    match normalize_opt(s).as_str() {
-        "nearest" => Ok(ResampleMethod::Nearest),
-        "bilinear" => Ok(ResampleMethod::Bilinear),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported resample method '{other}' (expected nearest or bilinear)"
-        ))),
-    }
-}
-
-fn parse_calib(s: &str) -> PyResult<CalibMode> {
-    match normalize_opt(s).as_str() {
-        "nominal" => Ok(CalibMode::Nominal),
-        "update" => Ok(CalibMode::Update),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported calib mode '{other}' (expected nominal or update)"
-        ))),
-    }
-}
-
-fn parse_rayleigh(s: &str) -> PyResult<RayleighMode> {
-    match normalize_opt(s).as_str() {
-        "lut_required" => Ok(RayleighMode::LutRequired),
-        "lut_or_analytic" => Ok(RayleighMode::LutOrAnalytic),
-        "analytic_only" => Ok(RayleighMode::AnalyticOnly),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported rayleigh mode '{other}' (expected lut_required, lut_or_analytic, or analytic_only)"
         ))),
     }
 }
@@ -176,13 +122,13 @@ fn build_render_options(
         enhancement,
         native_resolution_m,
         layout: build_layout(tile_size, stripped_rows)?,
-        compression: parse_compression(compression)?,
+        compression: Compression::from_str(compression).map_err(PyValueError::new_err)?,
         format: parse_pixel_format(format, nodata)?,
-        bigtiff: parse_bigtiff(bigtiff)?,
+        bigtiff: BigTiffMode::from_str(bigtiff).map_err(PyValueError::new_err)?,
         cog,
-        resample_method: parse_resample(resample)?,
-        calib_mode: parse_calib(calib)?,
-        rayleigh_mode: parse_rayleigh(rayleigh)?,
+        resample_method: ResampleMethod::from_str(resample).map_err(PyValueError::new_err)?,
+        calib_mode: CalibMode::from_str(calib).map_err(PyValueError::new_err)?,
+        rayleigh_mode: RayleighMode::from_str(rayleigh).map_err(PyValueError::new_err)?,
         allow_sharpen,
         threads,
         ..RenderOptions::default()
@@ -219,6 +165,13 @@ fn configure_scene(
 enum StringOrList {
     Single(String),
     Many(Vec<String>),
+}
+
+// Keep `Single(PathBuf)` before `Many(Vec<PathBuf>)` so `str` is not extracted char-by-char.
+#[derive(FromPyObject)]
+enum PathOrPaths {
+    Single(PathBuf),
+    Many(Vec<PathBuf>),
 }
 
 /// Return the 1-based Himawari AHI full-disk segment numbers covering `bbox` (`[lon_min, lat_min, lon_max, lat_max]`).
@@ -492,11 +445,11 @@ struct Scene {
 #[pymethods]
 impl Scene {
     #[staticmethod]
-    #[pyo3(signature = (path, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, cache_dir = None))]
+    #[pyo3(signature = (path_or_paths, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, cache_dir = None))]
     #[allow(clippy::too_many_arguments)]
     fn open(
         py: Python<'_>,
-        path: PathBuf,
+        path_or_paths: PathOrPaths,
         lut_dir: Option<PathBuf>,
         recipes: Option<PathBuf>,
         night_background: Option<PathBuf>,
@@ -506,94 +459,10 @@ impl Scene {
     ) -> PyResult<Self> {
         let store_mode_owned = store_mode.to_string();
         let inner = py.detach(move || {
-            let scene = CoreScene::open(&path).map_err(to_py_err)?;
-            configure_scene(
-                scene,
-                lut_dir,
-                recipes,
-                night_background,
-                &store_mode_owned,
-                memory_mb,
-                cache_dir,
-            )
-        })?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (paths, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, cache_dir = None))]
-    #[allow(clippy::too_many_arguments)]
-    fn from_hsd_files(
-        py: Python<'_>,
-        paths: Vec<PathBuf>,
-        lut_dir: Option<PathBuf>,
-        recipes: Option<PathBuf>,
-        night_background: Option<PathBuf>,
-        store_mode: &str,
-        memory_mb: Option<usize>,
-        cache_dir: Option<PathBuf>,
-    ) -> PyResult<Self> {
-        let store_mode_owned = store_mode.to_string();
-        let inner = py.detach(move || {
-            let scene = CoreScene::from_hsd_files(&paths).map_err(to_py_err)?;
-            configure_scene(
-                scene,
-                lut_dir,
-                recipes,
-                night_background,
-                &store_mode_owned,
-                memory_mb,
-                cache_dir,
-            )
-        })?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (paths, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, cache_dir = None))]
-    #[allow(clippy::too_many_arguments)]
-    fn from_abi_files(
-        py: Python<'_>,
-        paths: Vec<PathBuf>,
-        lut_dir: Option<PathBuf>,
-        recipes: Option<PathBuf>,
-        night_background: Option<PathBuf>,
-        store_mode: &str,
-        memory_mb: Option<usize>,
-        cache_dir: Option<PathBuf>,
-    ) -> PyResult<Self> {
-        let store_mode_owned = store_mode.to_string();
-        let inner = py.detach(move || {
-            let scene = CoreScene::from_abi_files(&paths).map_err(to_py_err)?;
-            configure_scene(
-                scene,
-                lut_dir,
-                recipes,
-                night_background,
-                &store_mode_owned,
-                memory_mb,
-                cache_dir,
-            )
-        })?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (paths, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, cache_dir = None))]
-    #[allow(clippy::too_many_arguments)]
-    fn from_fci_files(
-        py: Python<'_>,
-        paths: Vec<PathBuf>,
-        lut_dir: Option<PathBuf>,
-        recipes: Option<PathBuf>,
-        night_background: Option<PathBuf>,
-        store_mode: &str,
-        memory_mb: Option<usize>,
-        cache_dir: Option<PathBuf>,
-    ) -> PyResult<Self> {
-        let store_mode_owned = store_mode.to_string();
-        let inner = py.detach(move || {
-            let scene = CoreScene::from_fci_files(&paths).map_err(to_py_err)?;
+            let scene = match path_or_paths {
+                PathOrPaths::Single(path) => CoreScene::open(&path).map_err(to_py_err)?,
+                PathOrPaths::Many(paths) => CoreScene::open_files(&paths).map_err(to_py_err)?,
+            };
             configure_scene(
                 scene,
                 lut_dir,

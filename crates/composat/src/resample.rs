@@ -1,3 +1,4 @@
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::band::{BandKey, CalibMode, CalibrationLut, CalibrationTarget};
@@ -48,6 +49,20 @@ pub enum ResampleMethod {
     Nearest,
     #[default]
     Bilinear,
+}
+
+impl FromStr for ResampleMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "nearest" => Ok(Self::Nearest),
+            "bilinear" => Ok(Self::Bilinear),
+            other => Err(format!(
+                "unsupported resample method '{other}' (expected nearest or bilinear)"
+            )),
+        }
+    }
 }
 
 /// Execution strategy selected for mapping a source grid to a target grid.

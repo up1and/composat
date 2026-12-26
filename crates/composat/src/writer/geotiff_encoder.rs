@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::str::FromStr;
 
 use flate2::write::ZlibEncoder;
 use weezl::encode::Encoder as LzwEncoder;
@@ -58,6 +59,22 @@ impl Compression {
     }
 }
 
+impl FromStr for Compression {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "none" => Ok(Self::None),
+            "deflate" => Ok(Self::Deflate),
+            "lzw" => Ok(Self::Lzw),
+            "zstd" => Ok(Self::Zstd),
+            other => Err(format!(
+                "unsupported compression '{other}' (expected none, deflate, lzw, or zstd)"
+            )),
+        }
+    }
+}
+
 /// Physical block layout of the output GeoTIFF.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TiffLayout {
@@ -81,6 +98,21 @@ pub enum BigTiffMode {
     Auto,
     Never,
     Always,
+}
+
+impl FromStr for BigTiffMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "auto" => Ok(Self::Auto),
+            "never" => Ok(Self::Never),
+            "always" => Ok(Self::Always),
+            other => Err(format!(
+                "unsupported bigtiff mode '{other}' (expected auto, never, or always)"
+            )),
+        }
+    }
 }
 
 /// Low-level streaming Classic TIFF / BigTIFF encoder isolated from the rest of `composat`.

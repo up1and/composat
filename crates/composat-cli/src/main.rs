@@ -82,9 +82,9 @@ enum Commands {
         /// Optional target raster size as `WxH`.
         #[arg(long)]
         size: Option<String>,
-        /// Resampling kernel.
-        #[arg(long, value_enum, default_value_t = CliResampleMethod::Bilinear)]
-        method: CliResampleMethod,
+        /// Resampling kernel (`nearest` or `bilinear`).
+        #[arg(long, default_value = "bilinear")]
+        method: ResampleMethod,
     },
     /// List all built-in and optional custom recipe composites.
     ListComposites {
@@ -136,18 +136,18 @@ enum Commands {
         /// Tile edge size (multiple of 16) or strip height in rows.
         #[arg(long, default_value_t = 512)]
         tile_size: usize,
-        /// GeoTIFF compression codec (pure Rust).
-        #[arg(long, value_enum, default_value_t = CliCompression::Deflate)]
-        compression: CliCompression,
+        /// GeoTIFF compression codec (`deflate`, `zstd`, `lzw`, or `none`; pure Rust).
+        #[arg(long, default_value = "deflate")]
+        compression: Compression,
         /// Output pixel format (`gray8` and `float32` require single-band recipes or band codes like `B13`).
         #[arg(long, value_enum, default_value_t = CliPixelFormat::Rgba8)]
         format: CliPixelFormat,
         /// NoData value written in `rgb8` and `gray8` modes (`GDAL_NODATA`).
         #[arg(long, default_value_t = 0)]
         nodata: u8,
-        /// Resampling kernel.
-        #[arg(long, value_enum, default_value_t = CliResampleMethod::Bilinear)]
-        method: CliResampleMethod,
+        /// Resampling kernel (`nearest` or `bilinear`).
+        #[arg(long, default_value = "bilinear")]
+        method: ResampleMethod,
         /// Memory budget (e.g. `512`, `512M`, `1G`) for `MemoryBounded` BandStore caching.
         #[arg(long)]
         memory_limit: Option<String>,
@@ -191,23 +191,9 @@ enum CliRayleighFallback {
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliResampleMethod {
-    Nearest,
-    Bilinear,
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliTiffLayout {
     Tiled,
     Stripped,
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliCompression {
-    Deflate,
-    Zstd,
-    Lzw,
-    None,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -697,7 +683,7 @@ fn cmd_verify_geo(
     extent: Option<String>,
     bbox: Option<String>,
     size: Option<String>,
-    method: CliResampleMethod,
+    method: ResampleMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ds: Arc<dyn SatelliteDataset> = Scene::open(input)?.dataset_arc();
     let meta = ds.band_meta(&band)?.clone();
@@ -844,18 +830,13 @@ fn cmd_verify_geo(
         }
     };
 
-    let kernel = match method {
-        CliResampleMethod::Nearest => ResampleMethod::Nearest,
-        CliResampleMethod::Bilinear => ResampleMethod::Bilinear,
-    };
-
     let store = BandStore::new(ds, BandStoreMode::Auto);
     let resampler = BandResampler::new(&store, &band, CalibMode::Nominal)?;
     let strategy = resampler.strategy_for(&target_area);
 
     println!();
     println!(
-        "=== Resampling {band} -> {} ({}x{}) | strategy={strategy:?} | method={kernel:?} ===",
+        "=== Resampling {band} -> {} ({}x{}) | strategy={strategy:?} | method={method:?} ===",
         target_area.name(),
         target_area.width(),
         target_area.height()
@@ -880,7 +861,7 @@ fn cmd_verify_geo(
             let tw = (target_area.width() - x).min(tile_size);
             let tile = TileRect::new(x, y, tw, th);
             tile_buf.resize(tile.pixel_count(), 0.0);
-            resampler.resample_tile(&target_area, tile, kernel, &mut scratch, &mut tile_buf)?;
+            resampler.resample_tile(&target_area, tile, method, &mut scratch, &mut tile_buf)?;
             accumulate_stats(
                 &tile_buf,
                 &mut total_pixels,
@@ -1044,10 +1025,10 @@ fn cmd_render(
     layout: Option<CliTiffLayout>,
     streaming: bool,
     tile_size: usize,
-    compression: CliCompression,
+    compression: Compression,
     format: CliPixelFormat,
     nodata: u8,
-    method: CliResampleMethod,
+    method: ResampleMethod,
     memory_limit: Option<String>,
     cache_dir: Option<PathBuf>,
     lut_dir: Option<PathBuf>,
@@ -1144,12 +1125,7 @@ fn cmd_render(
                 rows_per_strip: tile_size,
             },
         },
-        compression: match compression {
-            CliCompression::Deflate => Compression::Deflate,
-            CliCompression::Zstd => Compression::Zstd,
-            CliCompression::Lzw => Compression::Lzw,
-            CliCompression::None => Compression::None,
-        },
+        compression,
         format: match format {
             CliPixelFormat::Rgba8 => PixelFormat::Rgba8,
             CliPixelFormat::Rgb8 => PixelFormat::Rgb8 { nodata },
@@ -1159,10 +1135,7 @@ fn cmd_render(
         bigtiff: BigTiffMode::Auto,
         bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
         cog,
-        resample_method: match method {
-            CliResampleMethod::Nearest => ResampleMethod::Nearest,
-            CliResampleMethod::Bilinear => ResampleMethod::Bilinear,
-        },
+        resample_method: method,
         calib_mode: CalibMode::Nominal,
         rayleigh_mode,
         allow_sharpen: !no_sharpen,

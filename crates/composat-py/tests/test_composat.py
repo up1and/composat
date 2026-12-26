@@ -180,7 +180,19 @@ class ComposatBindingTest(unittest.TestCase):
             hsd_path = root / "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2"
             _write_synth_ir_bz2(hsd_path, band_number=13, wavelength_um=10.407, width=32, height=32)
 
-            scene = composat.Scene.from_hsd_files([hsd_path], store_mode="memory", memory_mb=16)
+            # Scene.open accepts a directory, a single file, or a homogeneous file list.
+            dir_scene = composat.Scene.open(root)
+            self.assertEqual(dir_scene.sensor, "AHI")
+            self.assertEqual(dir_scene.available_bands, ["B13"])
+
+            single_scene = composat.Scene.open(str(hsd_path))
+            self.assertEqual(single_scene.sensor, "AHI")
+            self.assertEqual(single_scene.available_bands, ["B13"])
+
+            with self.assertRaises(composat.ComposatError):
+                composat.Scene.open([])
+
+            scene = composat.Scene.open([hsd_path], store_mode="memory", memory_mb=16)
             self.assertEqual(scene.sensor, "AHI")
             self.assertEqual(scene.platform, "Himawari-9")
             self.assertEqual(scene.available_bands, ["B13"])
@@ -189,12 +201,31 @@ class ComposatBindingTest(unittest.TestCase):
             # Use a tiny EPSG:4326 area inside the synthetic disk to exercise persistent BandStore caching.
             area = composat.AreaDefinition.from_lonlat_bbox("mini", "EPSG:4326", [139.0, -1.0, 142.0, 1.0], 16, 16)
             out1 = root / "b13_cog.tif"
-            r1 = scene.render("B13", out1, target_area=area, format="float32", tile_size=16, cog=True)
+            r1 = scene.render(
+                "B13",
+                out1,
+                target_area=area,
+                format="float32",
+                tile_size=16,
+                cog=True,
+                rayleigh="lut-or-analytic",
+            )
             self.assertTrue(out1.exists() and out1.stat().st_size > 0)
             self.assertEqual((r1.width, r1.height), (16, 16))
             self.assertEqual(r1.overview_count, 0)
             self.assertGreaterEqual(r1.store_stats.segments_decompressed, 1)
             decompressed_after_first = scene.store_stats().segments_decompressed
+
+            # Invalid enum values raise ValueError via core FromStr parsing.
+            for kwargs in (
+                {"compression": "lz4"},
+                {"bigtiff": "maybe"},
+                {"resample": "cubic"},
+                {"calib": "raw"},
+                {"rayleigh": "disabled"},
+            ):
+                with self.assertRaises(ValueError):
+                    scene.render("B13", root / "invalid.tif", target_area=area, **kwargs)
 
             out2 = root / "b13_a.tif"
             out3 = root / "b13_b.tif"
@@ -209,7 +240,7 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual(scene.store_stats().segments_decompressed, 0)
 
             # Default store_mode="auto" with stripped native GEOS reuses SpillBacked cache across render() calls.
-            auto_scene = composat.Scene.from_hsd_files([hsd_path])
+            auto_scene = composat.Scene.open([hsd_path])
             s1 = auto_scene.render("B13", root / "auto_s1.tif", stripped_rows=16, format="gray8")
             s2 = auto_scene.render("B13", root / "auto_s2.tif", stripped_rows=16, format="gray8")
             self.assertFalse(s1.used_native_streaming)
@@ -218,7 +249,7 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual(s2.store_stats.segments_decompressed, 1)
 
             # Explicit store_mode="streaming" uses zero-temp-file NativeStreaming.
-            stream_scene = composat.Scene.from_hsd_files([hsd_path], store_mode="streaming")
+            stream_scene = composat.Scene.open([hsd_path], store_mode="streaming")
             sr = stream_scene.render("B13", root / "explicit_stream.tif", stripped_rows=16, format="float32")
             self.assertTrue(sr.used_native_streaming)
             self.assertEqual(sr.store_stats.bytes_spilled, 0)

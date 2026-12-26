@@ -2009,3 +2009,65 @@ fn test_scene_reuses_bandstore_across_render_calls() {
         .unwrap();
     assert_eq!(mem_rep2.store_stats.segments_decompressed, 3);
 }
+
+#[test]
+fn test_core_enum_from_str() {
+    use std::str::FromStr;
+    use composat::{CalibMode, RayleighMode, ResampleMethod};
+
+    assert_eq!(Compression::from_str("none").unwrap(), Compression::None);
+    assert_eq!(Compression::from_str(" DEFLATE ").unwrap(), Compression::Deflate);
+    assert_eq!(Compression::from_str("Lzw").unwrap(), Compression::Lzw);
+    assert_eq!(Compression::from_str("zstd").unwrap(), Compression::Zstd);
+    assert!(Compression::from_str("lz4").is_err());
+
+    assert_eq!(BigTiffMode::from_str("auto").unwrap(), BigTiffMode::Auto);
+    assert_eq!(BigTiffMode::from_str(" NEVER ").unwrap(), BigTiffMode::Never);
+    assert_eq!(BigTiffMode::from_str("Always").unwrap(), BigTiffMode::Always);
+    assert!(BigTiffMode::from_str("maybe").is_err());
+
+    assert_eq!(ResampleMethod::from_str("nearest").unwrap(), ResampleMethod::Nearest);
+    assert_eq!(ResampleMethod::from_str(" Bilinear ").unwrap(), ResampleMethod::Bilinear);
+    assert!(ResampleMethod::from_str("cubic").is_err());
+
+    assert_eq!(CalibMode::from_str("nominal").unwrap(), CalibMode::Nominal);
+    assert_eq!(CalibMode::from_str(" UPDATE ").unwrap(), CalibMode::Update);
+    assert!(CalibMode::from_str("raw").is_err());
+
+    assert_eq!(RayleighMode::from_str("lut_required").unwrap(), RayleighMode::LutRequired);
+    assert_eq!(RayleighMode::from_str(" lut-or-analytic ").unwrap(), RayleighMode::LutOrAnalytic);
+    assert_eq!(RayleighMode::from_str("ANALYTIC-ONLY").unwrap(), RayleighMode::AnalyticOnly);
+    assert!(RayleighMode::from_str("disabled").is_err());
+}
+
+#[test]
+fn test_scene_open_files_autodetect_and_validation() {
+    let dir = TempDir::new().unwrap();
+    let hsd_name = "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2";
+    let hsd_path = dir.path().join(hsd_name);
+    let pixels = vec![1000u16; 32 * 32];
+    write_synth_ir_bz2(dir.path(), hsd_name, 13, 10.4, 32, 32, &pixels);
+
+    // Empty list rejected.
+    let err = Scene::open_files(&[]).err().unwrap();
+    assert!(err.to_string().contains("no satellite dataset files"));
+
+    // Unrecognized file rejected.
+    let unknown_path = dir.path().join("random.bin");
+    std::fs::write(&unknown_path, b"not a satellite file").unwrap();
+    let err = Scene::open_files(&[unknown_path]).err().unwrap();
+    assert!(err.to_string().contains("unsupported or unrecognized"));
+
+    // Mixed sensor files rejected.
+    let abi_name = dir
+        .path()
+        .join("OR_ABI-L1b-RadF-M6C13_G19_s20260010000000_e20260010010000_c20260010010000.nc");
+    std::fs::write(&abi_name, b"placeholder").unwrap();
+    let err = Scene::open_files(&[hsd_path.clone(), abi_name]).err().unwrap();
+    assert!(err.to_string().contains("mixed satellite dataset formats"));
+
+    // Valid homogeneous HSD file list succeeds.
+    let scene = Scene::open_files(&[hsd_path]).unwrap();
+    assert_eq!(scene.dataset().sensor().name(), "AHI");
+    assert_eq!(scene.dataset().available_bands().len(), 1);
+}
