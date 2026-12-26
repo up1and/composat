@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -8,14 +9,14 @@ use crate::compositor::NightBackground;
 use crate::enhancer::PixelFormat;
 use crate::error::{Result, ComposatError};
 use crate::geo::AreaDefinition;
-use crate::modifier::{RayleighBandSet, RayleighMode};
+use crate::modifier::{RayleighBandSet, RayleighMode, RayleighSource};
 use crate::reader::abi::{is_abi_dir, is_abi_file, AbiDataset};
 use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
 use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
-use crate::scheduler::{RenderStats, ScheduleOptions, TileScheduler};
+use crate::scheduler::{resolve_thread_count, RenderStats, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats, DEFAULT_LRU_BUDGET_BYTES};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
@@ -111,12 +112,49 @@ pub struct RenderReport {
     pub elapsed: Duration,
 }
 
+struct CachedThreadPool {
+    inner: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>,
+}
+
+impl CachedThreadPool {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn get_or_init(&self, threads: usize) -> Result<Arc<rayon::ThreadPool>> {
+        let n_threads = resolve_thread_count(threads);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ComposatError::Store("scene thread pool lock poisoned".to_string()))?;
+        if let Some((cached_n, pool)) = guard.as_ref() {
+            if *cached_n == n_threads {
+                return Ok(Arc::clone(pool));
+            }
+        }
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .map_err(|e| {
+                    ComposatError::Resample(format!("failed to create rayon pool: {e}"))
+                })?,
+        );
+        *guard = Some((n_threads, Arc::clone(&pool)));
+        Ok(pool)
+    }
+}
+
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
 /// adaptive `BandStore` lifecycle & cross-call cache reuse, and multi-composite rendering.
 pub struct Scene {
     dataset: Arc<dyn SatelliteDataset>,
     store_mode: BandStoreMode,
     cached_store: Mutex<Option<Arc<BandStore>>>,
+    rayleigh_cache: Mutex<HashMap<(String, RayleighMode, BandKey), RayleighSource>>,
+    thread_pool: CachedThreadPool,
     lut_dir: Option<PathBuf>,
     night_background: Option<Arc<NightBackground>>,
     registry: RecipeRegistry,
@@ -186,6 +224,8 @@ impl Scene {
             dataset,
             store_mode: BandStoreMode::Auto,
             cached_store: Mutex::new(None),
+            rayleigh_cache: Mutex::new(HashMap::new()),
+            thread_pool: CachedThreadPool::new(),
             lut_dir: None,
             night_background: None,
             registry,
@@ -200,6 +240,7 @@ impl Scene {
 
     pub fn with_lut_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.lut_dir = Some(dir.into());
+        self.rayleigh_cache = Mutex::new(HashMap::new());
         self
     }
 
@@ -228,11 +269,58 @@ impl Scene {
         &self.registry
     }
 
-    /// Release the persistent `BandStore`, dropping cached LRU blocks and spill tempfiles.
+    /// Release the persistent `BandStore` and cached Rayleigh LUTs, dropping LRU blocks
+    /// and spill tempfiles. The shared Rayon thread pool stays alive until `Scene` drop.
     pub fn clear_cache(&self) {
         if let Ok(mut guard) = self.cached_store.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.rayleigh_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn load_rayleigh_set(
+        &self,
+        bands: &[BandKey],
+        atmosphere: &str,
+        mode: RayleighMode,
+        wavelengths_um: &[(BandKey, f64)],
+    ) -> Result<Arc<RayleighBandSet>> {
+        let mut set = RayleighBandSet::new();
+        let mut missing = Vec::new();
+        {
+            let guard = self.rayleigh_cache.lock().map_err(|_| {
+                ComposatError::Store("scene rayleigh cache lock poisoned".to_string())
+            })?;
+            for band in bands {
+                let key = (atmosphere.to_string(), mode, band.clone());
+                if let Some(src) = guard.get(&key) {
+                    set.insert(band.clone(), src.clone());
+                } else {
+                    missing.push(band.clone());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let loaded = RayleighBandSet::load_for_bands(
+                self.dataset.sensor(),
+                &missing,
+                atmosphere,
+                mode,
+                self.lut_dir.as_deref(),
+                wavelengths_um,
+            )?;
+            let mut guard = self.rayleigh_cache.lock().map_err(|_| {
+                ComposatError::Store("scene rayleigh cache lock poisoned".to_string())
+            })?;
+            for (band, src) in loaded.entries() {
+                let key = (atmosphere.to_string(), mode, band.clone());
+                let cached = guard.entry(key).or_insert_with(|| src.clone());
+                set.insert(band.clone(), cached.clone());
+            }
+        }
+        Ok(Arc::new(set))
     }
 
     /// Snapshot cumulative I/O and cache statistics for the persistent `BandStore`.
@@ -284,8 +372,12 @@ impl Scene {
 
         // Pre-validate all composites, required bands, target areas, and Rayleigh LUTs
         // BEFORE opening any output GeoTIFF so missing LUTs leave no partial files on disk.
-        let mut resolved: Vec<(&CompositeRequest, CompositeRecipe, AreaDefinition)> =
-            Vec::with_capacity(requests.len());
+        let mut resolved: Vec<(
+            &CompositeRequest,
+            CompositeRecipe,
+            AreaDefinition,
+            Option<Arc<RayleighBandSet>>,
+        )> = Vec::with_capacity(requests.len());
         for req in requests {
             let mut recipe = self
                 .registry
@@ -308,23 +400,23 @@ impl Scene {
                 wavelengths_um.push((band.clone(), meta.central_wavelength_um));
             }
             let ray_bands = recipe.rayleigh_bands();
-            if !ray_bands.is_empty() {
-                let _ = RayleighBandSet::load_for_bands(
-                    self.dataset.sensor(),
+            let rayleigh_set = if !ray_bands.is_empty() {
+                Some(self.load_rayleigh_set(
                     &ray_bands,
                     recipe.atmosphere(),
                     options.rayleigh_mode,
-                    self.lut_dir.as_deref(),
                     &wavelengths_um,
-                )?;
-            }
+                )?)
+            } else {
+                None
+            };
             let target_area = match req.target_area.as_ref().or(options.target_area.as_ref()) {
                 Some(area) => area.clone(),
                 None => {
                     self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?
                 }
             };
-            resolved.push((req, recipe, target_area));
+            resolved.push((req, recipe, target_area, rayleigh_set));
         }
 
         // Resolve adaptive BandStoreMode based on dataset access pattern.
@@ -339,7 +431,7 @@ impl Scene {
                         && options.target_area.is_none()
                         && matches!(options.layout, TiffLayout::Stripped { .. })
                         && {
-                            let (_, ref recipe, ref target_area) = resolved[0];
+                            let (_, ref recipe, ref target_area, _) = resolved[0];
                             recipe.required_bands().into_iter().all(|b| {
                                 self.dataset.band_supports_streaming(&b)
                                     && self
@@ -365,12 +457,18 @@ impl Scene {
             other => other.clone(),
         };
 
-        let store = if matches!(effective_mode, BandStoreMode::NativeStreaming) {
+        let is_native_streaming = matches!(effective_mode, BandStoreMode::NativeStreaming);
+        let store = if is_native_streaming {
             // NativeStreaming is stateless (lru_budget = 0, zero temp files); keep it ephemeral
             // so it never locks the Scene out of subsequent random-access renders.
             Arc::new(BandStore::new(Arc::clone(&self.dataset), effective_mode))
         } else {
             self.get_or_init_store(effective_mode)?
+        };
+        let thread_pool = if is_native_streaming {
+            None
+        } else {
+            Some(self.thread_pool.get_or_init(options.threads)?)
         };
         let sched_opts = ScheduleOptions {
             layout: options.layout,
@@ -380,6 +478,8 @@ impl Scene {
             calib_mode: options.calib_mode,
             rayleigh_mode: options.rayleigh_mode,
             lut_dir: self.lut_dir.clone(),
+            rayleigh_set: None,
+            thread_pool,
             allow_sharpen: options.allow_sharpen,
             angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
             night_background: self.night_background.clone(),
@@ -392,7 +492,7 @@ impl Scene {
         };
 
         let mut reports = Vec::with_capacity(resolved.len());
-        for (req, recipe, target_area) in resolved {
+        for (req, recipe, target_area, rayleigh_set) in resolved {
             let t0 = Instant::now();
             let gt_opts = GeoTiffOptions {
                 layout: options.layout,
@@ -417,12 +517,14 @@ impl Scene {
                 let flag = Arc::new(std::sync::atomic::AtomicBool::new(is_big));
                 (Box::new(w), Some(flag), 0)
             };
+            let mut req_sched_opts = sched_opts.clone();
+            req_sched_opts.rayleigh_set = rayleigh_set;
             let stats = TileScheduler::render_composite(
                 store.as_ref(),
                 &recipe,
                 &target_area,
                 writer,
-                sched_opts.clone(),
+                req_sched_opts,
             )?;
             let is_bigtiff = bigtiff_flag
                 .map(|f| f.load(Ordering::Relaxed))
@@ -471,5 +573,31 @@ impl Scene {
         }
         // Fallback: use the first required band.
         Ok(self.dataset.band_meta(&required_bands[0])?.area.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cached_thread_pool_reuse_and_resize() {
+        let cached = CachedThreadPool::new();
+
+        let p2a = cached.get_or_init(2).unwrap();
+        let p2b = cached.get_or_init(2).unwrap();
+        assert_eq!(p2a.current_num_threads(), 2);
+        assert!(Arc::ptr_eq(&p2a, &p2b));
+
+        let p3a = cached.get_or_init(3).unwrap();
+        let p3b = cached.get_or_init(3).unwrap();
+        assert_eq!(p3a.current_num_threads(), 3);
+        assert!(!Arc::ptr_eq(&p2a, &p3a));
+        assert!(Arc::ptr_eq(&p3a, &p3b));
+
+        let p0a = cached.get_or_init(0).unwrap();
+        let p0b = cached.get_or_init(0).unwrap();
+        assert_eq!(p0a.current_num_threads(), resolve_thread_count(0));
+        assert!(Arc::ptr_eq(&p0a, &p0b));
     }
 }

@@ -631,6 +631,11 @@ impl RayleighBandSet {
     }
 
     #[inline]
+    pub fn entries(&self) -> &[(BandKey, RayleighSource)] {
+        &self.entries
+    }
+
+    #[inline]
     pub fn used_analytic_fallback(&self) -> bool {
         self.used_analytic_fallback
     }

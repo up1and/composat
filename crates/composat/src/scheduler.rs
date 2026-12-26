@@ -24,6 +24,18 @@ use crate::resample::{
 use crate::store::{BandStore, BandStoreMode};
 use crate::writer::{ImageWriter, TiffLayout};
 
+/// Resolve effective worker thread count (`0` = auto, clamped to `1..=8`).
+pub(crate) fn resolve_thread_count(threads: usize) -> usize {
+    if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    } else {
+        threads.max(1)
+    }
+}
+
 /// Execution configuration for `TileScheduler`.
 #[derive(Clone, Debug)]
 pub struct ScheduleOptions {
@@ -35,6 +47,10 @@ pub struct ScheduleOptions {
     pub calib_mode: CalibMode,
     pub rayleigh_mode: RayleighMode,
     pub lut_dir: Option<PathBuf>,
+    /// Optional pre-loaded Rayleigh LUT set; skips disk reload when `Some`.
+    pub rayleigh_set: Option<Arc<RayleighBandSet>>,
+    /// Optional shared Rayon thread pool; skips creating/destroying a pool when `Some`.
+    pub thread_pool: Option<Arc<rayon::ThreadPool>>,
     pub allow_sharpen: bool,
     pub angle_coarse_step: usize,
     pub night_background: Option<Arc<NightBackground>>,
@@ -50,6 +66,8 @@ impl Default for ScheduleOptions {
             calib_mode: CalibMode::Nominal,
             rayleigh_mode: RayleighMode::LutRequired,
             lut_dir: None,
+            rayleigh_set: None,
+            thread_pool: None,
             allow_sharpen: true,
             angle_coarse_step: DEFAULT_ANGLE_COARSE_STEP,
             night_background: None,
@@ -144,20 +162,23 @@ impl TileScheduler {
 
         // Load Rayleigh LUTs (or analytic fallback) once before spawning workers.
         let rayleigh_bands = recipe.rayleigh_bands();
-        let rayleigh_set = if !rayleigh_bands.is_empty() {
-            Some(RayleighBandSet::load_for_bands(
-                dataset.sensor(),
-                &rayleigh_bands,
-                recipe.atmosphere(),
-                options.rayleigh_mode,
-                options.lut_dir.as_deref(),
-                &wavelengths_um,
-            )?)
+        let rayleigh_set: Option<Arc<RayleighBandSet>> = if !rayleigh_bands.is_empty() {
+            match options.rayleigh_set.as_ref() {
+                Some(preloaded) => Some(Arc::clone(preloaded)),
+                None => Some(Arc::new(RayleighBandSet::load_for_bands(
+                    dataset.sensor(),
+                    &rayleigh_bands,
+                    recipe.atmosphere(),
+                    options.rayleigh_mode,
+                    options.lut_dir.as_deref(),
+                    &wavelengths_um,
+                )?)),
+            }
         } else {
             None
         };
         let used_analytic_rayleigh = rayleigh_set
-            .as_ref()
+            .as_deref()
             .is_some_and(RayleighBandSet::used_analytic_fallback);
 
         let enable_sharpen = options.allow_sharpen
@@ -181,7 +202,7 @@ impl TileScheduler {
                     rows_per_strip,
                     &options,
                     sun_sat,
-                    rayleigh_set.as_ref(),
+                    rayleigh_set.as_deref(),
                     used_analytic_rayleigh,
                     enable_sharpen,
                     nir_wavelength_um,
@@ -194,13 +215,9 @@ impl TileScheduler {
 
         let width = target_area.width();
         let height = target_area.height();
-        let n_threads = if options.threads == 0 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, 8)
-        } else {
-            options.threads.max(1)
+        let n_threads = match options.thread_pool.as_ref() {
+            Some(pool) => pool.current_num_threads().max(1),
+            None => resolve_thread_count(options.threads),
         };
 
         // Group jobs by tile-row so all workers stay inside the same horizontal band,
@@ -240,16 +257,25 @@ impl TileScheduler {
         let max_tile_bytes = max_tile_pixels.saturating_mul(bpp).max(1);
         let channel_cap = ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2));
         let (tx, rx) = bounded::<RenderedTile>(channel_cap);
-        let rayleigh_ref = rayleigh_set.as_ref();
+        let rayleigh_ref = rayleigh_set.as_deref();
         let night_bg_ref = options.night_background.as_deref();
         let angle_step = options.angle_coarse_step;
         let resample_method = options.resample_method;
         let format = options.format;
 
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(n_threads)
-            .build()
-            .map_err(|e| ComposatError::Resample(format!("failed to create rayon pool: {e}")))?;
+        let owned_pool;
+        let pool: &rayon::ThreadPool = match options.thread_pool.as_ref() {
+            Some(p) => p.as_ref(),
+            None => {
+                owned_pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n_threads)
+                    .build()
+                    .map_err(|e| {
+                        ComposatError::Resample(format!("failed to create rayon pool: {e}"))
+                    })?;
+                &owned_pool
+            }
+        };
 
         let (write_res, prod_res): (Result<usize>, Result<()>) = std::thread::scope(|s| {
             let writer_handle = s.spawn(move || -> Result<usize> {

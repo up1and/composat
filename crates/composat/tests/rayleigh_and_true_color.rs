@@ -859,3 +859,122 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
     assert_eq!(out[2], quantize_unit_to_u8(12.0 / 100.0));
     assert_eq!(out[3], 255);
 }
+
+#[test]
+fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    let lut_dir = tmp.path().join("luts");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    std::fs::create_dir_all(&lut_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let w_hi = 64u16;
+    let h_hi = 64u16;
+    let w_lo = 32u16;
+    let h_lo = 32u16;
+    let b01 = vec![15u16; (w_lo as usize) * (h_lo as usize)];
+    let b02 = vec![15u16; (w_lo as usize) * (h_lo as usize)];
+    let b03 = vec![20u16; (w_hi as usize) * (h_hi as usize)];
+    let b04 = vec![25u16; (w_lo as usize) * (h_lo as usize)];
+
+    write_synth_vnir_bz2(&hsd_dir, "B01.DAT.bz2", 1, 0.4706, w_lo, h_lo, 40_932_550, 16.5, &b01);
+    write_synth_vnir_bz2(&hsd_dir, "B02.DAT.bz2", 2, 0.5100, w_lo, h_lo, 40_932_550, 16.5, &b02);
+    write_synth_vnir_bz2(&hsd_dir, "B03.DAT.bz2", 3, 0.6391, w_hi, h_hi, 81_865_100, 32.5, &b03);
+    write_synth_vnir_bz2(&hsd_dir, "B04.DAT.bz2", 4, 0.8639, w_lo, h_lo, 40_932_550, 16.5, &b04);
+
+    for (band, val) in [("B01", 4.0f32), ("B02", 3.0f32), ("B03", 2.0f32)] {
+        let lut = RayleighLut::new(
+            "us-standard",
+            "ahi",
+            band,
+            0,
+            vec![1.0, 5.0],
+            vec![1.0, 5.0],
+            vec![0.0, 180.0],
+            vec![val; 8],
+        )
+        .unwrap();
+        lut.write_to_file(lut_dir.join(format!("ahi_{band}_us-standard.rlut")))
+            .unwrap();
+    }
+
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_lut_dir(&lut_dir);
+    let base_opts = RenderOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 32,
+            tile_height: 32,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Rgba8,
+        rayleigh_mode: RayleighMode::LutRequired,
+        threads: 2,
+        ..Default::default()
+    };
+
+    let out1 = out_dir.join("out1.tif");
+    let rep1 = scene
+        .render_composite(&CompositeRequest::new("true_color", &out1), &base_opts)
+        .unwrap();
+    assert!(!rep1.stats.used_analytic_rayleigh);
+    let expected_img = decode_u8_tiff(&out1);
+
+    // Overwrite all .rlut files with corrupt bytes; any subsequent disk read fails immediately.
+    for band in ["B01", "B02", "B03"] {
+        std::fs::write(lut_dir.join(format!("ahi_{band}_us-standard.rlut")), b"CORRUPT").unwrap();
+    }
+
+    // Batch render_many with cached LUTs and same pool size.
+    let out2 = out_dir.join("out2.tif");
+    let out3 = out_dir.join("out3.tif");
+    let batch_reports = scene
+        .render_many(
+            &[
+                CompositeRequest::new("true_color", &out2),
+                CompositeRequest::new("true_color", &out3),
+            ],
+            &base_opts,
+        )
+        .unwrap();
+    for rep in &batch_reports {
+        assert!(!rep.stats.used_analytic_rayleigh);
+        assert_eq!(decode_u8_tiff(&rep.output_path), expected_img);
+    }
+
+    // Single render_composite with a different thread count still reuses cached LUTs.
+    let out4 = out_dir.join("out4.tif");
+    let rep4 = scene
+        .render_composite(
+            &CompositeRequest::new("true_color", &out4),
+            &RenderOptions {
+                threads: 3,
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+    assert!(!rep4.stats.used_analytic_rayleigh);
+    assert_eq!(decode_u8_tiff(&out4), expected_img);
+
+    // Switching RayleighMode bypasses LutRequired cache entries.
+    let out_analytic = out_dir.join("out_analytic.tif");
+    let rep_analytic = scene
+        .render_composite(
+            &CompositeRequest::new("true_color", &out_analytic),
+            &RenderOptions {
+                rayleigh_mode: RayleighMode::AnalyticOnly,
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+    assert!(rep_analytic.stats.used_analytic_rayleigh);
+
+    // clear_cache() invalidates the Rayleigh LUT cache so the corrupt files on disk are hit.
+    scene.clear_cache();
+    let out_after_clear = out_dir.join("out_after_clear.tif");
+    let err = scene.render_composite(
+        &CompositeRequest::new("true_color", &out_after_clear),
+        &base_opts,
+    );
+    assert!(err.is_err(), "expected error reading corrupted .rlut after clear_cache()");
+}
