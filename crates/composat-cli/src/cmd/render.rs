@@ -137,11 +137,11 @@ pub fn run(args: RenderArgs) -> CliResult {
                 max_memory_bytes: parse_memory_limit_bytes(&spec)?,
                 spill_dir,
             },
-            (None, Some(dir)) => BandStoreMode::SpillBacked {
+            (None, Some(dir)) => BandStoreMode::Auto {
                 cache_dir: Some(dir),
                 lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
             },
-            (None, None) => BandStoreMode::Auto,
+            (None, None) => BandStoreMode::auto(),
         }
     };
 

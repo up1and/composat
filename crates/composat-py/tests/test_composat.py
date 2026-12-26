@@ -171,8 +171,19 @@ class ComposatBindingTest(unittest.TestCase):
             composat.AreaDefinition.from_proj4("bad", "EPSG:4326", 0, 10, [0.0, 0.0, 1.0, 1.0])
 
     def test_scene_open_missing_path(self) -> None:
+        missing = "/tmp/definitely_missing_composat_dataset"
         with self.assertRaises(composat.ComposatError):
-            composat.Scene.open("/tmp/definitely_missing_composat_dataset")
+            composat.Scene.open(missing)
+
+        # store_mode validation runs before any disk I/O (ValueError, not ComposatError).
+        for kwargs in (
+            {"store_mode": "bogus"},
+            {"store_mode": "streaming", "memory_mb": 16},
+            {"store_mode": "streaming", "cache_dir": "/tmp/c"},
+            {"store_mode": "chunk_cached", "cache_dir": "/tmp/c"},
+        ):
+            with self.assertRaises(ValueError):
+                composat.Scene.open(missing, **kwargs)
 
     def test_scene_hsd_render_cog_and_cache_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,6 +258,22 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertFalse(s2.used_native_streaming)
             self.assertEqual(s1.store_stats.segments_decompressed, 1)
             self.assertEqual(s2.store_stats.segments_decompressed, 1)
+
+            # Default store_mode="auto" forwards cache_dir and memory_mb to SpillBacked.
+            auto_cache = root / "auto_cache"
+            auto_zero = composat.Scene.open([hsd_path], memory_mb=0, cache_dir=auto_cache)
+            az1 = auto_zero.render("B13", root / "az1.tif", target_area=area, tile_size=16, format="gray8")
+            az2 = auto_zero.render("B13", root / "az2.tif", target_area=area, tile_size=16, format="gray8")
+            self.assertTrue(auto_cache.is_dir())
+            self.assertGreater(az1.store_stats.bytes_spilled, 0)
+            self.assertEqual(az1.store_stats.segments_decompressed, 1)
+            self.assertEqual(az2.store_stats.segments_decompressed, 1)
+            self.assertEqual(auto_zero.store_stats().lru_hits, 0)
+
+            auto_cached = composat.Scene.open([hsd_path], memory_mb=16)
+            auto_cached.render("B13", root / "ac1.tif", target_area=area, tile_size=16, format="gray8")
+            auto_cached.render("B13", root / "ac2.tif", target_area=area, tile_size=16, format="gray8")
+            self.assertGreater(auto_cached.store_stats().lru_hits, 0)
 
             # Explicit store_mode="streaming" uses zero-temp-file NativeStreaming.
             stream_scene = composat.Scene.open([hsd_path], store_mode="streaming")

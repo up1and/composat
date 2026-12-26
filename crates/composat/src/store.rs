@@ -18,7 +18,10 @@ pub const DEFAULT_LRU_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 pub enum BandStoreMode {
     /// Use `SpillBacked` for sequential-segment datasets (HSD) and `ChunkCached` for random-chunk
     /// datasets (HDF5/NetCDF-4). `NativeStreaming` is explicit opt-in only.
-    Auto,
+    Auto {
+        cache_dir: Option<PathBuf>,
+        lru_budget_bytes: usize,
+    },
     /// Strict zero-temp-file sequential streaming only; random access returns an error.
     NativeStreaming,
     /// Decompress sequential compressed segments once to a temporary file and serve random reads via LRU.
@@ -35,9 +38,20 @@ pub enum BandStoreMode {
     ChunkCached { lru_budget_bytes: usize },
 }
 
+impl BandStoreMode {
+    /// Adaptive default: `SpillBacked` for sequential-segment datasets and `ChunkCached`
+    /// for random-chunk datasets, with default LRU budget and system temp dir.
+    pub fn auto() -> Self {
+        Self::Auto {
+            cache_dir: None,
+            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+        }
+    }
+}
+
 impl Default for BandStoreMode {
     fn default() -> Self {
-        Self::Auto
+        Self::auto()
     }
 }
 
@@ -446,9 +460,11 @@ impl BandStore {
             band_slots.insert(band, idx as u32);
         }
         let lru_budget = match &mode {
-            BandStoreMode::Auto => DEFAULT_LRU_BUDGET_BYTES,
             BandStoreMode::NativeStreaming => 0,
-            BandStoreMode::SpillBacked {
+            BandStoreMode::Auto {
+                lru_budget_bytes, ..
+            }
+            | BandStoreMode::SpillBacked {
                 lru_budget_bytes, ..
             }
             | BandStoreMode::ChunkCached { lru_budget_bytes } => *lru_budget_bytes,

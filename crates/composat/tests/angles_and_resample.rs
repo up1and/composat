@@ -314,7 +314,7 @@ fn test_native_multires_resample_parity_and_nan_safety() {
     write_synth_geos_band(tmp.path(), "B01_1KM.DAT", 1, dw as u16, dw as u16, cfac_d, coff_d, &dst_px);
 
     let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
-    let store = BandStore::new(ds, BandStoreMode::Auto);
+    let store = BandStore::new(ds, BandStoreMode::auto());
 
     let b05 = BandKey::new("B05");
     let b01 = BandKey::new("B01");
@@ -443,7 +443,7 @@ fn test_cross_projection_resample_4326_and_lcc_minimal_io() {
     write_synth_geos_band(tmp.path(), "B02.DAT", 2, dim as u16, dim as u16, cfac, coff, &px_b2);
 
     let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
-    let store = BandStore::new(ds, BandStoreMode::Auto);
+    let store = BandStore::new(ds, BandStoreMode::auto());
     let b01 = BandKey::new("B01");
     let b02 = BandKey::new("B02");
     let r1 = BandResampler::new(&store, &b01, CalibMode::Nominal).unwrap();

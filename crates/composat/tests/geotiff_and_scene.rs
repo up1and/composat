@@ -743,7 +743,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
     let b13_key = composat::BandKey::new("B13");
     let b13_src =
-        composat::store::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::Auto)
+        composat::store::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::auto())
             .open_band(&b13_key)
             .unwrap();
     let b13_lut = b13_src
@@ -2070,4 +2070,46 @@ fn test_scene_open_files_autodetect_and_validation() {
     let scene = Scene::open_files(&[hsd_path]).unwrap();
     assert_eq!(scene.dataset().sensor().name(), "AHI");
     assert_eq!(scene.dataset().available_bands().len(), 1);
+}
+
+#[test]
+fn test_auto_store_mode_forwards_cache_dir_and_lru_budget() {
+    let dir = TempDir::new().unwrap();
+    let hsd_name = "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2";
+    let pixels = vec![1000u16; 32 * 32];
+    write_synth_ir_bz2(dir.path(), hsd_name, 13, 10.4, 32, 32, &pixels);
+
+    let cache_dir = dir.path().join("auto_cache");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    assert!(!cache_dir.exists());
+
+    let scene = Scene::from_hsd_dir(dir.path())
+        .unwrap()
+        .with_band_store(BandStoreMode::Auto {
+            cache_dir: Some(cache_dir.clone()),
+            lru_budget_bytes: 0,
+        });
+
+    let opts = RenderOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 16,
+            tile_height: 16,
+        },
+        format: PixelFormat::Gray8 { nodata: 0 },
+        ..RenderOptions::default()
+    };
+
+    let rep1 = scene
+        .render("B13", out_dir.join("r1.tif"), &opts)
+        .unwrap();
+    let rep2 = scene
+        .render("B13", out_dir.join("r2.tif"), &opts)
+        .unwrap();
+
+    assert!(cache_dir.is_dir(), "expected auto cache_dir to be created for spill files");
+    assert!(rep1.store_stats.bytes_spilled > 0);
+    assert_eq!(rep1.store_stats.segments_decompressed, 1);
+    assert_eq!(rep2.store_stats.segments_decompressed, 1);
+    assert_eq!(rep2.store_stats.lru_hits, 0, "expected lru_budget_bytes=0 to disable LRU hits");
 }

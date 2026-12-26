@@ -171,7 +171,8 @@ impl HsdBandSource {
         }
 
         let cache_dir = match &self.mode {
-            BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
+            BandStoreMode::Auto { cache_dir, .. }
+            | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
             _ => None,
         };
         self.decompress_segment_to_spill(&seg.path, data_offset, byte_order, data_bytes, cache_dir)

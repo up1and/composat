@@ -338,7 +338,7 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
         }
     };
 
-    let store = BandStore::new(ds, BandStoreMode::Auto);
+    let store = BandStore::new(ds, BandStoreMode::auto());
     let resampler = BandResampler::new(&store, &args.band, CalibMode::Nominal)?;
     let strategy = resampler.strategy_for(&target_area);
 

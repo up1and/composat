@@ -40,40 +40,45 @@ fn parse_store_mode(
     memory_mb: Option<usize>,
     cache_dir: Option<PathBuf>,
 ) -> PyResult<BandStoreMode> {
-    let mb_to_bytes = |mb: usize| -> PyResult<usize> {
-        mb.checked_mul(1024 * 1024)
-            .ok_or_else(|| PyValueError::new_err(format!("memory_mb overflow: {mb}")))
+    let resolve_budget = |mb: Option<usize>| -> PyResult<usize> {
+        match mb {
+            Some(mb) => mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| PyValueError::new_err(format!("memory_mb overflow: {mb}"))),
+            None => Ok(DEFAULT_LRU_BUDGET_BYTES),
+        }
     };
 
     match normalize_opt(mode).as_str() {
-        "auto" => Ok(BandStoreMode::Auto),
-        "streaming" | "native_streaming" => Ok(BandStoreMode::NativeStreaming),
-        "spill" | "spill_backed" => {
-            let lru_budget_bytes = match memory_mb {
-                Some(mb) => mb_to_bytes(mb)?,
-                None => DEFAULT_LRU_BUDGET_BYTES,
-            };
-            Ok(BandStoreMode::SpillBacked {
-                cache_dir,
-                lru_budget_bytes,
-            })
+        "auto" => Ok(BandStoreMode::Auto {
+            cache_dir,
+            lru_budget_bytes: resolve_budget(memory_mb)?,
+        }),
+        "streaming" | "native_streaming" => {
+            if memory_mb.is_some() || cache_dir.is_some() {
+                return Err(PyValueError::new_err(
+                    "store_mode='streaming' cannot be combined with memory_mb or cache_dir",
+                ));
+            }
+            Ok(BandStoreMode::NativeStreaming)
         }
-        "memory" | "memory_bounded" => {
-            let max_memory_bytes = match memory_mb {
-                Some(mb) => mb_to_bytes(mb)?,
-                None => DEFAULT_LRU_BUDGET_BYTES,
-            };
-            Ok(BandStoreMode::MemoryBounded {
-                max_memory_bytes,
-                spill_dir: cache_dir,
-            })
-        }
+        "spill" | "spill_backed" => Ok(BandStoreMode::SpillBacked {
+            cache_dir,
+            lru_budget_bytes: resolve_budget(memory_mb)?,
+        }),
+        "memory" | "memory_bounded" => Ok(BandStoreMode::MemoryBounded {
+            max_memory_bytes: resolve_budget(memory_mb)?,
+            spill_dir: cache_dir,
+        }),
         "chunk_cached" => {
-            let lru_budget_bytes = match memory_mb {
-                Some(mb) => mb_to_bytes(mb)?,
-                None => DEFAULT_LRU_BUDGET_BYTES,
-            };
-            Ok(BandStoreMode::ChunkCached { lru_budget_bytes })
+            if cache_dir.is_some() {
+                return Err(PyValueError::new_err(
+                    "store_mode='chunk_cached' cannot be combined with cache_dir",
+                ));
+            }
+            Ok(BandStoreMode::ChunkCached {
+                lru_budget_bytes: resolve_budget(memory_mb)?,
+            })
         }
         other => Err(PyValueError::new_err(format!(
             "unsupported store_mode '{other}' (expected auto, streaming, spill, memory, or chunk_cached)"
@@ -133,32 +138,6 @@ fn build_render_options(
         threads,
         ..RenderOptions::default()
     })
-}
-
-fn configure_scene(
-    mut scene: CoreScene,
-    lut_dir: Option<PathBuf>,
-    recipes: Option<PathBuf>,
-    night_background: Option<PathBuf>,
-    store_mode: &str,
-    memory_mb: Option<usize>,
-    cache_dir: Option<PathBuf>,
-) -> PyResult<CoreScene> {
-    let mode_norm = normalize_opt(store_mode);
-    if mode_norm != "auto" || memory_mb.is_some() || cache_dir.is_some() {
-        let mode = parse_store_mode(store_mode, memory_mb, cache_dir)?;
-        scene = scene.with_band_store(mode);
-    }
-    if let Some(dir) = lut_dir {
-        scene = scene.with_lut_dir(dir);
-    }
-    if let Some(path) = recipes {
-        scene = scene.with_recipes_from_file(path).map_err(to_py_err)?;
-    }
-    if let Some(path) = night_background {
-        scene = scene.with_night_background(path).map_err(to_py_err)?;
-    }
-    Ok(scene)
 }
 
 #[derive(FromPyObject)]
@@ -457,21 +436,23 @@ impl Scene {
         memory_mb: Option<usize>,
         cache_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
-        let store_mode_owned = store_mode.to_string();
+        let band_store_mode = parse_store_mode(store_mode, memory_mb, cache_dir)?;
         let inner = py.detach(move || {
-            let scene = match path_or_paths {
+            let mut scene = match path_or_paths {
                 PathOrPaths::Single(path) => CoreScene::open(&path).map_err(to_py_err)?,
                 PathOrPaths::Many(paths) => CoreScene::open_files(&paths).map_err(to_py_err)?,
-            };
-            configure_scene(
-                scene,
-                lut_dir,
-                recipes,
-                night_background,
-                &store_mode_owned,
-                memory_mb,
-                cache_dir,
-            )
+            }
+            .with_band_store(band_store_mode);
+            if let Some(dir) = lut_dir {
+                scene = scene.with_lut_dir(dir);
+            }
+            if let Some(path) = recipes {
+                scene = scene.with_recipes_from_file(path).map_err(to_py_err)?;
+            }
+            if let Some(path) = night_background {
+                scene = scene.with_night_background(path).map_err(to_py_err)?;
+            }
+            Ok::<_, PyErr>(scene)
         })?;
         Ok(Self { inner })
     }

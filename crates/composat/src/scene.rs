@@ -17,7 +17,7 @@ use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
 use crate::scheduler::{resolve_thread_count, RenderStats, ScheduleOptions, TileScheduler};
-use crate::store::{BandStore, BandStoreMode, StoreStats, DEFAULT_LRU_BUDGET_BYTES};
+use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
     TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
@@ -234,7 +234,7 @@ impl Scene {
         let registry = RecipeRegistry::builtin_for(dataset.sensor())?;
         Ok(Self {
             dataset,
-            store_mode: BandStoreMode::Auto,
+            store_mode: BandStoreMode::auto(),
             cached_store: Mutex::new(None),
             rayleigh_cache: Mutex::new(HashMap::new()),
             thread_pool: CachedThreadPool::new(),
@@ -458,13 +458,16 @@ impl Scene {
 
         // Resolve adaptive BandStoreMode based on dataset access pattern.
         let effective_mode = match &self.store_mode {
-            BandStoreMode::Auto => match self.dataset.access_pattern() {
+            BandStoreMode::Auto {
+                cache_dir,
+                lru_budget_bytes,
+            } => match self.dataset.access_pattern() {
                 BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
-                    lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                    lru_budget_bytes: *lru_budget_bytes,
                 },
                 BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked {
-                    cache_dir: None,
-                    lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                    cache_dir: cache_dir.clone(),
+                    lru_budget_bytes: *lru_budget_bytes,
                 },
             },
             other => other.clone(),
@@ -499,7 +502,8 @@ impl Scene {
         };
 
         let cog_spool_dir: Option<&Path> = match &self.store_mode {
-            BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
+            BandStoreMode::Auto { cache_dir, .. }
+            | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
             BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
             _ => None,
         };
