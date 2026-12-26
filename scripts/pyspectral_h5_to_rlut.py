@@ -1,4 +1,4 @@
-"""Convert pyspectral HDF5 Rayleigh LUTs (convolved with AHI RSR) to satrs `.rlut` files.
+"""Convert pyspectral HDF5 Rayleigh LUTs (convolved with AHI RSR) to composat `.rlut` files.
 
 Binary format (`SRLT` v1, Little-Endian):
   [0..4]   magic = b"SRLT"
@@ -41,12 +41,12 @@ def default_cache_dir() -> Path:
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA")
         if local:
-            return Path(local) / "satrs" / "luts"
-        return Path.home() / ".cache" / "satrs" / "luts"
+            return Path(local) / "composat" / "luts"
+        return Path.home() / ".cache" / "composat" / "luts"
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
-        return Path(xdg) / "satrs" / "luts"
-    return Path.home() / ".cache" / "satrs" / "luts"
+        return Path(xdg) / "composat" / "luts"
+    return Path.home() / ".cache" / "composat" / "luts"
 
 
 def write_rlut(
@@ -227,7 +227,7 @@ def extract_lut_axes(ray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Convert pyspectral Rayleigh HDF5 LUTs to satrs .rlut binary files."
+        description="Convert pyspectral Rayleigh HDF5 LUTs to composat .rlut binary files."
     )
     parser.add_argument("--platform", default="Himawari-8", help="Satellite platform (default: Himawari-8)")
     parser.add_argument("--sensor", default="ahi", help="Sensor name (default: ahi)")

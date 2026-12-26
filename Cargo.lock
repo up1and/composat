@@ -188,6 +188,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "composat-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "composat-core",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "composat-core"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "crossbeam-channel",
+ "flate2",
+ "hdf5-pure",
+ "mzstd",
+ "proj4rs",
+ "rayon",
+ "serde",
+ "serde-saphyr",
+ "tempfile",
+ "thiserror",
+ "tiff",
+ "toml",
+ "tracing",
+ "weezl",
+]
+
+[[package]]
 name = "console_log"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -671,37 +702,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "satrs-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "satrs-core",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "satrs-core"
-version = "0.1.0"
-dependencies = [
- "bzip2",
- "crossbeam-channel",
- "flate2",
- "hdf5-pure",
- "mzstd",
- "proj4rs",
- "rayon",
- "serde",
- "serde-saphyr",
- "tempfile",
- "thiserror",
- "tiff",
- "toml",
- "tracing",
- "weezl",
-]
 
 [[package]]
 name = "scopeguard"

@@ -1,4 +1,4 @@
-"""Benchmark and compare `satrs` composite GeoTIFF outputs against `satpy`.
+"""Benchmark and compare `composat` composite GeoTIFF outputs against `satpy`.
 
 Measures wall time, peak RSS, dimension/CRS parity, and pixel-level MAE / RMSE /
 MaxAbsDiff / p99 error across one or more Himawari-8/9 AHI composites.
@@ -26,8 +26,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 
-def default_satrs_bin() -> Path:
-    exe = "satrs.exe" if os.name == "nt" else "satrs"
+def default_composat_bin() -> Path:
+    exe = "composat.exe" if os.name == "nt" else "composat"
     return Path("target") / "release" / exe
 
 
@@ -88,7 +88,7 @@ def read_geotiff(path: Path) -> Tuple[np.ndarray, Optional[Tuple[float, ...]]]:
 def compute_metrics(a: np.ndarray, b: np.ndarray) -> Dict[str, float]:
     """Compare two (H, W, C) u8 arrays (masking alpha==0 pixels when 4-channel)."""
     if a.shape[:2] != b.shape[:2]:
-        raise ValueError(f"Shape mismatch: satrs={a.shape} vs satpy={b.shape}")
+        raise ValueError(f"Shape mismatch: composat={a.shape} vs satpy={b.shape}")
 
     if a.shape[2] == 4 and b.shape[2] == 4:
         mask = (a[:, :, 3] > 0) & (b[:, :, 3] > 0)
@@ -154,9 +154,9 @@ def render_with_satpy(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compare satrs outputs against Satpy.")
+    parser = argparse.ArgumentParser(description="Compare composat outputs against Satpy.")
     parser.add_argument("--hsd-dir", type=Path, required=True)
-    parser.add_argument("--satrs-bin", type=Path, default=default_satrs_bin())
+    parser.add_argument("--composat-bin", type=Path, default=default_composat_bin())
     parser.add_argument(
         "--composites",
         default="true_color,airmass,dust,ash,night_microphysics,convection",
@@ -172,18 +172,18 @@ def main() -> int:
     args = parser.parse_args()
 
     composites = [c.strip() for c in args.composites.split(",") if c.strip()]
-    satrs_dir = args.out_dir / "satrs"
-    satrs_dir.mkdir(parents=True, exist_ok=True)
+    composat_dir = args.out_dir / "composat"
+    composat_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
-        str(args.satrs_bin),
+        str(args.composat_bin),
         "render",
         "-i",
         str(args.hsd_dir),
         "-c",
         ",".join(composites),
         "--out-dir",
-        str(satrs_dir),
+        str(composat_dir),
         "--rayleigh-fallback",
         args.rayleigh_fallback,
         "--threads",
@@ -200,14 +200,14 @@ def main() -> int:
     if args.resolution is not None:
         cmd += ["--resolution", str(args.resolution)]
 
-    print(f"Running satrs: {' '.join(cmd)}")
-    rc, satrs_s, satrs_rss_mb, stdout, stderr = run_with_peak_rss(cmd)
+    print(f"Running composat: {' '.join(cmd)}")
+    rc, composat_s, composat_rss_mb, stdout, stderr = run_with_peak_rss(cmd)
     if stdout:
         print(stdout.strip())
     if rc != 0:
         print(stderr, file=sys.stderr)
         return rc
-    print(f"satrs elapsed={satrs_s:.2f}s | peak_rss={satrs_rss_mb:.2f} MB\n")
+    print(f"composat elapsed={composat_s:.2f}s | peak_rss={composat_rss_mb:.2f} MB\n")
 
     try:
         import satpy  # noqa: F401
@@ -230,7 +230,7 @@ def main() -> int:
     print("| Composite | Shape | Overlap % | MAE (u8) | RMSE (u8) | P99 (u8) | Max (u8) |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
     for comp in composites:
-        a, _ = read_geotiff(satrs_dir / f"{comp}.tif")
+        a, _ = read_geotiff(composat_dir / f"{comp}.tif")
         b, _ = read_geotiff(satpy_paths[comp])
         m = compute_metrics(a, b)
         print(
