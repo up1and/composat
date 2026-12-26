@@ -81,16 +81,6 @@ impl BandSource for FciBandSource {
         BandAccessPattern::RandomChunks
     }
 
-    fn ensure_complete(&self) -> Result<()> {
-        if self.entry.chunks.is_empty() {
-            return Err(ComposatError::Store(format!(
-                "FCI band {} has no chunks loaded",
-                self.entry.meta.key
-            )));
-        }
-        Ok(())
-    }
-
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
         if matches!(self.mode, BandStoreMode::NativeStreaming) {
             return Err(ComposatError::Store(

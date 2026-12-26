@@ -529,10 +529,6 @@ fn test_incomplete_segments_detected() {
     let segs = ds.band(BandId::B03).unwrap();
     assert!(!segs.is_complete());
     assert_eq!(segs.missing_segments(), &[2]);
-    assert!(matches!(
-        segs.ensure_complete(),
-        Err(ComposatError::IncompleteSegments { .. })
-    ));
 }
 
 #[test]
@@ -668,15 +664,9 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     assert!((sub_area.extent()[3] - full_y_top).abs() < 1e-6);
     assert!((sub_area.extent()[1] - full_y_bot).abs() < 1e-6);
 
-    // BandSegments::ensure_complete() still reports incomplete sets for callers that need strict checks.
-    assert!(matches!(
-        segs.ensure_complete(),
-        Err(ComposatError::IncompleteSegments { .. })
-    ));
-
     // Partial contiguous subsets are supported by default for both SpillBacked and NativeStreaming.
     let contig_partial: Arc<dyn SatelliteDataset> = Arc::new(contig_ds);
-    assert!(contig_partial.ensure_band_complete(&b13).is_ok());
+    assert!(contig_partial.band_meta(&b13).is_ok());
     assert!(contig_partial.band_supports_streaming(&b13));
 
     let expected_s02_s03 = &full_pixels[4 * width..12 * width];

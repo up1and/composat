@@ -131,13 +131,12 @@ impl TileScheduler {
             )));
         }
 
-        // Check whether all required bands are available and complete.
+        // Check whether all required bands are available.
         let calib_target = recipe.calibration_target();
         let dataset = store.dataset();
         let mut band_resamplers = Vec::with_capacity(required_bands.len());
         let mut wavelengths_um = Vec::with_capacity(required_bands.len());
         for band in &required_bands {
-            dataset.ensure_band_complete(band)?;
             let meta = dataset.band_meta(band)?;
             wavelengths_um.push((band.clone(), meta.central_wavelength_um));
             band_resamplers.push(BandResampler::new_with_target(
@@ -451,7 +450,6 @@ impl TileScheduler {
         let mut luts = Vec::with_capacity(required_bands.len());
         for band in required_bands {
             let source = store.open_band(band)?;
-            source.ensure_complete()?;
             luts.push(source.build_calibrator(options.calib_mode, calib_target)?);
             streams.push(store.stream_rows(band, rows_per_strip)?);
         }

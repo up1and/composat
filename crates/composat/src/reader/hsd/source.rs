@@ -241,10 +241,6 @@ impl BandSource for HsdBandSource {
         BandAccessPattern::SequentialSegments
     }
 
-    fn ensure_complete(&self) -> Result<()> {
-        Ok(())
-    }
-
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
         if matches!(self.mode, BandStoreMode::NativeStreaming) {
             return Err(ComposatError::Store(
@@ -252,7 +248,6 @@ impl BandSource for HsdBandSource {
             ));
         }
 
-        self.ensure_complete()?;
         let width = self.segs.width();
         let height = self.segs.height();
         if x.checked_add(w).is_none_or(|end| end > width)

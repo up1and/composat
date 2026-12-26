@@ -348,7 +348,6 @@ impl Scene {
         let req_bands = recipe.required_bands();
         let mut wavelengths_um = Vec::with_capacity(req_bands.len());
         for band in &req_bands {
-            self.dataset.ensure_band_complete(band)?;
             let meta = self.dataset.band_meta(band)?;
             wavelengths_um.push((band.clone(), meta.central_wavelength_um));
         }
@@ -534,12 +533,10 @@ impl Scene {
                 }
             }
         }
-        // Otherwise look for any complete band in the dataset at `target_res`.
+        // Otherwise look for any available band in the dataset at `target_res`.
         for band in self.dataset.available_bands() {
             if let Ok(meta) = self.dataset.band_meta(&band) {
-                if meta.nominal_resolution_m == target_res
-                    && self.dataset.ensure_band_complete(&band).is_ok()
-                {
+                if meta.nominal_resolution_m == target_res {
                     return Ok(meta.area.clone());
                 }
             }

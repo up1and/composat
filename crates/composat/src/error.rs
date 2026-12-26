@@ -26,14 +26,6 @@ pub enum ComposatError {
     #[error("Band {0} not found in dataset")]
     BandNotFound(BandKey),
 
-    #[error("Incomplete segments for band {band}: found {found}/{expected} (missing: {missing:?})")]
-    IncompleteSegments {
-        band: BandKey,
-        found: usize,
-        expected: usize,
-        missing: Vec<u8>,
-    },
-
     #[error("Invalid row range for band {band}: start={start}, count={count}, height={height}")]
     InvalidRowRange {
         band: BandKey,

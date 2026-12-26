@@ -523,7 +523,6 @@ impl BandStore {
             return Err(ComposatError::Store("strip_rows must be > 0".to_string()));
         }
         let src = self.open_band(band)?;
-        src.ensure_complete()?;
         match src.stream_rows(strip_rows) {
             Some(res) => res,
             None => Err(ComposatError::Store(format!(
@@ -565,7 +564,6 @@ impl BandStore {
         }
 
         let src = self.open_band(band)?;
-        src.ensure_complete()?;
         let width = src.width();
         let height = src.height();
 

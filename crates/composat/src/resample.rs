@@ -273,7 +273,6 @@ impl BandResampler {
         target: CalibrationTarget,
     ) -> Result<Self> {
         let source = store.open_band(band)?;
-        source.ensure_complete()?;
         let src_area = source.meta().area.clone();
         let lut = source.build_calibrator(calib_mode, target)?;
         Ok(Self {

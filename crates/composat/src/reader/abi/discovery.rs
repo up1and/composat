@@ -464,14 +464,6 @@ impl SatelliteDataset for AbiDataset {
             .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
     }
 
-    fn ensure_band_complete(&self, band: &BandKey) -> Result<()> {
-        if self.bands.contains_key(band) {
-            Ok(())
-        } else {
-            Err(ComposatError::BandNotFound(band.clone()))
-        }
-    }
-
     #[inline]
     fn access_pattern(&self) -> BandAccessPattern {
         BandAccessPattern::RandomChunks

@@ -827,19 +827,6 @@ impl SatelliteDataset for FciDataset {
             .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
     }
 
-    fn ensure_band_complete(&self, band: &BandKey) -> Result<()> {
-        let entry = self
-            .bands
-            .get(band)
-            .ok_or_else(|| ComposatError::BandNotFound(band.clone()))?;
-        if entry.chunks.is_empty() {
-            return Err(ComposatError::Store(format!(
-                "FCI band {band} has no chunks loaded"
-            )));
-        }
-        Ok(())
-    }
-
     #[inline]
     fn access_pattern(&self) -> BandAccessPattern {
         BandAccessPattern::RandomChunks

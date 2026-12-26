@@ -65,11 +65,6 @@ pub trait BandSource: Send + Sync {
     /// Build a 65536-entry DN-to-physical-unit calibration lookup table for this band.
     fn build_calibrator(&self, mode: CalibMode, target: CalibrationTarget)
         -> Result<CalibrationLut>;
-
-    /// Validate that all required files/segments/chunks for this band are present.
-    fn ensure_complete(&self) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Sensor-agnostic satellite dataset exposing metadata and per-band `BandSource` handles.
@@ -80,7 +75,6 @@ pub trait SatelliteDataset: Send + Sync {
     fn satellite_position(&self) -> SatellitePosition;
     fn available_bands(&self) -> Vec<BandKey>;
     fn band_meta(&self, band: &BandKey) -> Result<&BandMeta>;
-    fn ensure_band_complete(&self, band: &BandKey) -> Result<()>;
 
     fn band_supports_streaming(&self, _band: &BandKey) -> bool {
         false

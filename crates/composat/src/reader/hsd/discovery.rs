@@ -220,18 +220,6 @@ impl BandSegments {
         let name = format!("himawari_geos_{}x{}", self.width, self.height);
         AreaDefinition::from_geos_grid(name, geos, self.width, self.height, self.first_line_0)
     }
-
-    pub fn ensure_complete(&self) -> Result<()> {
-        if !self.is_complete() {
-            return Err(ComposatError::IncompleteSegments {
-                band: BandKey::from(self.band),
-                found: self.segments.len(),
-                expected: self.expected_segments,
-                missing: self.missing_segments.clone(),
-            });
-        }
-        Ok(())
-    }
 }
 
 /// Discovered Himawari HSD dataset grouping all available bands and segments.
@@ -387,15 +375,6 @@ impl SatelliteDataset for HsdDataset {
         self.metas
             .get(band)
             .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
-    }
-
-    fn ensure_band_complete(&self, band: &BandKey) -> Result<()> {
-        let id = band
-            .as_str()
-            .parse::<BandId>()
-            .map_err(|_| ComposatError::BandNotFound(band.clone()))?;
-        self.band(id)?;
-        Ok(())
     }
 
     fn band_supports_streaming(&self, band: &BandKey) -> bool {

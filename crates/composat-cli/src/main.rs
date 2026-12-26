@@ -700,28 +700,25 @@ fn cmd_verify_geo(
     method: CliResampleMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ds: Arc<dyn SatelliteDataset> = Scene::open(input)?.dataset_arc();
-    ds.ensure_band_complete(&band)?;
     let meta = ds.band_meta(&band)?.clone();
 
     println!("=== Native GEOS AreaDefinitions ===");
     for b in ds.available_bands() {
         if let Ok(m) = ds.band_meta(&b) {
-            if ds.ensure_band_complete(&b).is_ok() {
-                let area = &m.area;
-                let e = area.extent();
-                println!(
-                    "  {:<8} {:>5}x{:<5} extent=[{:.3}, {:.3}, {:.3}, {:.3}] px=({:.3}, {:.3}) m",
-                    b.as_str(),
-                    area.width(),
-                    area.height(),
-                    e[0],
-                    e[1],
-                    e[2],
-                    e[3],
-                    area.pixel_size_x(),
-                    area.pixel_size_y()
-                );
-            }
+            let area = &m.area;
+            let e = area.extent();
+            println!(
+                "  {:<8} {:>5}x{:<5} extent=[{:.3}, {:.3}, {:.3}, {:.3}] px=({:.3}, {:.3}) m",
+                b.as_str(),
+                area.width(),
+                area.height(),
+                e[0],
+                e[1],
+                e[2],
+                e[3],
+                area.pixel_size_x(),
+                area.pixel_size_y()
+            );
         }
     }
 
@@ -840,11 +837,7 @@ fn cmd_verify_geo(
         None => {
             let b01 = BandKey::new("B01");
             if let Ok(m) = ds.band_meta(&b01) {
-                if ds.ensure_band_complete(&b01).is_ok() {
-                    m.area.clone()
-                } else {
-                    native_area.clone()
-                }
+                m.area.clone()
             } else {
                 native_area.clone()
             }
