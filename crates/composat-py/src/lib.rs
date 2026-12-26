@@ -5,9 +5,9 @@ use std::str::FromStr;
 use composat::store::DEFAULT_LRU_BUDGET_BYTES;
 use composat::{
     ahi_segments_for_bbox as core_ahi_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
-    BandStoreMode, BigTiffMode, CalibMode, CompositeRequest as CoreCompositeRequest, Compression,
-    PixelFormat, RayleighMode, RecipeRegistry, RenderOptions, RenderReport as CoreRenderReport,
-    ResampleMethod, Scene as CoreScene, SensorKind, StoreStats as CoreStoreStats, TiffLayout,
+    BandStoreMode, BigTiffMode, CalibMode, Compression, PixelFormat, RayleighMode, RecipeRegistry,
+    RenderOptions, RenderReport as CoreRenderReport, ResampleMethod, Scene as CoreScene,
+    SensorKind, StoreStats as CoreStoreStats, TiffLayout,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -156,6 +156,7 @@ fn build_layout(tile_size: usize, stripped_rows: Option<usize>) -> PyResult<Tiff
 #[allow(clippy::too_many_arguments)]
 fn build_render_options(
     target_area: Option<AreaDefinition>,
+    enhancement: Option<String>,
     native_resolution_m: Option<u32>,
     cog: bool,
     tile_size: usize,
@@ -172,6 +173,7 @@ fn build_render_options(
 ) -> PyResult<RenderOptions> {
     Ok(RenderOptions {
         target_area: target_area.map(|a| a.inner),
+        enhancement,
         native_resolution_m,
         layout: build_layout(tile_size, stripped_rows)?,
         compression: parse_compression(compression)?,
@@ -217,12 +219,6 @@ fn configure_scene(
 enum StringOrList {
     Single(String),
     Many(Vec<String>),
-}
-
-#[derive(FromPyObject)]
-enum RequestInput {
-    Request(CompositeRequest),
-    Pair(String, PathBuf),
 }
 
 /// Return the 1-based Himawari AHI full-disk segment numbers covering `bbox` (`[lon_min, lat_min, lon_max, lat_max]`).
@@ -345,65 +341,6 @@ impl AreaDefinition {
             self.inner.width(),
             self.inner.height(),
             self.inner.extent()
-        )
-    }
-}
-
-/// A single composite output request executed by `Scene.render_many`.
-#[derive(Clone)]
-#[pyclass(frozen, from_py_object)]
-struct CompositeRequest {
-    inner: CoreCompositeRequest,
-}
-
-#[pymethods]
-impl CompositeRequest {
-    #[new]
-    #[pyo3(signature = (composite, output_path, *, target_area = None, enhancement = None))]
-    fn new(
-        composite: String,
-        output_path: PathBuf,
-        target_area: Option<AreaDefinition>,
-        enhancement: Option<String>,
-    ) -> Self {
-        let mut inner = CoreCompositeRequest::new(composite, output_path);
-        if let Some(area) = target_area {
-            inner = inner.with_target_area(area.inner);
-        }
-        if let Some(enh) = enhancement {
-            inner = inner.with_enhancement(enh);
-        }
-        Self { inner }
-    }
-
-    #[getter]
-    fn composite(&self) -> String {
-        self.inner.composite.clone()
-    }
-
-    #[getter]
-    fn output_path(&self) -> String {
-        self.inner.output_path.to_string_lossy().into_owned()
-    }
-
-    #[getter]
-    fn target_area(&self) -> Option<AreaDefinition> {
-        self.inner
-            .target_area
-            .clone()
-            .map(|inner| AreaDefinition { inner })
-    }
-
-    #[getter]
-    fn enhancement(&self) -> Option<String> {
-        self.inner.enhancement.clone()
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "CompositeRequest(composite={:?}, output_path={:?})",
-            self.inner.composite,
-            self.inner.output_path.to_string_lossy()
         )
     }
 }
@@ -752,12 +689,9 @@ impl Scene {
         allow_sharpen: bool,
         threads: usize,
     ) -> PyResult<RenderReport> {
-        let mut req = CoreCompositeRequest::new(composite, output_path);
-        if let Some(enh) = enhancement {
-            req = req.with_enhancement(enh);
-        }
         let opts = build_render_options(
             target_area,
+            enhancement,
             native_resolution_m,
             cog,
             tile_size,
@@ -773,78 +707,9 @@ impl Scene {
             threads,
         )?;
         let report = py
-            .detach(|| self.inner.render_composite(&req, &opts))
+            .detach(|| self.inner.render(&composite, &output_path, &opts))
             .map_err(to_py_err)?;
         Ok(RenderReport::from(report))
-    }
-
-    #[pyo3(signature = (
-        requests,
-        *,
-        target_area = None,
-        native_resolution_m = None,
-        cog = false,
-        tile_size = 512,
-        stripped_rows = None,
-        compression = "deflate",
-        format = "rgba8",
-        nodata = 0,
-        bigtiff = "auto",
-        resample = "bilinear",
-        calib = "nominal",
-        rayleigh = "lut_required",
-        allow_sharpen = true,
-        threads = 0,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn render_many(
-        &self,
-        py: Python<'_>,
-        requests: Vec<RequestInput>,
-        target_area: Option<AreaDefinition>,
-        native_resolution_m: Option<u32>,
-        cog: bool,
-        tile_size: usize,
-        stripped_rows: Option<usize>,
-        compression: &str,
-        format: &str,
-        nodata: u8,
-        bigtiff: &str,
-        resample: &str,
-        calib: &str,
-        rayleigh: &str,
-        allow_sharpen: bool,
-        threads: usize,
-    ) -> PyResult<Vec<RenderReport>> {
-        let reqs: Vec<CoreCompositeRequest> = requests
-            .into_iter()
-            .map(|r| match r {
-                RequestInput::Request(req) => req.inner,
-                RequestInput::Pair(composite, output_path) => {
-                    CoreCompositeRequest::new(composite, output_path)
-                }
-            })
-            .collect();
-        let opts = build_render_options(
-            target_area,
-            native_resolution_m,
-            cog,
-            tile_size,
-            stripped_rows,
-            compression,
-            format,
-            nodata,
-            bigtiff,
-            resample,
-            calib,
-            rayleigh,
-            allow_sharpen,
-            threads,
-        )?;
-        let reports = py
-            .detach(|| self.inner.render_many(&reqs, &opts))
-            .map_err(to_py_err)?;
-        Ok(reports.into_iter().map(RenderReport::from).collect())
     }
 
     fn clear_cache(&self) {
@@ -871,7 +736,6 @@ fn _composat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ahi_segments_for_bbox, m)?)?;
     m.add_function(wrap_pyfunction!(required_bands, m)?)?;
     m.add_class::<AreaDefinition>()?;
-    m.add_class::<CompositeRequest>()?;
     m.add_class::<StoreStats>()?;
     m.add_class::<RenderReport>()?;
     m.add_class::<Scene>()?;

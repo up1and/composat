@@ -156,7 +156,7 @@ class ComposatBindingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             composat.required_bands("dust", sensor="unknown")
 
-    def test_area_and_request(self) -> None:
+    def test_area_definition(self) -> None:
         area = composat.AreaDefinition.from_lonlat_bbox("test", "EPSG:4326", [100.0, 10.0, 140.0, 40.0], 40, 30)
         self.assertEqual(area.name, "test")
         self.assertEqual((area.width, area.height), (40, 30))
@@ -169,12 +169,6 @@ class ComposatBindingTest(unittest.TestCase):
 
         with self.assertRaises(composat.ComposatError):
             composat.AreaDefinition.from_proj4("bad", "EPSG:4326", 0, 10, [0.0, 0.0, 1.0, 1.0])
-
-        req = composat.CompositeRequest("B13", "/tmp/out.tif", target_area=area, enhancement="default")
-        self.assertEqual(req.composite, "B13")
-        self.assertEqual(req.output_path, "/tmp/out.tif")
-        self.assertIsNotNone(req.target_area)
-        self.assertEqual(req.enhancement, "default")
 
     def test_scene_open_missing_path(self) -> None:
         with self.assertRaises(composat.ComposatError):
@@ -204,19 +198,30 @@ class ComposatBindingTest(unittest.TestCase):
 
             out2 = root / "b13_a.tif"
             out3 = root / "b13_b.tif"
-            reports = scene.render_many(
-                [("B13", out2), composat.CompositeRequest("B13", out3, target_area=area)],
-                target_area=area,
-                format="gray8",
-                tile_size=16,
-                cog=False,
-            )
-            self.assertEqual(len(reports), 2)
+            r2 = scene.render("B13", out2, target_area=area, format="gray8", tile_size=16, cog=False)
+            r3 = scene.render("B13", out3, target_area=area, format="gray8", tile_size=16, cog=False)
+            self.assertEqual(r2.composite, "B13")
+            self.assertEqual(r3.composite, "B13")
             self.assertTrue(out2.exists() and out3.exists())
             self.assertEqual(scene.store_stats().segments_decompressed, decompressed_after_first)
 
             scene.clear_cache()
             self.assertEqual(scene.store_stats().segments_decompressed, 0)
+
+            # Default store_mode="auto" with stripped native GEOS reuses SpillBacked cache across render() calls.
+            auto_scene = composat.Scene.from_hsd_files([hsd_path])
+            s1 = auto_scene.render("B13", root / "auto_s1.tif", stripped_rows=16, format="gray8")
+            s2 = auto_scene.render("B13", root / "auto_s2.tif", stripped_rows=16, format="gray8")
+            self.assertFalse(s1.used_native_streaming)
+            self.assertFalse(s2.used_native_streaming)
+            self.assertEqual(s1.store_stats.segments_decompressed, 1)
+            self.assertEqual(s2.store_stats.segments_decompressed, 1)
+
+            # Explicit store_mode="streaming" uses zero-temp-file NativeStreaming.
+            stream_scene = composat.Scene.from_hsd_files([hsd_path], store_mode="streaming")
+            sr = stream_scene.render("B13", root / "explicit_stream.tif", stripped_rows=16, format="float32")
+            self.assertTrue(sr.used_native_streaming)
+            self.assertEqual(sr.store_stats.bytes_spilled, 0)
 
 
 if __name__ == "__main__":

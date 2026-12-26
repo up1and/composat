@@ -141,7 +141,8 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 | `--size` | Target raster size `WxH` | derived from `--resolution` |
 | `--method` | Resampling kernel: `nearest` / `bilinear` | `bilinear` |
 | `--compression` | GeoTIFF codec: `deflate` / `zstd` / `lzw` / `none` | `deflate` |
-| `--layout` | Block layout: `tiled` / `stripped` | `tiled` |
+| `--layout` | Block layout: `tiled` / `stripped` | `tiled` (`stripped` with `--streaming`) |
+| `--streaming` | Zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`) | `false` |
 | `--tile-size` | Tile edge size (multiple of 16) or strip height in rows | `512` |
 | `--format` | Output pixel format: `rgba8` / `rgb8` / `gray8` / `float32` (`gray8`/`float32` require single band) | `rgba8` |
 | `--nodata` | `GDAL_NODATA` value in `rgb8` and `gray8` modes | `0` |
@@ -186,16 +187,11 @@ blue  = { expr = "B13",       min = 243.0, max = 293.0, gamma = 1.0 }
 ## Using as a Rust Library
 
 ```rust
-use composat::{CompositeRequest, RayleighMode, RenderOptions, Scene};
+use composat::{RayleighMode, RenderOptions, Scene};
 
 fn main() -> composat::Result<()> {
     let scene = Scene::open("data/hsd/HS_H09_20261225_0220_FLDK")?
         .with_lut_dir("./luts");
-
-    let requests = [
-        CompositeRequest::new("dust", "output/dust.tif"),
-        CompositeRequest::new("true_color", "output/true_color.tif"),
-    ];
 
     let options = RenderOptions {
         native_resolution_m: Some(1000),
@@ -203,8 +199,8 @@ fn main() -> composat::Result<()> {
         ..RenderOptions::default()
     };
 
-    let reports = scene.render_many(&requests, &options)?;
-    for r in reports {
+    for name in ["dust", "true_color"] {
+        let r = scene.render(name, format!("output/{name}.tif"), &options)?;
         println!(
             "{} -> {} ({}x{}, {:.2?})",
             r.composite,
@@ -235,12 +231,14 @@ scene = composat.Scene.open("data/hsd/HS_H09_20261225_0220_FLDK", lut_dir="./lut
 area = composat.AreaDefinition.from_lonlat_bbox_resolution(
     "east_asia", "EPSG:4326", [75, 0, 160, 55], 2000.0
 )
-reports = scene.render_many(
-    [("true_color", "output/true_color.tif"), ("dust", "output/dust.tif")],
-    target_area=area,
-    cog=True,
-    rayleigh="lut_or_analytic",
-)
+for name in ("true_color", "dust"):
+    scene.render(
+        name,
+        f"output/{name}.tif",
+        target_area=area,
+        cog=True,
+        rayleigh="lut_or_analytic",
+    )
 ```
 
 For selective regional downloads (e.g. fetching only needed Himawari AHI bands and HSD segments from object storage before rendering), use `composat.required_bands(["true_color", "dust"], sensor="ahi")` and `composat.ahi_segments_for_bbox([75, 0, 160, 55])`, then pass the downloaded paths to `composat.Scene.from_hsd_files(...)`.

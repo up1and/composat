@@ -11,8 +11,8 @@ use composat::reader::hsd::mjd_to_utc_string;
 use composat::reader::BandAccessPattern;
 use composat::store::{BandStore, BlockCacheKey, SharedBlockCache, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{
-    AreaDefinition, BandKey, BandStoreMode, CalibMode, CompositeRequest, RayleighMode,
-    RecipeRegistry, RenderOptions, SatelliteDataset, Scene, SensorKind,
+    AreaDefinition, BandKey, BandStoreMode, CalibMode, RayleighMode, RecipeRegistry, RenderOptions,
+    SatelliteDataset, Scene, SensorKind,
 };
 
 const NC_FILL_F32: f64 = 9.969_209_97e36;
@@ -496,7 +496,7 @@ fn test_real_meteosat12_fci_dataset_if_present() {
     for comp in ["true_color", "dust", "airmass", "day_microphysics", "fire_temperature"] {
         let out_path = out_dir.path().join(format!("{comp}.tif"));
         let report = scene
-            .render_composite(&CompositeRequest::new(comp, &out_path), &opts)
+            .render(comp, &out_path, &opts)
             .unwrap_or_else(|e| panic!("failed to render {comp}: {e}"));
         assert_eq!((report.width, report.height), (256, 256));
         assert!(out_path.metadata().unwrap().len() > 1024, "tiny TIFF for {comp}");

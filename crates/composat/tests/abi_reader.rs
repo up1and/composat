@@ -9,8 +9,8 @@ use composat::reader::hsd::mjd_to_utc_string;
 use composat::reader::BandAccessPattern;
 use composat::store::{BandStore, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{
-    AreaDefinition, BandKey, BandStoreMode, CalibMode, CompositeRequest, RayleighMode,
-    RecipeRegistry, RenderOptions, SatelliteDataset, Scene, SensorKind,
+    AreaDefinition, BandKey, BandStoreMode, CalibMode, RayleighMode, RecipeRegistry, RenderOptions,
+    SatelliteDataset, Scene, SensorKind,
 };
 
 fn build_synthetic_abi_file(
@@ -367,20 +367,15 @@ fn test_real_goes19_dataset_if_present() {
     )
     .unwrap();
     let scene = Scene::from_dataset(ds).unwrap();
-    let requests: Vec<CompositeRequest> = ["true_color", "dust", "day_microphysics", "fire_temperature"]
-        .into_iter()
-        .map(|name| {
-            CompositeRequest::new(name, out_dir.path().join(format!("{name}.tif")))
-                .with_target_area(crop.clone())
-        })
-        .collect();
     let opts = RenderOptions {
+        target_area: Some(crop),
         rayleigh_mode: RayleighMode::AnalyticOnly,
         ..RenderOptions::default()
     };
-    let reports = scene.render_many(&requests, &opts).expect("render GOES-19 crops");
-    assert_eq!(reports.len(), 4);
-    for r in reports {
+    for name in ["true_color", "dust", "day_microphysics", "fire_temperature"] {
+        let r = scene
+            .render(name, out_dir.path().join(format!("{name}.tif")), &opts)
+            .expect("render GOES-19 crops");
         let len = std::fs::metadata(&r.output_path).unwrap().len();
         assert!(len > 1024, "{} output unexpectedly small: {len}", r.composite);
     }

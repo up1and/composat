@@ -14,8 +14,8 @@ use composat::reader::hsd::header::{
 };
 use composat::recipe::CompositeKind;
 use composat::{
-    BandId, BandKey, ComposatError, CompositeRequest, Compression, PixelFormat, RayleighMode,
-    RecipeRegistry, RenderOptions, Scene, SensorKind, TiffLayout,
+    BandId, BandKey, ComposatError, Compression, PixelFormat, RayleighMode, RecipeRegistry,
+    RenderOptions, Scene, SensorKind, TiffLayout,
 };
 use tempfile::TempDir;
 use tiff::decoder::{Decoder, DecodingResult};
@@ -450,8 +450,9 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
     // 1. 500 m true_color -> uses .rlut and enables RatioSharpenedRGB.
     let out_500 = out_dir.join("tc_500.tif");
     let rep_500 = scene
-        .render_composite(
-            &CompositeRequest::new("true_color", &out_500),
+        .render(
+            "true_color",
+            &out_500,
             &RenderOptions {
                 layout: TiffLayout::Tiled {
                     tile_width: 32,
@@ -482,8 +483,9 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
     // 2. 1 km true_color -> automatically skips ratio sharpening.
     let out_1000 = out_dir.join("tc_1000.tif");
     let rep_1000 = scene
-        .render_composite(
-            &CompositeRequest::new("true_color", &out_1000),
+        .render(
+            "true_color",
+            &out_1000,
             &RenderOptions {
                 native_resolution_m: Some(1000),
                 layout: TiffLayout::Tiled {
@@ -522,8 +524,9 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
         .unwrap();
     let out_raw = out_dir.join("tc_raw.tif");
     let rep_raw = scene_no_lut
-        .render_composite(
-            &CompositeRequest::new("true_color_raw", &out_raw),
+        .render(
+            "true_color_raw",
+            &out_raw,
             &RenderOptions {
                 layout: TiffLayout::Tiled {
                     tile_width: 32,
@@ -577,8 +580,9 @@ fn test_sunz_reducer_and_natural_color_blue_sharpening() {
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
     let out_nat = out_dir.join("natural_color.tif");
     let rep = scene
-        .render_composite(
-            &CompositeRequest::new("natural_color", &out_nat),
+        .render(
+            "natural_color",
+            &out_nat,
             &RenderOptions {
                 layout: TiffLayout::Tiled {
                     tile_width: 32,
@@ -920,9 +924,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
     };
 
     let out1 = out_dir.join("out1.tif");
-    let rep1 = scene
-        .render_composite(&CompositeRequest::new("true_color", &out1), &base_opts)
-        .unwrap();
+    let rep1 = scene.render("true_color", &out1, &base_opts).unwrap();
     assert!(!rep1.stats.used_analytic_rayleigh);
     let expected_img = decode_u8_tiff(&out1);
 
@@ -931,28 +933,24 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
         std::fs::write(lut_dir.join(format!("ahi_{band}_us-standard.rlut")), b"CORRUPT").unwrap();
     }
 
-    // Batch render_many with cached LUTs and same pool size.
+    // Consecutive render() calls with cached LUTs and same pool size.
     let out2 = out_dir.join("out2.tif");
     let out3 = out_dir.join("out3.tif");
-    let batch_reports = scene
-        .render_many(
-            &[
-                CompositeRequest::new("true_color", &out2),
-                CompositeRequest::new("true_color", &out3),
-            ],
-            &base_opts,
-        )
-        .unwrap();
+    let batch_reports = [
+        scene.render("true_color", &out2, &base_opts).unwrap(),
+        scene.render("true_color", &out3, &base_opts).unwrap(),
+    ];
     for rep in &batch_reports {
         assert!(!rep.stats.used_analytic_rayleigh);
         assert_eq!(decode_u8_tiff(&rep.output_path), expected_img);
     }
 
-    // Single render_composite with a different thread count still reuses cached LUTs.
+    // render() with a different thread count still reuses cached LUTs.
     let out4 = out_dir.join("out4.tif");
     let rep4 = scene
-        .render_composite(
-            &CompositeRequest::new("true_color", &out4),
+        .render(
+            "true_color",
+            &out4,
             &RenderOptions {
                 threads: 3,
                 ..base_opts.clone()
@@ -965,8 +963,9 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
     // Switching RayleighMode bypasses LutRequired cache entries.
     let out_analytic = out_dir.join("out_analytic.tif");
     let rep_analytic = scene
-        .render_composite(
-            &CompositeRequest::new("true_color", &out_analytic),
+        .render(
+            "true_color",
+            &out_analytic,
             &RenderOptions {
                 rayleigh_mode: RayleighMode::AnalyticOnly,
                 ..base_opts.clone()
@@ -978,9 +977,6 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
     // clear_cache() invalidates the Rayleigh LUT cache so the corrupt files on disk are hit.
     scene.clear_cache();
     let out_after_clear = out_dir.join("out_after_clear.tif");
-    let err = scene.render_composite(
-        &CompositeRequest::new("true_color", &out_after_clear),
-        &base_opts,
-    );
+    let err = scene.render("true_color", &out_after_clear, &base_opts);
     assert!(err.is_err(), "expected error reading corrupted .rlut after clear_cache()");
 }

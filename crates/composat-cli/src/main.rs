@@ -18,9 +18,9 @@ use composat::resample::{BandResampler, ResampleScratch, TileRect};
 use composat::store::{BandStore, DEFAULT_LRU_BUDGET_BYTES};
 use composat::writer::BIGTIFF_AUTO_THRESHOLD_BYTES;
 use composat::{
-    AreaDefinition, BandKey, BandStoreMode, BigTiffMode, CalibMode, CompositeRequest, Compression,
-    CrsDescriptor, PixelFormat, RayleighMode, RecipeRegistry, RenderOptions, ResampleMethod,
-    SatelliteDataset, Scene, SensorKind, TiffLayout,
+    AreaDefinition, BandKey, BandStoreMode, BigTiffMode, CalibMode, Compression, CrsDescriptor,
+    PixelFormat, RayleighMode, RecipeRegistry, RenderOptions, ResampleMethod, SatelliteDataset,
+    Scene, SensorKind, TiffLayout,
 };
 
 #[derive(Parser)]
@@ -127,9 +127,12 @@ enum Commands {
         /// Optional target raster size as `WxH`.
         #[arg(long)]
         size: Option<String>,
-        /// Output GeoTIFF block layout.
-        #[arg(long, value_enum, default_value_t = CliTiffLayout::Tiled)]
-        layout: CliTiffLayout,
+        /// Output GeoTIFF block layout (defaults to `tiled`, or `stripped` when `--streaming` is set).
+        #[arg(long, value_enum)]
+        layout: Option<CliTiffLayout>,
+        /// Use zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`).
+        #[arg(long, default_value_t = false)]
+        streaming: bool,
         /// Tile edge size (multiple of 16) or strip height in rows.
         #[arg(long, default_value_t = 512)]
         tile_size: usize,
@@ -270,6 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bbox,
             size,
             layout,
+            streaming,
             tile_size,
             compression,
             format,
@@ -296,6 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bbox,
             size,
             layout,
+            streaming,
             tile_size,
             compression,
             format,
@@ -1043,7 +1048,8 @@ fn cmd_render(
     extent: Option<String>,
     bbox: Option<String>,
     size: Option<String>,
-    layout: CliTiffLayout,
+    layout: Option<CliTiffLayout>,
+    streaming: bool,
     tile_size: usize,
     compression: CliCompression,
     format: CliPixelFormat,
@@ -1074,16 +1080,37 @@ fn cmd_render(
         None => vec![None; names.len()],
     };
 
-    let store_mode = match (memory_limit, cache_dir) {
-        (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
-            max_memory_bytes: parse_memory_limit_bytes(&spec)?,
-            spill_dir,
-        },
-        (None, Some(dir)) => BandStoreMode::SpillBacked {
-            cache_dir: Some(dir),
-            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
-        },
-        (None, None) => BandStoreMode::Auto,
+    if streaming {
+        if cog {
+            return Err("--streaming cannot be combined with --cog (COG requires tiled layout)".into());
+        }
+        if memory_limit.is_some() || cache_dir.is_some() {
+            return Err("--streaming cannot be combined with --memory-limit or --cache-dir".into());
+        }
+        if matches!(layout, Some(CliTiffLayout::Tiled)) {
+            return Err("--streaming requires stripped layout (cannot combine with --layout tiled)".into());
+        }
+    }
+    let effective_layout = layout.unwrap_or(if streaming {
+        CliTiffLayout::Stripped
+    } else {
+        CliTiffLayout::Tiled
+    });
+
+    let store_mode = if streaming {
+        BandStoreMode::NativeStreaming
+    } else {
+        match (memory_limit, cache_dir) {
+            (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
+                max_memory_bytes: parse_memory_limit_bytes(&spec)?,
+                spill_dir,
+            },
+            (None, Some(dir)) => BandStoreMode::SpillBacked {
+                cache_dir: Some(dir),
+                lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+            },
+            (None, None) => BandStoreMode::Auto,
+        }
     };
 
     let mut scene = Scene::open(input)?.with_band_store(store_mode);
@@ -1106,48 +1133,16 @@ fn cmd_render(
         None
     };
 
-    let mut requests: Vec<CompositeRequest> = Vec::with_capacity(names.len());
-    for (idx, name) in names.iter().enumerate() {
-        let resolved_recipe = scene
-            .registry()
-            .resolve_for_dataset(name, scene.dataset())?;
-        let default_res = resolved_recipe.default_native_resolution_m_for(scene.dataset());
-        let req_area = resolve_target_area_for_resolution(
-            proj.as_deref(),
-            extent.as_deref(),
-            bbox.as_deref(),
-            size.as_deref(),
-            resolution,
-            default_res,
-        )?;
-        let out_path = if idx == 0 {
-            if let Some(ref p) = single_output {
-                p.clone()
-            } else {
-                out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
-            }
-        } else {
-            out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
-        };
-        let mut req = CompositeRequest::new(name, out_path);
-        if let Some(area) = req_area {
-            req = req.with_target_area(area);
-        }
-        if let Some(ref enh) = enhancement_overrides[idx] {
-            req = req.with_enhancement(enh);
-        }
-        requests.push(req);
-    }
-
     let rayleigh_mode = match rayleigh_fallback {
         CliRayleighFallback::None => RayleighMode::LutRequired,
         CliRayleighFallback::Analytic => RayleighMode::LutOrAnalytic,
     };
 
-    let options = RenderOptions {
+    let base_options = RenderOptions {
         target_area: None,
+        enhancement: None,
         native_resolution_m: resolution,
-        layout: match layout {
+        layout: match effective_layout {
             CliTiffLayout::Tiled => TiffLayout::Tiled {
                 tile_width: tile_size,
                 tile_height: tile_size,
@@ -1181,9 +1176,44 @@ fn cmd_render(
         threads,
     };
 
+    let mut jobs: Vec<(String, PathBuf, RenderOptions)> = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        let resolved_recipe = scene
+            .registry()
+            .resolve_for_dataset(name, scene.dataset())?;
+        let default_res = resolved_recipe.default_native_resolution_m_for(scene.dataset());
+        let req_area = resolve_target_area_for_resolution(
+            proj.as_deref(),
+            extent.as_deref(),
+            bbox.as_deref(),
+            size.as_deref(),
+            resolution,
+            default_res,
+        )?;
+        let out_path = if idx == 0 {
+            if let Some(ref p) = single_output {
+                p.clone()
+            } else {
+                out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
+            }
+        } else {
+            out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
+        };
+        let mut opts = base_options.clone();
+        opts.target_area = req_area;
+        opts.enhancement = enhancement_overrides[idx].clone();
+        jobs.push((name.clone(), out_path, opts));
+    }
+
+    // Fail-fast validation before opening any output file (also warms Rayleigh LUT cache).
+    for (name, _, opts) in &jobs {
+        scene.validate(name, opts)?;
+    }
+
     let t0 = Instant::now();
-    let reports = scene.render_many(&requests, &options)?;
-    for r in &reports {
+    let mut last_store_stats = None;
+    for (name, out_path, opts) in &jobs {
+        let r = scene.render(name, out_path, opts)?;
         let file_bytes = std::fs::metadata(&r.output_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -1206,7 +1236,7 @@ fn cmd_render(
             r.width,
             r.height,
             r.is_bigtiff,
-            options.cog,
+            opts.cog,
             r.overview_count,
             r.stats.used_native_streaming,
             rayleigh_label,
@@ -1215,13 +1245,14 @@ fn cmd_render(
             r.stats.tiles_written,
             r.elapsed
         );
+        last_store_stats = Some(r.store_stats);
     }
-    if let Some(last) = reports.last() {
+    if let Some(stats) = last_store_stats {
         println!(
             "Batch done ({} composite(s)) in {:.2?} | store={:?}",
-            reports.len(),
+            jobs.len(),
             t0.elapsed(),
-            last.store_stats
+            stats
         );
     }
     Ok(())

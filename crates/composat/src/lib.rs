@@ -1,7 +1,7 @@
 //! High-level API for low-memory geostationary satellite imagery processing.
 //!
 //! The crate root re-exports the stable high-level facade ([`Scene`],
-//! [`CompositeRequest`], [`RenderOptions`], [`RenderReport`],
+//! [`RenderOptions`], [`RenderReport`],
 //! [`AreaDefinition`], [`RecipeRegistry`], [`ComposatError`], and related
 //! configuration/value types).
 //!
@@ -33,7 +33,7 @@ pub use reader::hsd::ahi_segments_for_bbox;
 pub use reader::SatelliteDataset;
 pub use recipe::RecipeRegistry;
 pub use resample::ResampleMethod;
-pub use scene::{CompositeRequest, RenderOptions, RenderReport, Scene};
+pub use scene::{RenderOptions, RenderReport, Scene};
 pub use scheduler::RenderStats;
 pub use store::{BandStoreMode, StoreStats};
 pub use writer::{BigTiffMode, Compression, TiffLayout};

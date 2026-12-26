@@ -16,7 +16,8 @@ pub const DEFAULT_LRU_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// Adaptive storage strategy for `BandStore`.
 #[derive(Clone, Debug)]
 pub enum BandStoreMode {
-    /// Native streaming uses zero temp files; random access uses `SpillBacked` (HSD) or `ChunkCached` (HDF5).
+    /// Use `SpillBacked` for sequential-segment datasets (HSD) and `ChunkCached` for random-chunk
+    /// datasets (HDF5/NetCDF-4). `NativeStreaming` is explicit opt-in only.
     Auto,
     /// Strict zero-temp-file sequential streaming only; random access returns an error.
     NativeStreaming,

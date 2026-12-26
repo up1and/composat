@@ -51,24 +51,6 @@ class AreaDefinition:
     @property
     def pixel_size(self) -> tuple[float, float]: ...
 
-class CompositeRequest:
-    def __init__(
-        self,
-        composite: str,
-        output_path: PathLike,
-        *,
-        target_area: AreaDefinition | None = None,
-        enhancement: str | None = None,
-    ) -> None: ...
-    @property
-    def composite(self) -> str: ...
-    @property
-    def output_path(self) -> str: ...
-    @property
-    def target_area(self) -> AreaDefinition | None: ...
-    @property
-    def enhancement(self) -> str | None: ...
-
 class StoreStats:
     @property
     def segments_decompressed(self) -> int: ...
@@ -183,24 +165,5 @@ class Scene:
         allow_sharpen: bool = True,
         threads: int = 0,
     ) -> RenderReport: ...
-    def render_many(
-        self,
-        requests: Sequence[CompositeRequest | tuple[str, PathLike]],
-        *,
-        target_area: AreaDefinition | None = None,
-        native_resolution_m: int | None = None,
-        cog: bool = False,
-        tile_size: int = 512,
-        stripped_rows: int | None = None,
-        compression: str = "deflate",
-        format: str = "rgba8",
-        nodata: int = 0,
-        bigtiff: str = "auto",
-        resample: str = "bilinear",
-        calib: str = "nominal",
-        rayleigh: str = "lut_required",
-        allow_sharpen: bool = True,
-        threads: int = 0,
-    ) -> list[RenderReport]: ...
     def clear_cache(self) -> None: ...
     def store_stats(self) -> StoreStats: ...

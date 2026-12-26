@@ -1,7 +1,6 @@
 from ._composat import (
     AreaDefinition,
     ComposatError,
-    CompositeRequest,
     RenderReport,
     Scene,
     StoreStats,
@@ -12,7 +11,6 @@ from ._composat import (
 __all__ = [
     "AreaDefinition",
     "ComposatError",
-    "CompositeRequest",
     "RenderReport",
     "Scene",
     "StoreStats",

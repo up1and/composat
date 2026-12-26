@@ -23,43 +23,13 @@ use crate::writer::{
     TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
 
-/// A single composite output request executed by `Scene::render_many`.
+/// Rendering options for `Scene::render` and `Scene::validate`.
 #[derive(Clone, Debug)]
-pub struct CompositeRequest {
-    pub composite: String,
-    pub output_path: PathBuf,
-    /// Optional per-request target area overriding `RenderOptions::target_area`.
+pub struct RenderOptions {
+    /// Target projection/grid area. `None` uses the composite's native GEOS grid.
     pub target_area: Option<AreaDefinition>,
     /// Optional enhancement preset name overriding the recipe default.
     pub enhancement: Option<String>,
-}
-
-impl CompositeRequest {
-    pub fn new(composite: impl Into<String>, output_path: impl Into<PathBuf>) -> Self {
-        Self {
-            composite: composite.into(),
-            output_path: output_path.into(),
-            target_area: None,
-            enhancement: None,
-        }
-    }
-
-    pub fn with_target_area(mut self, area: AreaDefinition) -> Self {
-        self.target_area = Some(area);
-        self
-    }
-
-    pub fn with_enhancement(mut self, enhancement: impl Into<String>) -> Self {
-        self.enhancement = Some(enhancement.into());
-        self
-    }
-}
-
-/// Shared rendering options for `Scene::render_many` / `Scene::render_composite`.
-#[derive(Clone, Debug)]
-pub struct RenderOptions {
-    /// Target projection/grid area. `None` uses each composite's native GEOS grid.
-    pub target_area: Option<AreaDefinition>,
     /// Optional native GEOS output resolution override in meters (e.g. `500`, `1000`, `2000`).
     /// Ignored when `target_area` is `Some`.
     pub native_resolution_m: Option<u32>,
@@ -82,6 +52,7 @@ impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             target_area: None,
+            enhancement: None,
             native_resolution_m: None,
             layout: TiffLayout::default(),
             compression: Compression::Deflate,
@@ -147,8 +118,14 @@ impl CachedThreadPool {
     }
 }
 
+struct PreparedRender {
+    recipe: CompositeRecipe,
+    target_area: AreaDefinition,
+    rayleigh_set: Option<Arc<RayleighBandSet>>,
+}
+
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
-/// adaptive `BandStore` lifecycle & cross-call cache reuse, and multi-composite rendering.
+/// adaptive `BandStore` lifecycle & cross-call cache reuse, and composite rendering.
 pub struct Scene {
     dataset: Arc<dyn SatelliteDataset>,
     store_mode: BandStoreMode,
@@ -344,25 +321,11 @@ impl Scene {
         Ok(store)
     }
 
-    pub fn render_composite(
+    fn prepare_render(
         &self,
-        request: &CompositeRequest,
+        composite: &str,
         options: &RenderOptions,
-    ) -> Result<RenderReport> {
-        let mut reports = self.render_many(std::slice::from_ref(request), options)?;
-        Ok(reports.remove(0))
-    }
-
-    /// Render one or more composites sequentially while sharing the `Scene`'s persistent
-    /// `BandStore` (for stateful modes) across calls until `clear_cache()` or `Scene` drop.
-    pub fn render_many(
-        &self,
-        requests: &[CompositeRequest],
-        options: &RenderOptions,
-    ) -> Result<Vec<RenderReport>> {
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<PreparedRender> {
         if options.cog && !matches!(options.layout, TiffLayout::Tiled { .. }) {
             return Err(ComposatError::Writer(
                 "COG output requires tiled layout (cannot combine cog with stripped layout)"
@@ -370,54 +333,94 @@ impl Scene {
             ));
         }
 
-        // Pre-validate all composites, required bands, target areas, and Rayleigh LUTs
-        // BEFORE opening any output GeoTIFF so missing LUTs leave no partial files on disk.
-        let mut resolved: Vec<(
-            &CompositeRequest,
-            CompositeRecipe,
-            AreaDefinition,
-            Option<Arc<RayleighBandSet>>,
-        )> = Vec::with_capacity(requests.len());
-        for req in requests {
-            let mut recipe = self
-                .registry
-                .resolve_for_dataset(&req.composite, self.dataset.as_ref())?;
-            if let Some(ref enh_name) = req.enhancement {
-                if options.format == PixelFormat::Float32 {
-                    return Err(ComposatError::Recipe(format!(
-                        "composite '{}': --enhancement '{}' cannot be combined with Float32 format (Float32 writes raw physical values)",
-                        req.composite, enh_name
+        let mut recipe = self
+            .registry
+            .resolve_for_dataset(composite, self.dataset.as_ref())?;
+        if let Some(ref enh_name) = options.enhancement {
+            if options.format == PixelFormat::Float32 {
+                return Err(ComposatError::Recipe(format!(
+                    "composite '{composite}': --enhancement '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
+                )));
+            }
+            recipe = self.registry.apply_enhancement(&recipe, enh_name)?;
+        }
+        recipe.validate_format(options.format)?;
+        let req_bands = recipe.required_bands();
+        let mut wavelengths_um = Vec::with_capacity(req_bands.len());
+        for band in &req_bands {
+            self.dataset.ensure_band_complete(band)?;
+            let meta = self.dataset.band_meta(band)?;
+            wavelengths_um.push((band.clone(), meta.central_wavelength_um));
+        }
+        let ray_bands = recipe.rayleigh_bands();
+        let rayleigh_set = if !ray_bands.is_empty() {
+            Some(self.load_rayleigh_set(
+                &ray_bands,
+                recipe.atmosphere(),
+                options.rayleigh_mode,
+                &wavelengths_um,
+            )?)
+        } else {
+            None
+        };
+        let target_area = match options.target_area.as_ref() {
+            Some(area) => area.clone(),
+            None => self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
+        };
+
+        if matches!(self.store_mode, BandStoreMode::NativeStreaming) {
+            if self.dataset.access_pattern() != BandAccessPattern::SequentialSegments {
+                return Err(ComposatError::Store(
+                    "NativeStreaming mode requires a sequential-segment dataset (e.g. HSD)"
+                        .to_string(),
+                ));
+            }
+            if !matches!(options.layout, TiffLayout::Stripped { .. }) {
+                return Err(ComposatError::Store(
+                    "NativeStreaming mode requires stripped layout".to_string(),
+                ));
+            }
+            for band in &req_bands {
+                if !self.dataset.band_supports_streaming(band) {
+                    return Err(ComposatError::Store(format!(
+                        "band '{band}' does not support NativeStreaming mode"
                     )));
                 }
-                recipe = self.registry.apply_enhancement(&recipe, enh_name)?;
-            }
-            recipe.validate_format(options.format)?;
-            let req_bands = recipe.required_bands();
-            let mut wavelengths_um = Vec::with_capacity(req_bands.len());
-            for band in &req_bands {
-                self.dataset.ensure_band_complete(band)?;
                 let meta = self.dataset.band_meta(band)?;
-                wavelengths_um.push((band.clone(), meta.central_wavelength_um));
-            }
-            let ray_bands = recipe.rayleigh_bands();
-            let rayleigh_set = if !ray_bands.is_empty() {
-                Some(self.load_rayleigh_set(
-                    &ray_bands,
-                    recipe.atmosphere(),
-                    options.rayleigh_mode,
-                    &wavelengths_um,
-                )?)
-            } else {
-                None
-            };
-            let target_area = match req.target_area.as_ref().or(options.target_area.as_ref()) {
-                Some(area) => area.clone(),
-                None => {
-                    self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?
+                if detect_strategy(&meta.area, &target_area) != ResampleStrategy::NativeDirect {
+                    return Err(ComposatError::Store(format!(
+                        "NativeStreaming mode requires native-resolution direct mapping (band '{band}' needs resampling/reprojection)"
+                    )));
                 }
-            };
-            resolved.push((req, recipe, target_area, rayleigh_set));
+            }
         }
+
+        Ok(PreparedRender {
+            recipe,
+            target_area,
+            rayleigh_set,
+        })
+    }
+
+    /// Validate a composite render request without opening any output file.
+    ///
+    /// Also warms the `Scene`-level Rayleigh LUT cache so a subsequent [`render`](Self::render)
+    /// call does not reload `.rlut` files from disk.
+    pub fn validate(&self, composite: &str, options: &RenderOptions) -> Result<()> {
+        self.prepare_render(composite, options)?;
+        Ok(())
+    }
+
+    /// Render a single composite while sharing the `Scene`'s persistent `BandStore`,
+    /// Rayleigh LUT cache, and Rayon thread pool across calls until `clear_cache()` or drop.
+    pub fn render(
+        &self,
+        composite: &str,
+        output_path: impl AsRef<Path>,
+        options: &RenderOptions,
+    ) -> Result<RenderReport> {
+        let prepared = self.prepare_render(composite, options)?;
+        let out_path = output_path.as_ref();
 
         // Resolve adaptive BandStoreMode based on dataset access pattern.
         let effective_mode = match &self.store_mode {
@@ -425,34 +428,10 @@ impl Scene {
                 BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
                     lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
                 },
-                BandAccessPattern::SequentialSegments => {
-                    let can_stream = resolved.len() == 1
-                        && resolved[0].0.target_area.is_none()
-                        && options.target_area.is_none()
-                        && matches!(options.layout, TiffLayout::Stripped { .. })
-                        && {
-                            let (_, ref recipe, ref target_area, _) = resolved[0];
-                            recipe.required_bands().into_iter().all(|b| {
-                                self.dataset.band_supports_streaming(&b)
-                                    && self
-                                        .dataset
-                                        .band_meta(&b)
-                                        .map(|m| {
-                                            detect_strategy(&m.area, target_area)
-                                                == ResampleStrategy::NativeDirect
-                                        })
-                                        .unwrap_or(false)
-                            })
-                        };
-                    if can_stream {
-                        BandStoreMode::NativeStreaming
-                    } else {
-                        BandStoreMode::SpillBacked {
-                            cache_dir: None,
-                            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
-                        }
-                    }
-                }
+                BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked {
+                    cache_dir: None,
+                    lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                },
             },
             other => other.clone(),
         };
@@ -478,7 +457,7 @@ impl Scene {
             calib_mode: options.calib_mode,
             rayleigh_mode: options.rayleigh_mode,
             lut_dir: self.lut_dir.clone(),
-            rayleigh_set: None,
+            rayleigh_set: prepared.rayleigh_set,
             thread_pool,
             allow_sharpen: options.allow_sharpen,
             angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
@@ -491,58 +470,52 @@ impl Scene {
             _ => None,
         };
 
-        let mut reports = Vec::with_capacity(resolved.len());
-        for (req, recipe, target_area, rayleigh_set) in resolved {
-            let t0 = Instant::now();
-            let gt_opts = GeoTiffOptions {
-                layout: options.layout,
-                compression: options.compression,
-                format: options.format,
-                bigtiff: options.bigtiff,
-                bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
-            };
-            let (writer, bigtiff_flag, overview_count): (
-                Box<dyn ImageWriter>,
-                Option<Arc<std::sync::atomic::AtomicBool>>,
-                usize,
-            ) = if options.cog {
-                let cog_opts = CogOptions::try_from(gt_opts)?;
-                let w = CogWriter::create_in(&req.output_path, &target_area, cog_opts, cog_spool_dir)?;
-                let flag = w.bigtiff_flag();
-                let ovs = w.overview_dimensions().len();
-                (Box::new(w), Some(flag), ovs)
-            } else {
-                let w = GeoTiffWriter::create(&req.output_path, &target_area, gt_opts)?;
-                let is_big = w.is_bigtiff();
-                let flag = Arc::new(std::sync::atomic::AtomicBool::new(is_big));
-                (Box::new(w), Some(flag), 0)
-            };
-            let mut req_sched_opts = sched_opts.clone();
-            req_sched_opts.rayleigh_set = rayleigh_set;
-            let stats = TileScheduler::render_composite(
-                store.as_ref(),
-                &recipe,
-                &target_area,
-                writer,
-                req_sched_opts,
-            )?;
-            let is_bigtiff = bigtiff_flag
-                .map(|f| f.load(Ordering::Relaxed))
-                .unwrap_or(false);
-            reports.push(RenderReport {
-                composite: req.composite.clone(),
-                output_path: req.output_path.clone(),
-                width: target_area.width(),
-                height: target_area.height(),
-                is_bigtiff,
-                overview_count,
-                stats,
-                store_stats: store.stats(),
-                elapsed: t0.elapsed(),
-            });
-        }
-
-        Ok(reports)
+        let t0 = Instant::now();
+        let gt_opts = GeoTiffOptions {
+            layout: options.layout,
+            compression: options.compression,
+            format: options.format,
+            bigtiff: options.bigtiff,
+            bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
+        };
+        let (writer, bigtiff_flag, overview_count): (
+            Box<dyn ImageWriter>,
+            Arc<std::sync::atomic::AtomicBool>,
+            usize,
+        ) = if options.cog {
+            let cog_opts = CogOptions::try_from(gt_opts)?;
+            let w = CogWriter::create_in(out_path, &prepared.target_area, cog_opts, cog_spool_dir)?;
+            let flag = w.bigtiff_flag();
+            let ovs = w.overview_dimensions().len();
+            (Box::new(w), flag, ovs)
+        } else {
+            let w = GeoTiffWriter::create(out_path, &prepared.target_area, gt_opts)?;
+            let is_big = w.is_bigtiff();
+            (
+                Box::new(w),
+                Arc::new(std::sync::atomic::AtomicBool::new(is_big)),
+                0,
+            )
+        };
+        let stats = TileScheduler::render_composite(
+            store.as_ref(),
+            &prepared.recipe,
+            &prepared.target_area,
+            writer,
+            sched_opts,
+        )?;
+        let is_bigtiff = bigtiff_flag.load(Ordering::Relaxed);
+        Ok(RenderReport {
+            composite: composite.to_string(),
+            output_path: out_path.to_path_buf(),
+            width: prepared.target_area.width(),
+            height: prepared.target_area.height(),
+            is_bigtiff,
+            overview_count,
+            stats,
+            store_stats: store.stats(),
+            elapsed: t0.elapsed(),
+        })
     }
 
     fn resolve_native_area(

@@ -15,7 +15,7 @@ use composat::writer::{
     TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
 };
 use composat::{
-    AreaDefinition, BigTiffMode, CompositeRequest, Compression, PixelFormat, RenderOptions, Scene,
+    AreaDefinition, BandStoreMode, BigTiffMode, Compression, PixelFormat, RenderOptions, Scene,
     TiffLayout,
 };
 use tempfile::TempDir;
@@ -470,7 +470,7 @@ fn write_synth_ir_bz2(dir: &Path, name: &str, band_number: u16, wavelength_um: f
 }
 
 #[test]
-fn test_scene_render_many_shared_bandstore_and_native_streaming() {
+fn test_scene_shared_bandstore_and_explicit_native_streaming() {
     let tmp = TempDir::new().unwrap();
     let hsd_dir = tmp.path().join("hsd");
     std::fs::create_dir_all(&hsd_dir).unwrap();
@@ -489,11 +489,6 @@ fn test_scene_render_many_shared_bandstore_and_native_streaming() {
     write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
-    let requests = vec![
-        CompositeRequest::new("dust", out_dir.join("dust.tif")),
-        CompositeRequest::new("ash", out_dir.join("ash.tif")),
-        CompositeRequest::new("night_microphysics", out_dir.join("night_microphysics.tif")),
-    ];
     let opts = RenderOptions {
         layout: TiffLayout::Tiled {
             tile_width: 32,
@@ -505,7 +500,10 @@ fn test_scene_render_many_shared_bandstore_and_native_streaming() {
         ..Default::default()
     };
 
-    let reports = scene.render_many(&requests, &opts).unwrap();
+    let reports: Vec<_> = ["dust", "ash", "night_microphysics"]
+        .into_iter()
+        .map(|name| scene.render(name, out_dir.join(format!("{name}.tif")), &opts).unwrap())
+        .collect();
     assert_eq!(reports.len(), 3);
     // 4 unique `.DAT.bz2` segments across 3 composites sharing B13 & B15 -> decompressed ONCE each!
     assert_eq!(reports[2].store_stats.segments_decompressed, 4);
@@ -519,11 +517,20 @@ fn test_scene_render_many_shared_bandstore_and_native_streaming() {
         assert_eq!(img[4 + 3], 255);
     }
 
-    // Single native GEOS stripped composite in Auto mode must use zero-temp-file NativeStreaming.
+    // Explicit NativeStreaming uses zero-temp-file streaming for native GEOS stripped output.
+    let stream_scene = Scene::from_hsd_dir(&hsd_dir)
+        .unwrap()
+        .with_band_store(BandStoreMode::NativeStreaming);
+    let bad_tiled = out_dir.join("dust_stream_bad_tiled.tif");
+    assert!(stream_scene.validate("dust", &opts).is_err());
+    assert!(stream_scene.render("dust", &bad_tiled, &opts).is_err());
+    assert!(!bad_tiled.exists(), "output file must not be created on error");
+
     let stream_out = out_dir.join("dust_stream.tif");
-    let stream_rep = scene
-        .render_composite(
-            &CompositeRequest::new("dust", &stream_out),
+    let stream_rep = stream_scene
+        .render(
+            "dust",
+            &stream_out,
             &RenderOptions {
                 layout: TiffLayout::Stripped { rows_per_strip: 16 },
                 compression: Compression::Deflate,
@@ -748,25 +755,20 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     let expected_bt_b13 = b13_lut.calibrate_pixel(1000);
 
     // Tiled Float32 for B07,B13
-    let requests = vec![
-        CompositeRequest::new("B07", out_dir.join("B07_f32.tif")),
-        CompositeRequest::new("B13", out_dir.join("B13_f32.tif")),
-    ];
-    let reports = scene
-        .render_many(
-            &requests,
-            &RenderOptions {
-                layout: TiffLayout::Tiled {
-                    tile_width: 32,
-                    tile_height: 32,
-                },
-                compression: Compression::Deflate,
-                format: PixelFormat::Float32,
-                threads: 2,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let f32_opts = RenderOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 32,
+            tile_height: 32,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Float32,
+        threads: 2,
+        ..Default::default()
+    };
+    let reports: Vec<_> = ["B07", "B13"]
+        .into_iter()
+        .map(|name| scene.render(name, out_dir.join(format!("{name}_f32.tif")), &f32_opts).unwrap())
+        .collect();
     assert_eq!(reports.len(), 2);
 
     let mut dec = Decoder::new(File::open(&reports[1].output_path).unwrap()).unwrap();
@@ -783,11 +785,14 @@ fn test_scene_render_single_bands_float32_and_gray8() {
         other => panic!("expected F32 image, got {other:?}"),
     }
 
-    // NativeStreaming stripped Float32 for B13
+    // Explicit NativeStreaming stripped Float32 for B13
     let stream_out = out_dir.join("B13_stream_f32.tif");
-    let stream_rep = scene
-        .render_composite(
-            &CompositeRequest::new("B13", &stream_out),
+    let stream_rep = Scene::from_hsd_dir(&hsd_dir)
+        .unwrap()
+        .with_band_store(BandStoreMode::NativeStreaming)
+        .render(
+            "B13",
+            &stream_out,
             &RenderOptions {
                 layout: TiffLayout::Stripped { rows_per_strip: 16 },
                 compression: Compression::Deflate,
@@ -810,8 +815,9 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     // Gray8 for B13
     let gray_out = out_dir.join("B13_gray8.tif");
     scene
-        .render_composite(
-            &CompositeRequest::new("B13", &gray_out),
+        .render(
+            "B13",
+            &gray_out,
             &RenderOptions {
                 layout: TiffLayout::Tiled {
                     tile_width: 32,
@@ -833,8 +839,9 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     for fmt in [PixelFormat::Float32, PixelFormat::Gray8 { nodata: 0 }] {
         let bad_out = out_dir.join(format!("bad_dust_{fmt:?}.tif").replace(['{', '}', ':', ' '], "_"));
         let err = scene
-            .render_composite(
-                &CompositeRequest::new("dust", &bad_out),
+            .render(
+                "dust",
+                &bad_out,
                 &RenderOptions {
                     format: fmt,
                     ..Default::default()
@@ -847,7 +854,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
 }
 
 #[test]
-fn test_scene_render_many_per_request_target_areas() {
+fn test_scene_reuses_bandstore_across_different_target_areas() {
     let tmp = TempDir::new().unwrap();
     let hsd_dir = tmp.path().join("hsd");
     std::fs::create_dir_all(&hsd_dir).unwrap();
@@ -871,48 +878,44 @@ fn test_scene_render_many_per_request_target_areas() {
     let native_b13 = b13_meta.area.clone();
     let geos = native_b13.projection_arc();
     let ext = native_b13.extent();
-    let area_hi = AreaDefinition::new(
-        "hi",
-        Arc::clone(&geos),
-        96,
-        96,
-        ext,
-    )
-    .unwrap();
-    let area_lo = AreaDefinition::new(
-        "lo",
-        Arc::clone(&geos),
-        24,
-        24,
-        ext,
-    )
-    .unwrap();
+    let area_hi = AreaDefinition::new("hi", Arc::clone(&geos), 96, 96, ext).unwrap();
+    let area_lo = AreaDefinition::new("lo", Arc::clone(&geos), 24, 24, ext).unwrap();
 
-    let requests = vec![
-        CompositeRequest::new("dust", out_dir.join("dust_hi.tif")).with_target_area(area_hi),
-        CompositeRequest::new("ash", out_dir.join("ash_lo.tif")).with_target_area(area_lo),
-    ];
+    let base_opts = RenderOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 32,
+            tile_height: 32,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Rgba8,
+        threads: 2,
+        ..Default::default()
+    };
 
-    let reports = scene
-        .render_many(
-            &requests,
+    let rep_hi = scene
+        .render(
+            "dust",
+            out_dir.join("dust_hi.tif"),
             &RenderOptions {
-                layout: TiffLayout::Tiled {
-                    tile_width: 32,
-                    tile_height: 32,
-                },
-                compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
-                threads: 2,
-                ..Default::default()
+                target_area: Some(area_hi),
+                ..base_opts.clone()
             },
         )
         .unwrap();
-    assert_eq!(reports.len(), 2);
-    assert_eq!((reports[0].width, reports[0].height), (96, 96));
-    assert_eq!((reports[1].width, reports[1].height), (24, 24));
+    let rep_lo = scene
+        .render(
+            "ash",
+            out_dir.join("ash_lo.tif"),
+            &RenderOptions {
+                target_area: Some(area_lo),
+                ..base_opts
+            },
+        )
+        .unwrap();
+    assert_eq!((rep_hi.width, rep_hi.height), (96, 96));
+    assert_eq!((rep_lo.width, rep_lo.height), (24, 24));
     // `dust` and `ash` share B11, B13, B15 (3 unique segments), decompressed once each.
-    assert_eq!(reports[1].store_stats.segments_decompressed, 3);
+    assert_eq!(rep_lo.store_stats.segments_decompressed, 3);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1119,13 +1122,13 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
     let full_out = out_dir.join("full_crop.tif");
     Scene::from_hsd_files(&seg_paths)
         .unwrap()
-        .render_composite(&CompositeRequest::new("B13", &full_out), &render_opts)
+        .render("B13", &full_out, &render_opts)
         .unwrap();
 
     let partial_out = out_dir.join("partial_crop.tif");
     Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[2].clone()])
         .unwrap()
-        .render_composite(&CompositeRequest::new("B13", &partial_out), &render_opts)
+        .render("B13", &partial_out, &render_opts)
         .unwrap();
 
     let full_rgba = decode_with_tiff_crate(&full_out);
@@ -1145,8 +1148,9 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
     let gap_out = out_dir.join("gap_s02_s04.tif");
     let gap_report = Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[3].clone()])
         .unwrap()
-        .render_composite(
-            &CompositeRequest::new("B13", &gap_out),
+        .render(
+            "B13",
+            &gap_out,
             &RenderOptions {
                 target_area: Some(gap_area),
                 ..render_opts
@@ -1866,8 +1870,9 @@ fn test_scene_render_cog_and_reject_stripped() {
     // Stripped + cog must fail before creating output file.
     let bad_out = out_dir.join("bad_stripped_cog.tif");
     let err = scene
-        .render_composite(
-            &CompositeRequest::new("dust", &bad_out),
+        .render(
+            "dust",
+            &bad_out,
             &RenderOptions {
                 layout: TiffLayout::Stripped { rows_per_strip: 16 },
                 cog: true,
@@ -1892,17 +1897,16 @@ fn test_scene_render_cog_and_reject_stripped() {
         ..Default::default()
     };
     let cog_rep = scene
-        .render_composite(
-            &CompositeRequest::new("dust", &cog_out),
+        .render(
+            "dust",
+            &cog_out,
             &RenderOptions {
                 cog: true,
                 ..base_opts.clone()
             },
         )
         .unwrap();
-    let reg_rep = scene
-        .render_composite(&CompositeRequest::new("dust", &regular_out), &base_opts)
-        .unwrap();
+    let reg_rep = scene.render("dust", &regular_out, &base_opts).unwrap();
 
     assert_eq!(cog_rep.overview_count, 2);
     assert_eq!(reg_rep.overview_count, 0);
@@ -1930,24 +1934,29 @@ fn test_scene_reuses_bandstore_across_render_calls() {
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
 
-    // 1. NativeStreaming first must stay ephemeral and not poison the persistent store.
-    let stream_rep = scene
-        .render_composite(
-            &CompositeRequest::new("dust", out_dir.join("dust_stream.tif")),
-            &RenderOptions {
-                layout: TiffLayout::Stripped { rows_per_strip: 16 },
-                compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
-                threads: 2,
-                ..Default::default()
-            },
-        )
+    // 1. Auto mode with stripped native GEOS resolves to SpillBacked and shares cache across calls.
+    let stripped_opts = RenderOptions {
+        layout: TiffLayout::Stripped { rows_per_strip: 16 },
+        compression: Compression::Deflate,
+        format: PixelFormat::Rgba8,
+        threads: 2,
+        ..Default::default()
+    };
+    let strip_rep1 = scene
+        .render("dust", out_dir.join("dust_strip_1.tif"), &stripped_opts)
         .unwrap();
-    assert!(stream_rep.stats.used_native_streaming);
-    assert_eq!(stream_rep.store_stats.bytes_spilled, 0);
-    assert_eq!(scene.store_stats().segments_decompressed, 0);
+    assert!(!strip_rep1.stats.used_native_streaming);
+    assert_eq!(strip_rep1.store_stats.segments_decompressed, 3);
+    assert_eq!(scene.store_stats().segments_decompressed, 3);
 
-    // 2. Subsequent tiled render_composite calls reuse the persistent BandStore.
+    let strip_rep2 = scene
+        .render("ash", out_dir.join("ash_strip_2.tif"), &stripped_opts)
+        .unwrap();
+    assert!(!strip_rep2.stats.used_native_streaming);
+    assert_eq!(strip_rep2.store_stats.segments_decompressed, 3);
+    assert!(strip_rep2.store_stats.lru_hits > strip_rep1.store_stats.lru_hits);
+
+    // 2. Subsequent tiled render() calls continue reusing the same persistent BandStore.
     let tiled_opts = RenderOptions {
         layout: TiffLayout::Tiled {
             tile_width: 32,
@@ -1960,28 +1969,18 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     };
 
     let rep1 = scene
-        .render_composite(
-            &CompositeRequest::new("dust", out_dir.join("dust_1.tif")),
-            &tiled_opts,
-        )
+        .render("dust", out_dir.join("dust_1.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(rep1.store_stats.segments_decompressed, 3);
-    assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     let rep2 = scene
-        .render_composite(
-            &CompositeRequest::new("ash", out_dir.join("ash_2.tif")),
-            &tiled_opts,
-        )
+        .render("ash", out_dir.join("ash_2.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(rep2.store_stats.segments_decompressed, 3);
     assert!(rep2.store_stats.lru_hits > rep1.store_stats.lru_hits);
 
     let rep3 = scene
-        .render_composite(
-            &CompositeRequest::new("night_microphysics", out_dir.join("night_3.tif")),
-            &tiled_opts,
-        )
+        .render("night_microphysics", out_dir.join("night_3.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(rep3.store_stats.segments_decompressed, 4);
 
@@ -1989,10 +1988,7 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     scene.clear_cache();
     assert_eq!(scene.store_stats().segments_decompressed, 0);
     let rep4 = scene
-        .render_composite(
-            &CompositeRequest::new("dust", out_dir.join("dust_4.tif")),
-            &tiled_opts,
-        )
+        .render("dust", out_dir.join("dust_4.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(rep4.store_stats.segments_decompressed, 3);
 
@@ -2003,19 +1999,13 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     });
     assert_eq!(scene.store_stats().segments_decompressed, 0);
     let mem_rep1 = scene
-        .render_composite(
-            &CompositeRequest::new("dust", out_dir.join("dust_mem1.tif")),
-            &tiled_opts,
-        )
+        .render("dust", out_dir.join("dust_mem1.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(mem_rep1.store_stats.segments_decompressed, 3);
     assert_eq!(mem_rep1.store_stats.bytes_spilled, 0);
     assert!(mem_rep1.store_stats.bytes_in_memory > 0);
     let mem_rep2 = scene
-        .render_composite(
-            &CompositeRequest::new("ash", out_dir.join("ash_mem2.tif")),
-            &tiled_opts,
-        )
+        .render("ash", out_dir.join("ash_mem2.tif"), &tiled_opts)
         .unwrap();
     assert_eq!(mem_rep2.store_stats.segments_decompressed, 3);
 }
