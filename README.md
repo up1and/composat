@@ -18,7 +18,7 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 ```text
 composat/
 ├── crates/
-│   ├── composat-core/   # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF writer
+│   ├── composat/   # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF writer
 │   └── composat-cli/    # Command-line interface (binary name: composat)
 ├── recipes/
 │   ├── sensors.toml      # Standard spectral band aliases & minimal per-sensor overrides
@@ -178,9 +178,9 @@ blue  = { expr = "B13",       min = 243.0, max = 293.0, gamma = 1.0 }
 ## Using as a Rust Library
 
 ```rust
-use composat_core::{CompositeRequest, RayleighMode, RenderOptions, Scene};
+use composat::{CompositeRequest, RayleighMode, RenderOptions, Scene};
 
-fn main() -> composat_core::Result<()> {
+fn main() -> composat::Result<()> {
     let scene = Scene::open("data/hsd/HS_H09_20261225_0220_FLDK")?
         .with_lut_dir("./luts");
 

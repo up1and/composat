@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use composat_core::{
+use composat::{
     compute_tile_angles, is_abi_file, is_fci_file, is_hsd_dir, mjd_to_utc_string, pixel_angles,
     read_hsd_header_from_path, solar_position_from_mjd, AreaDefinition, BandAccessPattern,
     BandCalibrationHeader, BandKey, BandResampler, BandStore, BandStoreMode, BigTiffMode,
@@ -498,7 +498,7 @@ fn cmd_verify_read(
 
     let store = BandStore::new(ds, store_mode);
     let band_src = store.open_band(&band)?;
-    let lut = band_src.build_calibrator(CalibMode::Nominal, composat_core::CalibrationTarget::Physical)?;
+    let lut = band_src.build_calibrator(CalibMode::Nominal, composat::CalibrationTarget::Physical)?;
     let passes = if repeat && !matches!(effective_mode, ReadMode::Streaming) {
         2
     } else {
@@ -648,10 +648,10 @@ fn resolve_target_area_for_resolution(
             parse_size(sz)?
         } else if resolution.is_some() || extent.is_some() {
             let res_m = resolution.unwrap_or(default_resolution_m) as f64;
-            let p = composat_core::Proj4Projection::from_proj4(spec)?;
+            let p = composat::Proj4Projection::from_proj4(spec)?;
             let step = match p.crs_descriptor() {
-                composat_core::CrsDescriptor::GeographicWgs84
-                | composat_core::CrsDescriptor::Proj4 {
+                composat::CrsDescriptor::GeographicWgs84
+                | composat::CrsDescriptor::Proj4 {
                     is_geographic: true,
                     ..
                 } => res_m / 111_320.0,
@@ -1152,7 +1152,7 @@ fn cmd_render(
             CliPixelFormat::Float32 => PixelFormat::Float32,
         },
         bigtiff: BigTiffMode::Auto,
-        bigtiff_threshold_bytes: composat_core::BIGTIFF_AUTO_THRESHOLD_BYTES,
+        bigtiff_threshold_bytes: composat::BIGTIFF_AUTO_THRESHOLD_BYTES,
         resample_method: match method {
             CliResampleMethod::Nearest => ResampleMethod::Nearest,
             CliResampleMethod::Bilinear => ResampleMethod::Bilinear,

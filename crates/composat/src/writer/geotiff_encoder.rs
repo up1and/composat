@@ -182,7 +182,7 @@ impl IfdEntry {
     }
 }
 
-/// Low-level streaming Classic TIFF / BigTIFF encoder isolated from the rest of `composat-core`.
+/// Low-level streaming Classic TIFF / BigTIFF encoder isolated from the rest of `composat`.
 pub(crate) struct GeoTiffEncoder {
     writer: BufWriter<File>,
     width: usize,

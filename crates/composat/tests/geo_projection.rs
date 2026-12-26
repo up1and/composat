@@ -1,7 +1,7 @@
 use std::f64::consts::FRAC_PI_4;
 
-use composat_core::reader::hsd::ProjectionInfo;
-use composat_core::{
+use composat::reader::hsd::ProjectionInfo;
+use composat::{
     wrap_lon_180, AreaDefinition, GeosProjection, Proj4Projection, Projection,
 };
 
@@ -205,7 +205,7 @@ fn test_proj4_4326_3857_lcc_stere_roundtrip() {
 
 #[test]
 fn test_web_mercator_aliases_bbox_and_tile_latitude() {
-    use composat_core::{
+    use composat::{
         compute_tile_angles, solar_position_from_mjd, CrsDescriptor, SatellitePosition, TileRect,
         DEFAULT_ANGLE_COARSE_STEP,
     };
@@ -260,7 +260,7 @@ fn test_web_mercator_aliases_bbox_and_tile_latitude() {
 
 #[test]
 fn test_geos_sweep_x_roundtrip_and_fixed_grid() {
-    use composat_core::{CrsDescriptor, SweepAxis};
+    use composat::{CrsDescriptor, SweepAxis};
 
     // GOES-19 ABI 2 km full-disk nominal fixed-grid parameters (5424x5424, 56 urad).
     let sub_lon = -75.2;

@@ -7,9 +7,10 @@ license.workspace = true
 [[bin]]
 name = "composat"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 clap.workspace = true
-composat-core.workspace = true
+composat.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

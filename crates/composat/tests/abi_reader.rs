@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hdf5_pure::{AttrValue, DeflateLevel, FileBuilder};
-use composat_core::{
+use composat::{
     mjd_to_utc_string, AbiDataset, AreaDefinition, BandAccessPattern, BandKey, BandStore,
     BandStoreMode, CalibMode, CalibrationTarget, CompositeRequest, PhysicalQuantity,
     RayleighMode, RecipeRegistry, RenderOptions, SatelliteDataset, Scene, SensorKind, SweepAxis,

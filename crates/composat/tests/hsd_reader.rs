@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression;
-use composat_core::reader::hsd::header::{
+use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
-use composat_core::{
+use composat::{
     mjd_to_utc_string, BandId, BandKey, BandStore, BandStoreMode, ByteOrder, CalibMode,
     Calibrator, HsdDataset, SatelliteDataset, ComposatError,
 };
@@ -272,7 +272,7 @@ fn test_header_roundtrip_le_and_be_with_extra_blocks() {
         let path = dir.path().join(format!("B01_{idx}.DAT.bz2"));
         write_hsd(&path, &raw, true);
 
-        let hdr = composat_core::read_hsd_header_from_path(&path).unwrap();
+        let hdr = composat::read_hsd_header_from_path(&path).unwrap();
         assert_eq!(hdr.basic.byte_order, bo);
         assert_eq!(hdr.basic.satellite_name, "Himawari-9");
         assert_eq!(hdr.basic.observation_area, "FLDK");
@@ -312,7 +312,7 @@ fn test_calibration_lut_exact_parity_vnir_and_ir() {
     });
     let vnir_path = dir.path().join("B01.DAT");
     write_hsd(&vnir_path, &vnir_raw, false);
-    let vnir_hdr = composat_core::read_hsd_header_from_path(&vnir_path).unwrap();
+    let vnir_hdr = composat::read_hsd_header_from_path(&vnir_path).unwrap();
     let vnir_cal = Calibrator::from_header(&vnir_hdr, CalibMode::Nominal).unwrap();
     let vnir_lut = vnir_cal.build_lut();
 
@@ -355,7 +355,7 @@ fn test_calibration_lut_exact_parity_vnir_and_ir() {
     });
     let ir_path = dir.path().join("B13.DAT");
     write_hsd(&ir_path, &ir_raw, false);
-    let ir_hdr = composat_core::read_hsd_header_from_path(&ir_path).unwrap();
+    let ir_hdr = composat::read_hsd_header_from_path(&ir_path).unwrap();
     let ir_cal = Calibrator::from_header(&ir_hdr, CalibMode::Nominal).unwrap();
     let ir_lut = ir_cal.build_lut();
 

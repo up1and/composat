@@ -1,5 +1,5 @@
 [package]
-name = "composat-core"
+name = "composat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

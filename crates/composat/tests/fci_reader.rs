@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use hdf5_pure::{AttrValue, DeflateLevel, FileBuilder};
-use composat_core::{
+use composat::{
     mjd_to_utc_string, AreaDefinition, BandAccessPattern, BandKey, BandStore, BandStoreMode,
     BlockCacheKey, CalibMode, CalibrationTarget, CompositeRequest, FciDataset, PhysicalQuantity,
     RayleighMode, RecipeRegistry, RenderOptions, SatelliteDataset, Scene, SensorKind,

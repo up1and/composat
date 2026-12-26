@@ -1,4 +1,4 @@
-use composat_core::{
+use composat::{
     encode_rgb_tile, encode_scalar_tile, evaluate_composite_tile, BandKey, BandTileMap,
     CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind, CompositeScratch,
     EnhancementPreset, PixelFormat, RecipeRegistry, RgbEnhancement, ScalarEnhancement,
@@ -486,7 +486,7 @@ channel = { expr = "B99", min = 0.0, max = 1.0 }
 
 #[test]
 fn test_multi_sensor_builtin_parity() {
-    use composat_core::{ModifierKind, SensorKind, TrueColorGreenSpec};
+    use composat::{ModifierKind, SensorKind, TrueColorGreenSpec};
 
     let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
     let abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
@@ -643,7 +643,7 @@ fn test_multi_sensor_builtin_parity() {
 
 #[test]
 fn test_day_reference_and_top_level_modifiers() {
-    use composat_core::{ModifierKind, TrueColorGreenSpec};
+    use composat::{ModifierKind, TrueColorGreenSpec};
 
     let mut reg = RecipeRegistry::builtin().unwrap();
     reg.load_toml_str(
@@ -736,7 +736,7 @@ alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
 
 #[test]
 fn test_standard_aliases_in_external_recipes_and_single_band_resolve() {
-    use composat_core::SensorKind;
+    use composat::SensorKind;
 
     let custom = r#"
 [composites.custom_split]
@@ -781,7 +781,7 @@ channel = { expr = "vis_green", min = 0.0, max = 100.0 }
 
 #[test]
 fn test_unified_enhancement_presets_and_overrides() {
-    use composat_core::SensorKind;
+    use composat::SensorKind;
 
     let reg = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
     let agri = RecipeRegistry::builtin_for(SensorKind::Agri).unwrap();

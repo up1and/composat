@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression as BzCompression;
-use composat_core::reader::hsd::header::{
+use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
-use composat_core::{
+use composat::{
     AreaDefinition, BigTiffMode, CompositeRequest, Compression, GeoTiffOptions, GeoTiffWriter,
     GeosProjection, ImageWriter, PixelFormat, RenderOptions, Scene, TiffLayout, TAG_GDAL_NODATA,
     TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE,
@@ -112,7 +112,7 @@ fn undo_horizontal_predictor(buf: &mut [u8], width: usize, height: usize, spp: u
 #[test]
 fn test_geotiff_tiled_stripped_compressions_and_geokeys_roundtrip() {
     let tmp = TempDir::new().unwrap();
-    let proj_info = composat_core::reader::hsd::ProjectionInfo {
+    let proj_info = composat::reader::hsd::ProjectionInfo {
         sub_lon: 140.7,
         cfac: 20_466_275,
         lfac: 20_466_275,
@@ -248,7 +248,7 @@ fn test_geotiff_tiled_stripped_compressions_and_geokeys_roundtrip() {
         0.151_844,
         56.0e-6,
         56.0e-6,
-        composat_core::SweepAxis::X,
+        composat::SweepAxis::X,
     )
     .unwrap();
     let goes_area = AreaDefinition::from_geos_grid("goes_test", goes_geos, 32, 32, 0).unwrap();
@@ -730,12 +730,12 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
-    let b13_key = composat_core::BandKey::from(composat_core::BandId::B13);
-    let b13_src = composat_core::BandStore::new(scene.dataset_arc(), composat_core::BandStoreMode::Auto)
+    let b13_key = composat::BandKey::from(composat::BandId::B13);
+    let b13_src = composat::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::Auto)
         .open_band(&b13_key)
         .unwrap();
     let b13_lut = b13_src
-        .build_calibrator(composat_core::CalibMode::Nominal, composat_core::CalibrationTarget::Physical)
+        .build_calibrator(composat::CalibMode::Nominal, composat::CalibrationTarget::Physical)
         .unwrap();
     let expected_bt_b13 = b13_lut.calibrate_pixel(1000);
 
@@ -833,7 +833,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
                 },
             )
             .expect_err("multi-band composite must reject single-band format");
-        assert!(matches!(err, composat_core::ComposatError::Recipe(_)));
+        assert!(matches!(err, composat::ComposatError::Recipe(_)));
         assert!(!bad_out.exists(), "output file must not be created on error");
     }
 }
@@ -858,7 +858,7 @@ fn test_scene_render_many_per_request_target_areas() {
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
     let b13_meta = scene
         .dataset()
-        .band_meta(&composat_core::BandKey::from(composat_core::BandId::B13))
+        .band_meta(&composat::BandKey::from(composat::BandId::B13))
         .unwrap();
     let native_b13 = b13_meta.area.clone();
     let geos = native_b13.projection_arc();

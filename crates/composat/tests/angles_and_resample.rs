@@ -3,10 +3,10 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use composat_core::reader::hsd::header::{
+use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
-use composat_core::{
+use composat::{
     compute_tile_angles, detect_strategy, pixel_angles, relative_azimuth_deg, satellite_angles,
     solar_angles, solar_position_from_mjd, AreaDefinition, BandId, BandKey, BandResampler,
     BandStore, BandStoreMode, CalibMode, GeosProjection, HsdDataset, ResampleMethod,
@@ -214,7 +214,7 @@ fn test_satellite_angles_and_relative_azimuth() {
 
 #[test]
 fn test_tile_angles_coarse_grid_accuracy_interior_subpoint_and_limb() {
-    let proj = composat_core::reader::hsd::ProjectionInfo {
+    let proj = composat::reader::hsd::ProjectionInfo {
         sub_lon: 140.7,
         cfac: 20_466_275,
         lfac: 20_466_275,
@@ -404,7 +404,7 @@ fn test_cross_projection_resample_4326_and_lcc_minimal_io() {
     let dim = 200usize;
     let cfac = 744_000u32;
     let coff = 100.5f32;
-    let proj_info = composat_core::reader::hsd::ProjectionInfo {
+    let proj_info = composat::reader::hsd::ProjectionInfo {
         sub_lon: 140.7,
         cfac,
         lfac: cfac,
