@@ -906,3 +906,248 @@ fn test_scene_render_many_per_request_target_areas() {
     // `dust` and `ash` share B11, B13, B15 (3 unique segments), decompressed once each.
     assert_eq!(reports[1].store_stats.segments_decompressed, 3);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn write_synth_ir_seg_bz2(
+    dir: &Path,
+    name: &str,
+    band_number: u16,
+    wavelength_um: f64,
+    width: u16,
+    lines: u16,
+    total_segments: u8,
+    segment_seq_no: u8,
+    first_line_no: u16,
+    cfac_lfac: u32,
+    coff_loff: f32,
+    gain: f64,
+    offset: f64,
+    pixels: &[u16],
+) -> std::path::PathBuf {
+    let total_header_len =
+        (BLOCK1_LEN + BLOCK2_LEN + BLOCK3_LEN + BLOCK4_LEN + BLOCK5_LEN + BLOCK6_LEN + BLOCK7_LEN)
+            as u32;
+    let total_data_len = (pixels.len() * 2) as u32;
+    let mut raw = Vec::with_capacity(total_header_len as usize + total_data_len as usize);
+
+    // Block #1
+    raw.push(1);
+    raw.extend_from_slice(&(BLOCK1_LEN as u16).to_le_bytes());
+    raw.extend_from_slice(&11u16.to_le_bytes());
+    raw.push(0);
+    push_ascii(&mut raw, "Himawari-9", 16);
+    push_ascii(&mut raw, "MSC", 16);
+    push_ascii(&mut raw, "FLDK", 4);
+    push_ascii(&mut raw, "  ", 2);
+    raw.extend_from_slice(&220u16.to_le_bytes());
+    raw.extend_from_slice(&61399.097f64.to_le_bytes());
+    raw.extend_from_slice(&61399.098f64.to_le_bytes());
+    raw.extend_from_slice(&61399.099f64.to_le_bytes());
+    raw.extend_from_slice(&total_header_len.to_le_bytes());
+    raw.extend_from_slice(&total_data_len.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 4]);
+    push_ascii(&mut raw, "1.3", 32);
+    push_ascii(&mut raw, name, 128);
+    raw.extend_from_slice(&[0u8; 40]);
+
+    // Block #2
+    raw.push(2);
+    raw.extend_from_slice(&(BLOCK2_LEN as u16).to_le_bytes());
+    raw.extend_from_slice(&16u16.to_le_bytes());
+    raw.extend_from_slice(&width.to_le_bytes());
+    raw.extend_from_slice(&lines.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&[0u8; 40]);
+
+    // Block #3
+    raw.push(3);
+    raw.extend_from_slice(&(BLOCK3_LEN as u16).to_le_bytes());
+    raw.extend_from_slice(&140.7f64.to_le_bytes());
+    raw.extend_from_slice(&cfac_lfac.to_le_bytes());
+    raw.extend_from_slice(&cfac_lfac.to_le_bytes());
+    raw.extend_from_slice(&coff_loff.to_le_bytes());
+    raw.extend_from_slice(&coff_loff.to_le_bytes());
+    raw.extend_from_slice(&42164.0f64.to_le_bytes());
+    raw.extend_from_slice(&6378.137f64.to_le_bytes());
+    raw.extend_from_slice(&6356.7523f64.to_le_bytes());
+    raw.extend_from_slice(&0.00669438444f64.to_le_bytes());
+    raw.extend_from_slice(&0.993305616f64.to_le_bytes());
+    raw.extend_from_slice(&1.006739501f64.to_le_bytes());
+    raw.extend_from_slice(&1737122264.0f64.to_le_bytes());
+    raw.extend_from_slice(&1u16.to_le_bytes());
+    raw.extend_from_slice(&4u16.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 40]);
+
+    // Block #4
+    raw.push(4);
+    raw.extend_from_slice(&(BLOCK4_LEN as u16).to_le_bytes());
+    raw.extend_from_slice(&61399.0975f64.to_le_bytes());
+    raw.extend_from_slice(&140.7f64.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    raw.extend_from_slice(&42164.0f64.to_le_bytes());
+    raw.extend_from_slice(&140.7f64.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    for _ in 0..6 {
+        raw.extend_from_slice(&0.0f64.to_le_bytes());
+    }
+    raw.extend_from_slice(&[0u8; 40]);
+
+    // Block #5
+    let c = 299_792_458.0f64;
+    let h = 6.626_070_15e-34f64;
+    let k = 1.380_649e-23f64;
+    raw.push(5);
+    raw.extend_from_slice(&(BLOCK5_LEN as u16).to_le_bytes());
+    raw.extend_from_slice(&band_number.to_le_bytes());
+    raw.extend_from_slice(&wavelength_um.to_le_bytes());
+    raw.extend_from_slice(&12u16.to_le_bytes());
+    raw.extend_from_slice(&65535u16.to_le_bytes());
+    raw.extend_from_slice(&65534u16.to_le_bytes());
+    raw.extend_from_slice(&gain.to_le_bytes());
+    raw.extend_from_slice(&offset.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    raw.extend_from_slice(&1.0f64.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    raw.extend_from_slice(&0.0f64.to_le_bytes());
+    raw.extend_from_slice(&c.to_le_bytes());
+    raw.extend_from_slice(&h.to_le_bytes());
+    raw.extend_from_slice(&k.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 40]);
+
+    // Block #6
+    raw.push(6);
+    raw.extend_from_slice(&(BLOCK6_LEN as u16).to_le_bytes());
+    raw.extend_from_slice(&[0u8; BLOCK6_LEN - 3]);
+
+    // Block #7
+    raw.push(7);
+    raw.extend_from_slice(&(BLOCK7_LEN as u16).to_le_bytes());
+    raw.push(total_segments);
+    raw.push(segment_seq_no);
+    raw.extend_from_slice(&first_line_no.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 40]);
+
+    for &p in pixels {
+        raw.extend_from_slice(&p.to_le_bytes());
+    }
+
+    let path = dir.join(name);
+    let file = File::create(&path).unwrap();
+    let mut enc = BzEncoder::new(file, BzCompression::fast());
+    enc.write_all(&raw).unwrap();
+    enc.finish().unwrap();
+    path
+}
+
+#[test]
+fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 10x coarser Himawari-like grid: 550 cols x 240 rows (4 segments of 60 rows).
+    let width = 550u16;
+    let lines_per_seg = 60u16;
+    let total_segs = 4u8;
+    let cfac_lfac = 2_046_627u32;
+    let coff_loff = 275.5f32;
+
+    let mut seg_paths = Vec::new();
+    for seg in 1..=total_segs {
+        let first_line = (seg as u16 - 1) * lines_per_seg + 1;
+        let mut pixels = Vec::with_capacity((width as usize) * (lines_per_seg as usize));
+        for ly in 0..lines_per_seg as usize {
+            let gy = (first_line as usize - 1) + ly;
+            for x in 0..width as usize {
+                // Radiance = 18 - 0.005 * count -> count in [1000..2200] gives valid BT.
+                pixels.push((1000 + (gy % 12) * 80 + (x % 20) * 10) as u16);
+            }
+        }
+        let p = write_synth_ir_seg_bz2(
+            &hsd_dir,
+            &format!("B13_S{:02}04.DAT.bz2", seg),
+            13,
+            10.407,
+            width,
+            lines_per_seg,
+            total_segs,
+            seg,
+            first_line,
+            cfac_lfac,
+            coff_loff,
+            -0.005,
+            18.0,
+            &pixels,
+        );
+        seg_paths.push(p);
+    }
+
+    // Target area strictly inside S02..S03 (rows 60..180).
+    let crop_area = AreaDefinition::from_lonlat_bbox(
+        "crop_s02_s03",
+        "EPSG:4326",
+        [130.0, 22.0, 150.0, 38.0],
+        48,
+        48,
+    )
+    .unwrap();
+    let render_opts = RenderOptions {
+        target_area: Some(crop_area),
+        layout: TiffLayout::Tiled {
+            tile_width: 32,
+            tile_height: 32,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Rgba8,
+        resample_method: composat::ResampleMethod::Bilinear,
+        threads: 2,
+        ..Default::default()
+    };
+
+    let full_out = out_dir.join("full_crop.tif");
+    Scene::from_hsd_files(&seg_paths)
+        .unwrap()
+        .render_composite(&CompositeRequest::new("B13", &full_out), &render_opts)
+        .unwrap();
+
+    let partial_out = out_dir.join("partial_crop.tif");
+    Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[2].clone()])
+        .unwrap()
+        .render_composite(&CompositeRequest::new("B13", &partial_out), &render_opts)
+        .unwrap();
+
+    let full_rgba = decode_with_tiff_crate(&full_out);
+    let partial_rgba = decode_with_tiff_crate(&partial_out);
+    assert_eq!(full_rgba, partial_rgba);
+    assert!(full_rgba.chunks_exact(4).all(|px| px[3] == 255));
+
+    // Non-contiguous subset S02 + S04 under Auto mode must leave S03 gap transparent (alpha = 0).
+    let gap_area = AreaDefinition::from_lonlat_bbox(
+        "gap_s02_s04",
+        "EPSG:4326",
+        [130.0, 10.0, 150.0, 42.0],
+        48,
+        64,
+    )
+    .unwrap();
+    let gap_out = out_dir.join("gap_s02_s04.tif");
+    let gap_report = Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[3].clone()])
+        .unwrap()
+        .render_composite(
+            &CompositeRequest::new("B13", &gap_out),
+            &RenderOptions {
+                target_area: Some(gap_area),
+                ..render_opts
+            },
+        )
+        .unwrap();
+    assert!(!gap_report.stats.used_native_streaming);
+    let gap_rgba = decode_with_tiff_crate(&gap_out);
+    let opaque_count = gap_rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
+    let transparent_count = gap_rgba.chunks_exact(4).filter(|px| px[3] == 0).count();
+    assert!(opaque_count > 0 && transparent_count > 0);
+}

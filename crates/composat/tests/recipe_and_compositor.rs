@@ -887,3 +887,48 @@ palettes = [{ colors = "greys", min_value = 200.0, max_value = 300.0 }]
         .expect_err("legacy colorized_band type must be rejected");
     assert!(matches!(err, ComposatError::Recipe(_)));
 }
+
+#[test]
+fn test_required_bands_for_sensors_and_aliases() {
+    use composat::SensorKind;
+
+    let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
+    assert_eq!(
+        ahi.required_bands_for("true_color_with_night_ir").unwrap(),
+        vec![
+            bk("B01"),
+            bk("B02"),
+            bk("B03"),
+            bk("B04"),
+            bk("B07"),
+            bk("B13"),
+            bk("B15"),
+        ]
+    );
+    assert_eq!(ahi.required_bands_for("B13").unwrap(), vec![bk("B13")]);
+    assert_eq!(ahi.required_bands_for("ir_105").unwrap(), vec![bk("B13")]);
+    assert!(matches!(
+        ahi.required_bands_for("unknown_composite"),
+        Err(ComposatError::CompositeNotFound(_))
+    ));
+
+    let abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
+    assert_eq!(
+        abi.required_bands_for("true_color").unwrap(),
+        vec![bk("C01"), bk("C02"), bk("C03")]
+    );
+    assert_eq!(abi.required_bands_for("C13").unwrap(), vec![bk("C13")]);
+    assert_eq!(abi.required_bands_for("ir_105").unwrap(), vec![bk("C13")]);
+
+    let fci = RecipeRegistry::builtin_for(SensorKind::Fci).unwrap();
+    assert_eq!(
+        fci.required_bands_for("dust").unwrap(),
+        vec![bk("ir_105"), bk("ir_123"), bk("ir_87")]
+    );
+    assert_eq!(fci.required_bands_for("ir_105").unwrap(), vec![bk("ir_105")]);
+    assert_eq!(fci.required_bands_for("ir_112").unwrap(), vec![bk("ir_105")]);
+    assert!(matches!(
+        fci.required_bands_for("does_not_exist"),
+        Err(ComposatError::CompositeNotFound(_))
+    ));
+}

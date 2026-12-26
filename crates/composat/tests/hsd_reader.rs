@@ -9,8 +9,8 @@ use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
 use composat::{
-    mjd_to_utc_string, BandId, BandKey, BandStore, BandStoreMode, ByteOrder, CalibMode,
-    Calibrator, HsdDataset, SatelliteDataset, ComposatError,
+    ahi_segments_for_bbox, mjd_to_utc_string, BandId, BandKey, BandStore, BandStoreMode, ByteOrder,
+    CalibMode, Calibrator, ComposatError, HsdDataset, SatelliteDataset,
 };
 use tempfile::TempDir;
 
@@ -520,14 +520,12 @@ fn test_incomplete_segments_detected() {
     });
     write_hsd(&dir.path().join("B03_S0102.DAT"), &raw, false);
 
-    let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
+    let ds = HsdDataset::from_paths(&[dir.path().join("B03_S0102.DAT")]).unwrap();
     let segs = ds.band(BandId::B03).unwrap();
     assert!(!segs.is_complete());
     assert_eq!(segs.missing_segments(), &[2]);
-
-    let store = BandStore::new(ds, BandStoreMode::NativeStreaming);
     assert!(matches!(
-        store.stream_rows(&BandKey::from(BandId::B03), 2),
+        segs.ensure_complete(),
         Err(ComposatError::IncompleteSegments { .. })
     ));
 }
@@ -598,4 +596,176 @@ fn test_multimember_bzip2_stream() {
     let mut full = vec![0u16; pixels.len()];
     spill_store.read_row_range(&b13, 0, 6, &mut full).unwrap();
     assert_eq!(full, pixels);
+}
+
+#[test]
+fn test_partial_segments_contiguous_and_noncontiguous_reads() {
+    let dir = TempDir::new().unwrap();
+    let width = 12usize;
+    let lines_per_seg = 4usize;
+    let total_segs = 4u8;
+    let mut paths = Vec::new();
+    let mut full_pixels = vec![0u16; width * lines_per_seg * (total_segs as usize)];
+
+    for seg in 1..=total_segs {
+        let first_line = ((seg as usize - 1) * lines_per_seg + 1) as u16;
+        let mut seg_pixels = Vec::with_capacity(width * lines_per_seg);
+        for ly in 0..lines_per_seg {
+            let gy = (first_line as usize - 1) + ly;
+            for x in 0..width {
+                let val = (1000 + gy * 30 + x) as u16;
+                seg_pixels.push(val);
+                full_pixels[gy * width + x] = val;
+            }
+        }
+        let raw = build_synthetic_hsd(&SyntheticSegment {
+            band_number: 13,
+            byte_order: ByteOrder::LittleEndian,
+            num_cols: width as u16,
+            num_lines: lines_per_seg as u16,
+            total_segments: total_segs,
+            segment_seq_no: seg,
+            first_line_no: first_line,
+            extra_header_bytes: 0,
+            pixels: seg_pixels,
+            central_wavelength_um: 10.4,
+            gain: -0.005,
+            offset: 18.0,
+            rad_to_albedo: 0.0,
+            cali_gain: 0.0,
+            cali_offset: 0.0,
+            coeff_update_time_mjd: 0.0,
+            c0: 0.0,
+            c1: 1.0,
+            c2: 0.0,
+        });
+        let p = dir.path().join(format!("B13_S{:02}04.DAT", seg));
+        write_hsd(&p, &raw, false);
+        paths.push(p);
+    }
+
+    let full_ds = HsdDataset::from_paths(&paths).unwrap();
+    let full_area = full_ds.band(BandId::B13).unwrap().area_definition().unwrap();
+    let b13 = BandKey::from(BandId::B13);
+
+    // 1. Contiguous subset S02..S03 (rows 4..12)
+    let contig_ds = HsdDataset::from_paths(&[paths[1].clone(), paths[2].clone()]).unwrap();
+    let segs = contig_ds.band(BandId::B13).unwrap();
+    assert!(!segs.is_complete());
+    assert!(segs.is_contiguous());
+    assert_eq!(segs.first_line_0(), 4);
+    assert_eq!(segs.height(), 8);
+    assert_eq!(segs.missing_segments(), &[1, 4]);
+
+    let sub_area = segs.area_definition().unwrap();
+    let full_y_top = full_area.extent()[3] - 4.0 * full_area.pixel_size_y();
+    let full_y_bot = full_area.extent()[3] - 12.0 * full_area.pixel_size_y();
+    assert!((sub_area.extent()[3] - full_y_top).abs() < 1e-6);
+    assert!((sub_area.extent()[1] - full_y_bot).abs() < 1e-6);
+
+    // BandSegments::ensure_complete() still reports incomplete sets for callers that need strict checks.
+    assert!(matches!(
+        segs.ensure_complete(),
+        Err(ComposatError::IncompleteSegments { .. })
+    ));
+
+    // Partial contiguous subsets are supported by default for both SpillBacked and NativeStreaming.
+    let contig_partial: Arc<dyn SatelliteDataset> = Arc::new(contig_ds);
+    assert!(contig_partial.ensure_band_complete(&b13).is_ok());
+    assert!(contig_partial.band_supports_streaming(&b13));
+
+    let expected_s02_s03 = &full_pixels[4 * width..12 * width];
+    let spill_store = BandStore::new(
+        Arc::clone(&contig_partial),
+        BandStoreMode::SpillBacked {
+            cache_dir: None,
+            lru_budget_bytes: 4096,
+        },
+    );
+    let mut got_spill = vec![0u16; expected_s02_s03.len()];
+    spill_store
+        .read_row_range(&b13, 0, 8, &mut got_spill)
+        .unwrap();
+    assert_eq!(got_spill, expected_s02_s03);
+
+    let stream_store = BandStore::new(contig_partial, BandStoreMode::NativeStreaming);
+    let mut got_stream = Vec::new();
+    let mut stream = stream_store.stream_rows(&b13, 3).unwrap();
+    while let Some(strip) = stream.next_strip().unwrap() {
+        got_stream.extend_from_slice(strip.counts);
+    }
+    assert_eq!(got_stream, expected_s02_s03);
+
+    // 2. Non-contiguous subset S02 + S04 (rows 4..16 with gap at 8..12)
+    let gap_ds = HsdDataset::from_paths(&[paths[1].clone(), paths[3].clone()]).unwrap();
+    let gap_segs = gap_ds.band(BandId::B13).unwrap();
+    assert!(!gap_segs.is_complete());
+    assert!(!gap_segs.is_contiguous());
+    assert_eq!(gap_segs.first_line_0(), 4);
+    assert_eq!(gap_segs.height(), 12);
+    assert!(!gap_ds.band_supports_streaming(&b13));
+    let fill = gap_segs.invalid_fill_count();
+
+    let gap_dyn: Arc<dyn SatelliteDataset> = Arc::new(gap_ds);
+    let gap_stream = BandStore::new(Arc::clone(&gap_dyn), BandStoreMode::NativeStreaming);
+    assert!(matches!(
+        gap_stream.stream_rows(&b13, 4),
+        Err(ComposatError::Store(_))
+    ));
+
+    let gap_spill = BandStore::new(
+        gap_dyn,
+        BandStoreMode::SpillBacked {
+            cache_dir: None,
+            lru_budget_bytes: 4096,
+        },
+    );
+    let mut full_gap = vec![0u16; width * 12];
+    gap_spill.read_row_range(&b13, 0, 12, &mut full_gap).unwrap();
+    assert_eq!(&full_gap[0..4 * width], &full_pixels[4 * width..8 * width]);
+    assert!(full_gap[4 * width..8 * width].iter().all(|&v| v == fill));
+    assert_eq!(
+        &full_gap[8 * width..12 * width],
+        &full_pixels[12 * width..16 * width]
+    );
+
+    // Cross-gap rectangle read must also preserve gap fill values at exact rows.
+    let mut rect = vec![0u16; 5 * 8];
+    gap_spill.read_rect(&b13, 2, 2, 5, 8, &mut rect).unwrap();
+    for ry in 0..8 {
+        let global_y = 4 + 2 + ry;
+        for rx in 0..5 {
+            let expected = if (8..12).contains(&global_y) {
+                fill
+            } else {
+                full_pixels[global_y * width + (2 + rx)]
+            };
+            assert_eq!(rect[ry * 5 + rx], expected, "mismatch at ry={ry}, rx={rx}");
+        }
+    }
+}
+
+#[test]
+fn test_ahi_segments_for_bbox() {
+    assert_eq!(ahi_segments_for_bbox([75.0, 0.0, 160.0, 55.0]).unwrap(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        ahi_segments_for_bbox([75.0, -55.0, 160.0, 0.0]).unwrap(),
+        vec![6, 7, 8, 9, 10]
+    );
+    assert_eq!(ahi_segments_for_bbox([139.0, 35.0, 140.5, 36.5]).unwrap(), vec![2]);
+    assert_eq!(ahi_segments_for_bbox([120.0, -1.0, 140.0, 1.0]).unwrap(), vec![5, 6]);
+    assert_eq!(ahi_segments_for_bbox([50.0, 0.0, 140.0, 85.0]).unwrap(), vec![1, 2, 3, 4, 5]);
+
+    let antimeridian = ahi_segments_for_bbox([160.0, -10.0, 200.0, 10.0]).unwrap();
+    assert!(!antimeridian.is_empty());
+    assert!(antimeridian.contains(&5) && antimeridian.contains(&6));
+
+    assert!(ahi_segments_for_bbox([0.0, 35.0, 30.0, 60.0]).unwrap().is_empty());
+
+    assert!(ahi_segments_for_bbox([f64::NAN, 0.0, 10.0, 10.0]).is_err());
+    assert!(ahi_segments_for_bbox([10.0, 0.0, 10.0, 10.0]).is_err());
+    assert!(ahi_segments_for_bbox([0.0, 20.0, 10.0, 10.0]).is_err());
+    assert!(ahi_segments_for_bbox([0.0, -95.0, 10.0, 10.0]).is_err());
+    assert!(ahi_segments_for_bbox([-190.0, 0.0, 10.0, 10.0]).is_err());
+    assert!(ahi_segments_for_bbox([-100.0, 0.0, 300.0, 10.0]).is_err());
 }

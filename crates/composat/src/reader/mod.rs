@@ -82,6 +82,10 @@ pub trait SatelliteDataset: Send + Sync {
     fn band_meta(&self, band: &BandKey) -> Result<&BandMeta>;
     fn ensure_band_complete(&self, band: &BandKey) -> Result<()>;
 
+    fn band_supports_streaming(&self, _band: &BandKey) -> bool {
+        false
+    }
+
     fn access_pattern(&self) -> BandAccessPattern {
         BandAccessPattern::RandomChunks
     }

@@ -2196,6 +2196,29 @@ impl RecipeRegistry {
     pub fn list(&self) -> Vec<&CompositeRecipe> {
         self.composites.values().collect()
     }
+
+    /// Return the deduplicated list of native band keys required by a composite name,
+    /// native band code, or mapped standard spectral band alias.
+    pub fn required_bands_for(&self, name: &str) -> Result<Vec<BandKey>> {
+        if let Some(recipe) = self.composites.get(name) {
+            return Ok(recipe.required_bands());
+        }
+        if let Ok(recipe) = self.resolve(name) {
+            return Ok(recipe.required_bands());
+        }
+        let trimmed = name.trim();
+        for (alias, mapped) in &self.band_aliases {
+            if alias.eq_ignore_ascii_case(trimmed) {
+                return Ok(vec![mapped.clone()]);
+            }
+        }
+        for mapped in self.band_aliases.values() {
+            if mapped.as_str().eq_ignore_ascii_case(trimmed) {
+                return Ok(vec![mapped.clone()]);
+            }
+        }
+        Err(ComposatError::CompositeNotFound(name.to_string()))
+    }
 }
 
 fn parse_inline_stretch(label: &str, raw: &RawChannelSpec) -> Result<ChannelStretch> {

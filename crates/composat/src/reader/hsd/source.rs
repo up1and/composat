@@ -242,7 +242,7 @@ impl BandSource for HsdBandSource {
     }
 
     fn ensure_complete(&self) -> Result<()> {
-        self.segs.ensure_complete()
+        Ok(())
     }
 
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
@@ -252,7 +252,7 @@ impl BandSource for HsdBandSource {
             ));
         }
 
-        self.segs.ensure_complete()?;
+        self.ensure_complete()?;
         let width = self.segs.width();
         let height = self.segs.height();
         if x.checked_add(w).is_none_or(|end| end > width)
@@ -281,11 +281,15 @@ impl BandSource for HsdBandSource {
             return Ok(());
         }
 
-        let mut dst_row = 0usize;
+        if !self.segs.is_contiguous() {
+            dst.fill(self.segs.invalid_fill_count());
+        }
+
+        let base_line_0 = self.segs.first_line_0();
         let end_y = y + h;
 
         for (seg_idx, seg) in self.segs.segments().iter().enumerate() {
-            let seg_start = (seg.header.segment.first_line_no as usize) - 1;
+            let seg_start = (seg.header.segment.first_line_no as usize - 1) - base_line_0;
             let seg_lines = seg.header.data.num_lines as usize;
             let seg_end = seg_start + seg_lines;
 
@@ -296,7 +300,8 @@ impl BandSource for HsdBandSource {
             let overlap_start = y.max(seg_start);
             let overlap_end = end_y.min(seg_end);
             let local_start = overlap_start - seg_start;
-            let local_end = overlap_end - seg_start;
+            let rows = overlap_end - overlap_start;
+            let dst_row_start = overlap_start - y;
 
             let mut guard = self.backings[seg_idx]
                 .lock()
@@ -308,11 +313,11 @@ impl BandSource for HsdBandSource {
 
             match backing {
                 SegmentBacking::InMemory { data } => {
-                    for local_y in local_start..local_end {
+                    for r in 0..rows {
+                        let local_y = local_start + r;
                         let src_off = local_y * width + x;
-                        let dst_off = dst_row * w;
+                        let dst_off = (dst_row_start + r) * w;
                         dst[dst_off..dst_off + w].copy_from_slice(&data[src_off..src_off + w]);
-                        dst_row += 1;
                     }
                 }
                 SegmentBacking::RawDat {
@@ -330,10 +335,9 @@ impl BandSource for HsdBandSource {
                         x,
                         local_start,
                         w,
-                        local_end - local_start,
-                        &mut dst[dst_row * w..],
+                        rows,
+                        &mut dst[dst_row_start * w..(dst_row_start + rows) * w],
                     )?;
-                    dst_row += local_end - local_start;
                 }
                 SegmentBacking::SpillFile { file, .. } => {
                     let native_bo = if cfg!(target_endian = "little") {
@@ -351,10 +355,9 @@ impl BandSource for HsdBandSource {
                         x,
                         local_start,
                         w,
-                        local_end - local_start,
-                        &mut dst[dst_row * w..],
+                        rows,
+                        &mut dst[dst_row_start * w..(dst_row_start + rows) * w],
                     )?;
-                    dst_row += local_end - local_start;
                 }
             }
         }
@@ -366,8 +369,11 @@ impl BandSource for HsdBandSource {
         if strip_rows == 0 {
             return Some(Err(ComposatError::Store("strip_rows must be > 0".to_string())));
         }
-        if let Err(e) = self.segs.ensure_complete() {
-            return Some(Err(e));
+        if !self.segs.is_contiguous() {
+            return Some(Err(ComposatError::Store(format!(
+                "sequential streaming requires contiguous HSD segments for {}",
+                self.meta.key
+            ))));
         }
         Some(Ok(Box::new(HsdStripStream::new(
             self.segs.clone(),

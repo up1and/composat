@@ -50,10 +50,10 @@ pub use reader::fci::{
     is_fci_dir, is_fci_file, FciBandChunk, FciBandEntry, FciBandSource, FciCalibParams, FciDataset,
 };
 pub use reader::hsd::{
-    is_hsd_dir, mjd_to_utc_string, parse_hsd_header, read_hsd_header_from_path,
-    BandCalibrationHeader, BandSegments, BasicInfo, CalibrationInfo, Calibrator, DataInfo,
-    HsdBandSource, HsdDataset, HsdHeader, HsdSegmentFile, HsdStripStream, IrCalibration,
-    NavigationInfo, ProjectionInfo, SegmentInfo, VnirCalibration,
+    ahi_segments_for_bbox, is_hsd_dir, is_hsd_file, mjd_to_utc_string, parse_hsd_header,
+    read_hsd_header_from_path, BandCalibrationHeader, BandSegments, BasicInfo, CalibrationInfo,
+    Calibrator, DataInfo, HsdBandSource, HsdDataset, HsdHeader, HsdSegmentFile, HsdStripStream,
+    IrCalibration, NavigationInfo, ProjectionInfo, SegmentInfo, VnirCalibration,
 };
 pub use reader::{BandAccessPattern, BandSource, RowStripStream, SatelliteDataset, StripRef};
 pub use recipe::{

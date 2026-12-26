@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::band::{BandId, BandKey, BandMeta, SensorKind};
 use crate::error::{Result, ComposatError};
-use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition};
+use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::hsd::header::{is_bzip2_file, read_hsd_header_from_path, HsdHeader};
 use crate::reader::hsd::source::HsdBandSource;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
@@ -33,6 +33,8 @@ pub struct BandSegments {
     segments: Vec<HsdSegmentFile>,
     width: usize,
     height: usize,
+    first_line_0: usize,
+    contiguous: bool,
     expected_segments: usize,
     missing_segments: Vec<u8>,
 }
@@ -49,7 +51,6 @@ impl BandSegments {
         let expected_segments = segments[0].header.segment.total_segments as usize;
         let width = segments[0].header.data.num_cols as usize;
         let mut seen = vec![false; expected_segments + 1];
-        let mut total_lines = 0usize;
 
         for seg in &segments {
             let hdr = &seg.header;
@@ -84,8 +85,16 @@ impl BandSegments {
                     message: format!("duplicate segment {seq}/{expected_segments} for {band}"),
                 });
             }
+            if hdr.segment.first_line_no == 0 {
+                return Err(ComposatError::InvalidHsdHeader {
+                    path: seg.path.clone(),
+                    message: format!(
+                        "invalid first_line_no 0 for {band} seg {}",
+                        hdr.segment.segment_seq_no
+                    ),
+                });
+            }
             seen[seq] = true;
-            total_lines += hdr.data.num_lines as usize;
         }
 
         let missing_segments: Vec<u8> = (1..=expected_segments)
@@ -93,40 +102,57 @@ impl BandSegments {
             .map(|i| i as u8)
             .collect();
 
-        // If all segments are present, verify contiguous 1-based line ranges.
-        let height = if missing_segments.is_empty() {
-            let mut expected_first_line = 1usize;
-            for seg in &segments {
-                let first_line = seg.header.segment.first_line_no as usize;
-                if first_line != expected_first_line {
-                    return Err(ComposatError::InvalidHsdHeader {
-                        path: seg.path.clone(),
-                        message: format!(
-                            "non-contiguous first_line_no for {band} seg {}: expected {expected_first_line}, found {first_line}",
-                            seg.header.segment.segment_seq_no
-                        ),
-                    });
-                }
-                expected_first_line += seg.header.data.num_lines as usize;
+        // Validate segment line ordering and detect gaps for partial-segment reads.
+        let first_line_0 = (segments[0].header.segment.first_line_no as usize) - 1;
+        let mut prev_end = first_line_0;
+        let mut contiguous = true;
+        for seg in &segments {
+            let seg_start = (seg.header.segment.first_line_no as usize)
+                .checked_sub(1)
+                .ok_or_else(|| ComposatError::InvalidHsdHeader {
+                    path: seg.path.clone(),
+                    message: format!(
+                        "invalid first_line_no 0 for {band} seg {}",
+                        seg.header.segment.segment_seq_no
+                    ),
+                })?;
+            if seg_start < prev_end {
+                return Err(ComposatError::InvalidHsdHeader {
+                    path: seg.path.clone(),
+                    message: format!(
+                        "overlapping or out-of-order first_line_no for {band} seg {}: expected >= {}, found {}",
+                        seg.header.segment.segment_seq_no,
+                        prev_end + 1,
+                        seg.header.segment.first_line_no
+                    ),
+                });
             }
-            total_lines
-        } else {
-            // Best-effort full height from the furthest segment end line.
-            segments
-                .iter()
-                .map(|s| {
-                    (s.header.segment.first_line_no as usize).saturating_sub(1)
-                        + s.header.data.num_lines as usize
-                })
-                .max()
-                .unwrap_or(total_lines)
-        };
+            if seg_start > prev_end {
+                contiguous = false;
+            }
+            prev_end = seg_start + seg.header.data.num_lines as usize;
+        }
+
+        // If all segments are present, verify contiguous coverage starting at line 1.
+        if missing_segments.is_empty() && (first_line_0 != 0 || !contiguous) {
+            return Err(ComposatError::InvalidHsdHeader {
+                path: segments[0].path.clone(),
+                message: format!(
+                    "complete segment set for {band} must be contiguous starting at line 1 (got first_line_no={}, contiguous={contiguous})",
+                    segments[0].header.segment.first_line_no
+                ),
+            });
+        }
+
+        let height = prev_end - first_line_0;
 
         Ok(Self {
             band,
             segments,
             width,
             height,
+            first_line_0,
+            contiguous,
             expected_segments,
             missing_segments,
         })
@@ -145,6 +171,21 @@ impl BandSegments {
     #[inline]
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    #[inline]
+    pub fn first_line_0(&self) -> usize {
+        self.first_line_0
+    }
+
+    #[inline]
+    pub fn is_contiguous(&self) -> bool {
+        self.contiguous
+    }
+
+    #[inline]
+    pub fn invalid_fill_count(&self) -> u16 {
+        self.first_header().calib.outside_scan_count
     }
 
     #[inline]
@@ -176,9 +217,8 @@ impl BandSegments {
     pub fn area_definition(&self) -> Result<AreaDefinition> {
         let hdr = self.first_header();
         let geos = GeosProjection::from_header(hdr)?;
-        let first_line_0 = (hdr.segment.first_line_no as usize).saturating_sub(1);
         let name = format!("himawari_geos_{}x{}", self.width, self.height);
-        AreaDefinition::from_geos_grid(name, geos, self.width, self.height, first_line_0)
+        AreaDefinition::from_geos_grid(name, geos, self.width, self.height, self.first_line_0)
     }
 
     pub fn ensure_complete(&self) -> Result<()> {
@@ -354,7 +394,15 @@ impl SatelliteDataset for HsdDataset {
             .as_str()
             .parse::<BandId>()
             .map_err(|_| ComposatError::BandNotFound(band.clone()))?;
-        self.band(id)?.ensure_complete()
+        self.band(id)?;
+        Ok(())
+    }
+
+    fn band_supports_streaming(&self, band: &BandKey) -> bool {
+        let Ok(id) = band.as_str().parse::<BandId>() else {
+            return false;
+        };
+        self.band(id).map(|s| s.is_contiguous()).unwrap_or(false)
     }
 
     #[inline]
@@ -373,6 +421,14 @@ impl SatelliteDataset for HsdDataset {
             .parse::<BandId>()
             .map_err(|_| ComposatError::BandNotFound(band.clone()))?;
         let segs = self.band(id)?.clone();
+        if !segs.is_complete() {
+            tracing::warn!(
+                "HSD band {} is missing segments {:?} of {}; missing rows will be filled with nodata",
+                band,
+                segs.missing_segments(),
+                segs.expected_segments()
+            );
+        }
         Ok(Arc::new(HsdBandSource::new(meta, segs, store_ctx)))
     }
 }
@@ -385,6 +441,90 @@ pub fn is_hsd_dir(dir: &Path) -> bool {
     entries
         .flatten()
         .any(|e| e.path().is_file() && is_hsd_candidate_path(&e.path()))
+}
+
+/// Quick check whether a file path is a candidate HSD `.DAT` / `.DAT.bz2` file.
+pub fn is_hsd_file(path: &Path) -> bool {
+    path.is_file() && is_hsd_candidate_path(path)
+}
+
+/// Compute 1-based Himawari-8/9 full-disk segment numbers (`1..=10`) overlapping
+/// a geographic bounding box `[lon_min, lat_min, lon_max, lat_max]` (WGS84 degrees).
+///
+/// Uses the nominal 2 km full-disk grid (5500 rows, 550 rows per segment). Points
+/// outside the Earth disk are skipped; an empty `Vec` is returned if no sampled point
+/// lies on the disk.
+pub fn ahi_segments_for_bbox(bbox_deg: [f64; 4]) -> Result<Vec<u8>> {
+    let [lon_min, lat_min, lon_max, lat_max] = bbox_deg;
+    if !bbox_deg.iter().all(|v| v.is_finite()) {
+        return Err(ComposatError::InvalidArea(format!(
+            "geographic bbox must be finite, got {bbox_deg:?}"
+        )));
+    }
+    if lat_min < -90.0 || lat_max > 90.0 || lat_max <= lat_min {
+        return Err(ComposatError::InvalidArea(format!(
+            "invalid geographic bbox latitudes [{lat_min}, {lat_max}] (expected -90 <= lat_min < lat_max <= 90)"
+        )));
+    }
+    if lon_min < -180.0 || lon_max > 360.0 || lon_max <= lon_min || (lon_max - lon_min) > 360.0 {
+        return Err(ComposatError::InvalidArea(format!(
+            "invalid geographic bbox longitudes [{lon_min}, {lon_max}] (expected -180 <= lon_min < lon_max <= 360 and span <= 360)"
+        )));
+    }
+
+    const ROWS: usize = 5500;
+    const SEG_ROWS: usize = 550;
+    const SAMPLES: usize = 65;
+
+    let geos = GeosProjection::from_cgms(
+        140.7,
+        42_164.0,
+        6_378.137,
+        6_356.7523,
+        20_466_275,
+        20_466_275,
+        2750.5,
+        2750.5,
+        SweepAxis::Y,
+    )?;
+
+    let mut lons = Vec::with_capacity(SAMPLES + 1);
+    let mut lats = Vec::with_capacity(SAMPLES + 1);
+    for i in 0..SAMPLES {
+        let t = (i as f64) / ((SAMPLES - 1) as f64);
+        lons.push(lon_min + t * (lon_max - lon_min));
+        lats.push(lat_min + t * (lat_max - lat_min));
+    }
+    if lon_min < 140.7 && 140.7 < lon_max {
+        lons.push(140.7);
+    }
+    if lat_min < 0.0 && 0.0 < lat_max {
+        lats.push(0.0);
+    }
+
+    let mut min_line = f64::INFINITY;
+    let mut max_line = f64::NEG_INFINITY;
+    for &lat in &lats {
+        for &lon in &lons {
+            if let Some((_col, line)) = geos.lonlat_to_pixel(lon, lat) {
+                if line.is_finite() {
+                    min_line = min_line.min(line);
+                    max_line = max_line.max(line);
+                }
+            }
+        }
+    }
+
+    if !min_line.is_finite() || !max_line.is_finite() {
+        return Ok(Vec::new());
+    }
+
+    let max_row = (ROWS - 1) as f64;
+    let first_row = (min_line + 0.5).floor().clamp(0.0, max_row) as usize;
+    let last_row = ((max_line - 0.5).ceil().clamp(0.0, max_row) as usize).max(first_row);
+    let first_seg = (first_row / SEG_ROWS) as u8 + 1;
+    let last_seg = (last_row / SEG_ROWS) as u8 + 1;
+    Ok((first_seg..=last_seg).collect())
 }
 
 fn is_hsd_candidate_path(path: &Path) -> bool {

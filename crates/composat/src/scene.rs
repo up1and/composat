@@ -10,7 +10,7 @@ use crate::geo::AreaDefinition;
 use crate::modifier::{RayleighBandSet, RayleighMode};
 use crate::reader::abi::{is_abi_dir, is_abi_file, AbiDataset};
 use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
-use crate::reader::hsd::{is_hsd_dir, HsdDataset};
+use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
@@ -123,6 +123,9 @@ impl Scene {
         if p.is_dir() && is_hsd_dir(p) {
             return Self::from_hsd_dir(p);
         }
+        if p.is_file() && is_hsd_file(p) {
+            return Self::from_hsd_files(&[p.to_path_buf()]);
+        }
         if p.is_dir() && is_abi_dir(p) {
             return Self::from_abi_dir(p);
         }
@@ -143,6 +146,11 @@ impl Scene {
 
     pub fn from_hsd_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let dataset = Arc::new(HsdDataset::from_dir(dir)?);
+        Self::from_dataset(dataset)
+    }
+
+    pub fn from_hsd_files(paths: &[PathBuf]) -> Result<Self> {
+        let dataset = Arc::new(HsdDataset::from_paths(paths)?);
         Self::from_dataset(dataset)
     }
 
@@ -291,13 +299,15 @@ impl Scene {
                         && {
                             let (_, ref recipe, ref target_area) = resolved[0];
                             recipe.required_bands().into_iter().all(|b| {
-                                self.dataset
-                                    .band_meta(&b)
-                                    .map(|m| {
-                                        detect_strategy(&m.area, target_area)
-                                            == ResampleStrategy::NativeDirect
-                                    })
-                                    .unwrap_or(false)
+                                self.dataset.band_supports_streaming(&b)
+                                    && self
+                                        .dataset
+                                        .band_meta(&b)
+                                        .map(|m| {
+                                            detect_strategy(&m.area, target_area)
+                                                == ResampleStrategy::NativeDirect
+                                        })
+                                        .unwrap_or(false)
                             })
                         };
                     if can_stream {
