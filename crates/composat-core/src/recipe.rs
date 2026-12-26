@@ -7,7 +7,8 @@ use serde::Deserialize;
 
 use crate::band::{BandId, BandKey, BandMeta, CalibrationTarget, PhysicalQuantity, SensorKind};
 use crate::enhancer::{
-    ChannelStretch, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, RgbEnhancement,
+    ChannelStretch, Colormap, ColormapSegmentSpec, EnhancementPreset, PiecewiseLinearStretch,
+    PixelFormat, RgbEnhancement, ScalarEnhancement,
 };
 use crate::error::{Result, ComposatError};
 use crate::modifier::{
@@ -18,6 +19,8 @@ use crate::reader::SatelliteDataset;
 
 pub const BUILTIN_SENSORS_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/sensors.toml"));
+pub const BUILTIN_ENHANCEMENTS_TOML: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/enhancements.toml"));
 pub const BUILTIN_COMPOSITES_TOML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/composites.toml"));
 
@@ -231,11 +234,17 @@ impl ChannelExpr {
     }
 }
 
-/// A single output channel definition (expression + optional modifiers + stretch/gamma).
+/// A single physical channel definition (expression + optional angle-aware modifiers).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelSpec {
     pub expr: ChannelExpr,
     pub modifiers: Vec<ModifierKind>,
+}
+
+/// A channel paired with a per-channel linear stretch, used by `night_ir_alpha`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NightChannelSpec {
+    pub expr: ChannelExpr,
     pub stretch: ChannelStretch,
 }
 
@@ -324,10 +333,10 @@ pub struct TrueColorSpec {
 /// Nighttime IR alpha-composited layer specification (e.g. `true_color_with_night_ir`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NightIrAlphaSpec {
-    pub red: ChannelSpec,
-    pub green: ChannelSpec,
-    pub blue: ChannelSpec,
-    pub alpha: ChannelSpec,
+    pub red: NightChannelSpec,
+    pub green: NightChannelSpec,
+    pub blue: NightChannelSpec,
+    pub alpha: NightChannelSpec,
     pub background_rgb: [f32; 3],
 }
 
@@ -394,16 +403,22 @@ pub enum CompositeKind {
         red: ChannelSpec,
         green: ChannelSpec,
         blue: ChannelSpec,
+        enhancement: RgbEnhancement,
     },
     SingleBand {
         channel: ChannelSpec,
-    },
-    ColorizedBand {
-        expr: ChannelExpr,
-        colormap: Colormap,
+        enhancement: ScalarEnhancement,
     },
     TrueColor(TrueColorSpec),
     DayNight(DayNightSpec),
+}
+
+/// Named enhancement preset registered in `RecipeRegistry`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedEnhancement {
+    pub name: String,
+    pub description: String,
+    pub preset: EnhancementPreset,
 }
 
 /// Validated composite recipe ready for scheduling and evaluation.
@@ -417,10 +432,62 @@ pub struct CompositeRecipe {
 }
 
 impl CompositeRecipe {
-    /// True if this recipe produces a single scalar band (`CompositeKind::SingleBand`).
+    /// True if this recipe has a single scalar physical channel (`CompositeKind::SingleBand`).
     #[inline]
     pub fn is_single_band(&self) -> bool {
         matches!(self.kind, CompositeKind::SingleBand { .. })
+    }
+
+    /// Validate that this recipe (and its enhancement) can be encoded in `format`.
+    pub fn validate_format(&self, format: PixelFormat) -> Result<()> {
+        match format {
+            PixelFormat::Float32 => match &self.kind {
+                CompositeKind::SingleBand { .. } => Ok(()),
+                _ => Err(ComposatError::Recipe(format!(
+                    "composite '{}' is multi-band and cannot be encoded as Float32",
+                    self.name
+                ))),
+            },
+            PixelFormat::Gray8 { .. } => match &self.kind {
+                CompositeKind::SingleBand { enhancement, .. } if enhancement.is_colormap() => {
+                    Err(ComposatError::Recipe(format!(
+                        "composite '{}' uses a colormap enhancement and cannot be encoded as Gray8",
+                        self.name
+                    )))
+                }
+                CompositeKind::SingleBand { .. } => Ok(()),
+                _ => Err(ComposatError::Recipe(format!(
+                    "composite '{}' is multi-band and cannot be encoded as Gray8",
+                    self.name
+                ))),
+            },
+            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => Ok(()),
+        }
+    }
+
+    /// Return a clone of this recipe with its visual enhancement replaced by `preset`.
+    /// For `DayNight` composites, replaces the daytime `TrueColorSpec` enhancement.
+    pub fn with_enhancement(
+        &self,
+        preset_name: &str,
+        preset: &EnhancementPreset,
+    ) -> Result<Self> {
+        let mut cloned = self.clone();
+        match &mut cloned.kind {
+            CompositeKind::SingleBand { enhancement, .. } => {
+                *enhancement = preset.to_scalar(preset_name)?;
+            }
+            CompositeKind::RgbDiff { enhancement, .. } => {
+                *enhancement = preset.to_rgb(preset_name)?;
+            }
+            CompositeKind::TrueColor(spec) => {
+                spec.enhancement = preset.to_rgb(preset_name)?;
+            }
+            CompositeKind::DayNight(spec) => {
+                spec.day.enhancement = preset.to_rgb(preset_name)?;
+            }
+        }
+        Ok(cloned)
     }
 
     /// Build a single-band recipe for any discovered satellite band using its `BandMeta`.
@@ -454,8 +521,8 @@ impl CompositeRecipe {
                 channel: ChannelSpec {
                     expr: ChannelExpr::Band(meta.key.clone()),
                     modifiers: Vec::new(),
-                    stretch: ChannelStretch::new(min, max, 1.0),
                 },
+                enhancement: ScalarEnhancement::Linear(ChannelStretch::new(min, max, 1.0)),
             },
         }
     }
@@ -489,8 +556,8 @@ impl CompositeRecipe {
                 channel: ChannelSpec {
                     expr: ChannelExpr::Band(key),
                     modifiers: Vec::new(),
-                    stretch: ChannelStretch::new(min, max, 1.0),
                 },
+                enhancement: ScalarEnhancement::Linear(ChannelStretch::new(min, max, 1.0)),
             },
         }
     }
@@ -525,20 +592,17 @@ impl CompositeRecipe {
             }
         }
         match &self.kind {
-            CompositeKind::RgbDiff { red, green, blue } => {
+            CompositeKind::RgbDiff {
+                red, green, blue, ..
+            } => {
                 for ch in [red, green, blue] {
                     for b in ch.expr.required_bands() {
                         set.insert(b);
                     }
                 }
             }
-            CompositeKind::SingleBand { channel } => {
+            CompositeKind::SingleBand { channel, .. } => {
                 for b in channel.expr.required_bands() {
-                    set.insert(b);
-                }
-            }
-            CompositeKind::ColorizedBand { expr, .. } => {
-                for b in expr.required_bands() {
                     set.insert(b);
                 }
             }
@@ -564,11 +628,12 @@ impl CompositeRecipe {
             }
         }
         match &self.kind {
-            CompositeKind::RgbDiff { red, green, blue } => find_in_expr(&red.expr)
+            CompositeKind::RgbDiff {
+                red, green, blue, ..
+            } => find_in_expr(&red.expr)
                 .or_else(|| find_in_expr(&green.expr))
                 .or_else(|| find_in_expr(&blue.expr)),
-            CompositeKind::SingleBand { channel } => find_in_expr(&channel.expr),
-            CompositeKind::ColorizedBand { expr, .. } => find_in_expr(expr),
+            CompositeKind::SingleBand { channel, .. } => find_in_expr(&channel.expr),
             CompositeKind::TrueColor(_) | CompositeKind::DayNight(_) => None,
         }
     }
@@ -581,15 +646,14 @@ impl CompositeRecipe {
     /// True if any modifier, NIR reflectance, or day/night blending requires observation angles.
     pub fn requires_angles(&self) -> bool {
         match &self.kind {
-            CompositeKind::RgbDiff { red, green, blue } => {
-                [red, green, blue]
-                    .iter()
-                    .any(|ch| ch.expr.requires_angles() || !ch.modifiers.is_empty())
-            }
-            CompositeKind::SingleBand { channel } => {
+            CompositeKind::RgbDiff {
+                red, green, blue, ..
+            } => [red, green, blue]
+                .iter()
+                .any(|ch| ch.expr.requires_angles() || !ch.modifiers.is_empty()),
+            CompositeKind::SingleBand { channel, .. } => {
                 channel.expr.requires_angles() || !channel.modifiers.is_empty()
             }
-            CompositeKind::ColorizedBand { expr, .. } => expr.requires_angles(),
             CompositeKind::TrueColor(spec) => {
                 !spec.red.modifiers.is_empty()
                     || !spec.blue.modifiers.is_empty()
@@ -742,11 +806,35 @@ struct RecipeFile {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct RawEnhancementSpec {
+struct RawStretchParams {
     min: f32,
     max: f32,
     #[serde(default = "default_gamma")]
     gamma: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawEnhancementSpec {
+    kind: String,
+    #[serde(default)]
+    description: String,
+    min: Option<f32>,
+    max: Option<f32>,
+    gamma: Option<f32>,
+    xp: Option<Vec<f32>>,
+    fp: Option<Vec<f32>>,
+    reference_scale_factor: Option<f32>,
+    palettes: Option<Vec<RawPaletteSegment>>,
+    red: Option<RawStretchParams>,
+    green: Option<RawStretchParams>,
+    blue: Option<RawStretchParams>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum RawEnhancementRef {
+    Named(String),
+    Inline(RawEnhancementSpec),
 }
 
 #[derive(Debug, Deserialize)]
@@ -757,17 +845,6 @@ struct RawSharpenSpec {
     max_ratio: Option<f32>,
     min_ratio: Option<f32>,
     min_low_res_refl: Option<f32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawCompositeEnhancementSpec {
-    kind: String,
-    xp: Option<Vec<f32>>,
-    fp: Option<Vec<f32>>,
-    min: Option<f32>,
-    max: Option<f32>,
-    gamma: Option<f32>,
-    reference_scale_factor: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -794,7 +871,7 @@ struct RawNightLayerSpec {
     high_stretch_max: Option<f32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct RawPaletteSegment {
     colors: String,
     min_value: f32,
@@ -815,10 +892,9 @@ struct RawCompositeSpec {
     green: Option<RawChannelSpec>,
     blue: Option<RawChannelSpec>,
     channel: Option<RawChannelSpec>,
-    palettes: Option<Vec<RawPaletteSegment>>,
     atmosphere: Option<String>,
     sharpen: Option<RawSharpenSpec>,
-    enhancement: Option<RawCompositeEnhancementSpec>,
+    enhancement: Option<RawEnhancementRef>,
     sunz_correction_limit: Option<f32>,
     sunz_max_sza: Option<f32>,
     sunz_reduce_limit: Option<f32>,
@@ -843,10 +919,9 @@ struct RawCompositePatch {
     green: Option<RawChannelSpec>,
     blue: Option<RawChannelSpec>,
     channel: Option<RawChannelSpec>,
-    palettes: Option<Vec<RawPaletteSegment>>,
     atmosphere: Option<String>,
     sharpen: Option<RawSharpenSpec>,
-    enhancement: Option<RawCompositeEnhancementSpec>,
+    enhancement: Option<RawEnhancementRef>,
     sunz_correction_limit: Option<f32>,
     sunz_max_sza: Option<f32>,
     sunz_reduce_limit: Option<f32>,
@@ -888,9 +963,6 @@ impl RawCompositeSpec {
         }
         if let Some(v) = patch.channel {
             self.channel = Some(v);
-        }
-        if let Some(v) = patch.palettes {
-            self.palettes = Some(v);
         }
         if let Some(v) = patch.atmosphere {
             self.atmosphere = Some(v);
@@ -944,7 +1016,6 @@ impl RawCompositeSpec {
             green: patch.green,
             blue: patch.blue,
             channel: patch.channel,
-            palettes: patch.palettes,
             atmosphere: patch.atmosphere,
             sharpen: patch.sharpen,
             enhancement: patch.enhancement,
@@ -963,7 +1034,6 @@ impl RawCompositeSpec {
 #[derive(Clone, Debug, Deserialize)]
 struct RawChannelSpec {
     expr: Option<String>,
-    enhancement: Option<String>,
     min: Option<f32>,
     max: Option<f32>,
     gamma: Option<f32>,
@@ -1016,6 +1086,87 @@ fn validate_stretch(label: &str, stretch: ChannelStretch) -> Result<ChannelStret
     Ok(stretch)
 }
 
+fn parse_enhancement_spec(label: &str, raw: &RawEnhancementSpec) -> Result<EnhancementPreset> {
+    match raw.kind.trim() {
+        "linear" => {
+            let min = raw.min.ok_or_else(|| {
+                ComposatError::Recipe(format!("{label}: linear enhancement requires 'min'"))
+            })?;
+            let max = raw.max.ok_or_else(|| {
+                ComposatError::Recipe(format!("{label}: linear enhancement requires 'max'"))
+            })?;
+            let stretch = validate_stretch(
+                label,
+                ChannelStretch {
+                    min,
+                    max,
+                    gamma: raw.gamma.unwrap_or(1.0),
+                },
+            )?;
+            Ok(EnhancementPreset::Linear(stretch))
+        }
+        "cira_stretch" => Ok(EnhancementPreset::CiraStretch),
+        "piecewise_linear" => {
+            let pw = match (&raw.xp, &raw.fp) {
+                (Some(xp), Some(fp)) => PiecewiseLinearStretch::new(
+                    xp.clone(),
+                    fp.clone(),
+                    raw.min.unwrap_or(0.0),
+                    raw.max.unwrap_or(100.0),
+                    raw.reference_scale_factor.unwrap_or(255.0),
+                )?,
+                (None, None) => PiecewiseLinearStretch::crefl_true_color(),
+                _ => {
+                    return Err(ComposatError::Recipe(format!(
+                        "{label}: piecewise_linear requires both 'xp' and 'fp' (or neither for default)"
+                    )));
+                }
+            };
+            Ok(EnhancementPreset::PiecewiseLinear(pw))
+        }
+        "colormap" => {
+            let raw_pals = raw.palettes.as_ref().ok_or_else(|| {
+                ComposatError::Recipe(format!("{label}: colormap enhancement requires 'palettes'"))
+            })?;
+            let segments: Vec<ColormapSegmentSpec> = raw_pals
+                .iter()
+                .map(|p| ColormapSegmentSpec {
+                    palette: p.colors.clone(),
+                    min_value: p.min_value,
+                    max_value: p.max_value,
+                })
+                .collect();
+            let colormap = Colormap::from_segments(&segments)?;
+            Ok(EnhancementPreset::Colormap(colormap))
+        }
+        "per_channel" => {
+            let conv = |ch: &str, p: Option<&RawStretchParams>| -> Result<ChannelStretch> {
+                let p = p.ok_or_else(|| {
+                    ComposatError::Recipe(format!(
+                        "{label}: per_channel enhancement requires '{ch}'"
+                    ))
+                })?;
+                validate_stretch(
+                    &format!("{label}.{ch}"),
+                    ChannelStretch {
+                        min: p.min,
+                        max: p.max,
+                        gamma: p.gamma,
+                    },
+                )
+            };
+            Ok(EnhancementPreset::PerChannel {
+                red: conv("red", raw.red.as_ref())?,
+                green: conv("green", raw.green.as_ref())?,
+                blue: conv("blue", raw.blue.as_ref())?,
+            })
+        }
+        other => Err(ComposatError::Recipe(format!(
+            "{label}: unknown enhancement kind '{other}' (expected 'linear', 'cira_stretch', 'piecewise_linear', 'colormap', or 'per_channel')"
+        ))),
+    }
+}
+
 enum ResolveError {
     UnmappedAlias(String),
     Fatal(ComposatError),
@@ -1028,13 +1179,13 @@ impl From<ComposatError> for ResolveError {
 }
 
 /// Registry holding built-in and user-supplied composite recipes, standard band aliases,
-/// and optional enhancement presets.
+/// and unified named enhancement presets.
 #[derive(Clone, Debug)]
 pub struct RecipeRegistry {
     sensor: SensorKind,
     band_aliases: BTreeMap<String, BandKey>,
     known_aliases: BTreeSet<String>,
-    enhancements: BTreeMap<String, ChannelStretch>,
+    enhancements: BTreeMap<String, NamedEnhancement>,
     composites: BTreeMap<String, CompositeRecipe>,
 }
 
@@ -1051,7 +1202,8 @@ impl Default for RecipeRegistry {
 }
 
 impl RecipeRegistry {
-    /// Load standard spectral band aliases, generic composite recipes, and per-sensor overrides.
+    /// Load built-in enhancement presets, standard spectral band aliases, generic composite
+    /// recipes, and per-sensor overrides.
     pub fn builtin_for(sensor: SensorKind) -> Result<Self> {
         let mut reg = Self {
             sensor,
@@ -1060,6 +1212,8 @@ impl RecipeRegistry {
             enhancements: BTreeMap::new(),
             composites: BTreeMap::new(),
         };
+
+        reg.load_toml_str(BUILTIN_ENHANCEMENTS_TOML)?;
 
         let mut sensors_file: SensorsFile = toml::from_str(BUILTIN_SENSORS_TOML)
             .map_err(|e| ComposatError::Recipe(format!("failed to parse built-in sensors.toml: {e}")))?;
@@ -1201,15 +1355,15 @@ impl RecipeRegistry {
         }
 
         for (name, raw) in file.enhancements {
-            let stretch = validate_stretch(
-                &format!("enhancement '{name}'"),
-                ChannelStretch {
-                    min: raw.min,
-                    max: raw.max,
-                    gamma: raw.gamma,
+            let preset = parse_enhancement_spec(&format!("enhancement '{name}'"), &raw)?;
+            self.enhancements.insert(
+                name.clone(),
+                NamedEnhancement {
+                    name,
+                    description: raw.description,
+                    preset,
                 },
-            )?;
-            self.enhancements.insert(name, stretch);
+            );
         }
 
         let mut pass1: Vec<(String, RawCompositeSpec)> = Vec::new();
@@ -1286,37 +1440,55 @@ impl RecipeRegistry {
         };
         let kind = match raw.kind.as_str() {
             "rgb_diff" => {
-                let red = self.resolve_channel(name, "red", raw.red.clone())?;
-                let green = self.resolve_channel(name, "green", raw.green.clone())?;
-                let blue = self.resolve_channel(name, "blue", raw.blue.clone())?;
-                CompositeKind::RgbDiff { red, green, blue }
+                let raw_r = raw.red.as_ref().ok_or_else(|| {
+                    ComposatError::Recipe(format!("composite '{name}': missing required channel 'red'"))
+                })?;
+                let raw_g = raw.green.as_ref().ok_or_else(|| {
+                    ComposatError::Recipe(format!("composite '{name}': missing required channel 'green'"))
+                })?;
+                let raw_b = raw.blue.as_ref().ok_or_else(|| {
+                    ComposatError::Recipe(format!("composite '{name}': missing required channel 'blue'"))
+                })?;
+                let red = self.resolve_channel(name, "red", raw_r)?;
+                let green = self.resolve_channel(name, "green", raw_g)?;
+                let blue = self.resolve_channel(name, "blue", raw_b)?;
+                let enhancement = if let Some(eref) = &raw.enhancement {
+                    let (ename, preset) =
+                        self.resolve_enhancement_ref(&format!("composite '{name}.enhancement'"), eref)?;
+                    preset.to_rgb(&ename)?
+                } else {
+                    RgbEnhancement::PerChannel {
+                        red: parse_inline_stretch(&format!("composite '{name}.red'"), raw_r)?,
+                        green: parse_inline_stretch(&format!("composite '{name}.green'"), raw_g)?,
+                        blue: parse_inline_stretch(&format!("composite '{name}.blue'"), raw_b)?,
+                    }
+                };
+                CompositeKind::RgbDiff {
+                    red,
+                    green,
+                    blue,
+                    enhancement,
+                }
             }
             "single_band" => {
-                let channel = self.resolve_channel(name, "channel", raw.channel.clone())?;
-                CompositeKind::SingleBand { channel }
-            }
-            "colorized_band" => {
-                let ch = raw.channel.as_ref().ok_or_else(|| {
-                    ComposatError::Recipe(format!(
-                        "composite '{name}': colorized_band requires 'channel'"
-                    ))
+                let raw_ch = raw.channel.as_ref().ok_or_else(|| {
+                    ComposatError::Recipe(format!("composite '{name}': missing required channel 'channel'"))
                 })?;
-                let expr = self.resolve_channel_expr(&format!("composite '{name}.channel'"), ch)?;
-                let raw_pals = raw.palettes.as_ref().ok_or_else(|| {
-                    ComposatError::Recipe(format!(
-                        "composite '{name}': colorized_band requires 'palettes'"
-                    ))
-                })?;
-                let segments: Vec<ColormapSegmentSpec> = raw_pals
-                    .iter()
-                    .map(|p| ColormapSegmentSpec {
-                        palette: p.colors.clone(),
-                        min_value: p.min_value,
-                        max_value: p.max_value,
-                    })
-                    .collect();
-                let colormap = Colormap::from_segments(&segments)?;
-                CompositeKind::ColorizedBand { expr, colormap }
+                let channel = self.resolve_channel(name, "channel", raw_ch)?;
+                let enhancement = if let Some(eref) = &raw.enhancement {
+                    let (ename, preset) =
+                        self.resolve_enhancement_ref(&format!("composite '{name}.enhancement'"), eref)?;
+                    preset.to_scalar(&ename)?
+                } else {
+                    ScalarEnhancement::Linear(parse_inline_stretch(
+                        &format!("composite '{name}.channel'"),
+                        raw_ch,
+                    )?)
+                };
+                CompositeKind::SingleBand {
+                    channel,
+                    enhancement,
+                }
             }
             "true_color" => {
                 let spec = self.resolve_true_color(name, raw)?;
@@ -1328,7 +1500,7 @@ impl RecipeRegistry {
             }
             other => {
                 return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                    "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', 'colorized_band', 'true_color', or 'day_night')"
+                    "composite '{name}': unsupported type '{other}' (expected 'rgb_diff', 'single_band', 'true_color', or 'day_night')"
                 ))));
             }
         };
@@ -1599,47 +1771,11 @@ impl RecipeRegistry {
 
         let enhancement = match &raw.enhancement {
             None => RgbEnhancement::CiraStretch,
-            Some(e) => match e.kind.trim() {
-                "cira_stretch" => RgbEnhancement::CiraStretch,
-                "piecewise_linear" => {
-                    let pw = match (&e.xp, &e.fp) {
-                        (Some(xp), Some(fp)) => PiecewiseLinearStretch::new(
-                            xp.clone(),
-                            fp.clone(),
-                            e.min.unwrap_or(0.0),
-                            e.max.unwrap_or(100.0),
-                            e.reference_scale_factor.unwrap_or(255.0),
-                        )?,
-                        (None, None) => PiecewiseLinearStretch::crefl_true_color(),
-                        _ => {
-                            return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                                "composite '{comp_name}.enhancement': piecewise_linear requires both 'xp' and 'fp' (or neither for default)"
-                            ))));
-                        }
-                    };
-                    RgbEnhancement::PiecewiseLinear(pw)
-                }
-                "linear" => {
-                    let stretch = validate_stretch(
-                        &format!("composite '{comp_name}.enhancement'"),
-                        ChannelStretch {
-                            min: e.min.unwrap_or(0.0),
-                            max: e.max.unwrap_or(100.0),
-                            gamma: e.gamma.unwrap_or(1.0),
-                        },
-                    )?;
-                    RgbEnhancement::PerChannel {
-                        red: stretch,
-                        green: stretch,
-                        blue: stretch,
-                    }
-                }
-                other => {
-                    return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                        "composite '{comp_name}.enhancement': unknown kind '{other}' (expected 'cira_stretch', 'piecewise_linear', or 'linear')"
-                    ))));
-                }
-            },
+            Some(eref) => {
+                let (ename, preset) =
+                    self.resolve_enhancement_ref(&format!("composite '{comp_name}.enhancement'"), eref)?;
+                preset.to_rgb(&ename)?
+            }
         };
 
         Ok(TrueColorSpec {
@@ -1721,13 +1857,13 @@ impl RecipeRegistry {
         let night = match raw_night.kind.trim() {
             "night_ir_alpha" => {
                 let red =
-                    self.resolve_channel(comp_name, "night.red", raw_night.red.clone())?;
+                    self.resolve_night_channel(comp_name, "night.red", raw_night.red.as_ref())?;
                 let green =
-                    self.resolve_channel(comp_name, "night.green", raw_night.green.clone())?;
+                    self.resolve_night_channel(comp_name, "night.green", raw_night.green.as_ref())?;
                 let blue =
-                    self.resolve_channel(comp_name, "night.blue", raw_night.blue.clone())?;
+                    self.resolve_night_channel(comp_name, "night.blue", raw_night.blue.as_ref())?;
                 let alpha =
-                    self.resolve_channel(comp_name, "night.alpha", raw_night.alpha.clone())?;
+                    self.resolve_night_channel(comp_name, "night.alpha", raw_night.alpha.as_ref())?;
                 NightLayerSpec::NightIrAlpha(NightIrAlphaSpec {
                     red,
                     green,
@@ -1905,19 +2041,38 @@ impl RecipeRegistry {
         self.resolve_expr_str(label, expr_str)
     }
 
+    fn resolve_enhancement_ref(
+        &self,
+        label: &str,
+        raw: &RawEnhancementRef,
+    ) -> Result<(String, EnhancementPreset)> {
+        match raw {
+            RawEnhancementRef::Named(name) => {
+                let named = self.enhancements.get(name).ok_or_else(|| {
+                    let available: Vec<&str> =
+                        self.enhancements.keys().map(String::as_str).collect();
+                    ComposatError::Recipe(format!(
+                        "{label}: unknown enhancement preset '{name}' (available: {})",
+                        available.join(", ")
+                    ))
+                })?;
+                Ok((named.name.clone(), named.preset.clone()))
+            }
+            RawEnhancementRef::Inline(spec) => {
+                let preset = parse_enhancement_spec(label, spec)?;
+                Ok((label.to_string(), preset))
+            }
+        }
+    }
+
     fn resolve_channel(
         &self,
         comp_name: &str,
         ch_name: &str,
-        raw_opt: Option<RawChannelSpec>,
+        raw: &RawChannelSpec,
     ) -> std::result::Result<ChannelSpec, ResolveError> {
-        let raw = raw_opt.ok_or_else(|| {
-            ComposatError::Recipe(format!(
-                "composite '{comp_name}': missing required channel '{ch_name}'"
-            ))
-        })?;
         let label = format!("composite '{comp_name}.{ch_name}'");
-        let expr = self.resolve_channel_expr(&label, &raw)?;
+        let expr = self.resolve_channel_expr(&label, raw)?;
 
         let mut modifiers = Vec::new();
         if let Some(items) = &raw.modifiers {
@@ -1934,38 +2089,24 @@ impl RecipeRegistry {
             }
         }
 
-        let base = if let Some(preset_name) = &raw.enhancement {
-            *self.enhancements.get(preset_name).ok_or_else(|| {
-                ComposatError::Recipe(format!(
-                    "{label}: unknown enhancement preset '{preset_name}'"
-                ))
-            })?
-        } else {
-            ChannelStretch {
-                min: raw.min.ok_or_else(|| {
-                    ComposatError::Recipe(format!("{label}: missing 'min' (or 'enhancement')"))
-                })?,
-                max: raw.max.ok_or_else(|| {
-                    ComposatError::Recipe(format!("{label}: missing 'max' (or 'enhancement')"))
-                })?,
-                gamma: raw.gamma.unwrap_or(1.0),
-            }
-        };
+        Ok(ChannelSpec { expr, modifiers })
+    }
 
-        let stretch = validate_stretch(
-            &label,
-            ChannelStretch {
-                min: raw.min.unwrap_or(base.min),
-                max: raw.max.unwrap_or(base.max),
-                gamma: raw.gamma.unwrap_or(base.gamma),
-            },
-        )?;
-
-        Ok(ChannelSpec {
-            expr,
-            modifiers,
-            stretch,
-        })
+    fn resolve_night_channel(
+        &self,
+        comp_name: &str,
+        ch_name: &str,
+        raw_opt: Option<&RawChannelSpec>,
+    ) -> std::result::Result<NightChannelSpec, ResolveError> {
+        let raw = raw_opt.ok_or_else(|| {
+            ComposatError::Recipe(format!(
+                "composite '{comp_name}': missing required channel '{ch_name}'"
+            ))
+        })?;
+        let label = format!("composite '{comp_name}.{ch_name}'");
+        let expr = self.resolve_channel_expr(&label, raw)?;
+        let stretch = parse_inline_stretch(&label, raw)?;
+        Ok(NightChannelSpec { expr, stretch })
     }
 
     #[inline]
@@ -2028,11 +2169,48 @@ impl RecipeRegistry {
     }
 
     #[inline]
-    pub fn enhancement(&self, name: &str) -> Option<ChannelStretch> {
-        self.enhancements.get(name).copied()
+    pub fn enhancement(&self, name: &str) -> Option<&NamedEnhancement> {
+        self.enhancements.get(name)
+    }
+
+    pub fn list_enhancements(&self) -> Vec<&NamedEnhancement> {
+        self.enhancements.values().collect()
+    }
+
+    /// Apply a registered enhancement preset to `recipe`, returning the updated recipe.
+    pub fn apply_enhancement(
+        &self,
+        recipe: &CompositeRecipe,
+        preset_name: &str,
+    ) -> Result<CompositeRecipe> {
+        let named = self.enhancements.get(preset_name).ok_or_else(|| {
+            let available: Vec<&str> = self.enhancements.keys().map(String::as_str).collect();
+            ComposatError::Recipe(format!(
+                "unknown enhancement preset '{preset_name}' (available: {})",
+                available.join(", ")
+            ))
+        })?;
+        recipe.with_enhancement(&named.name, &named.preset)
     }
 
     pub fn list(&self) -> Vec<&CompositeRecipe> {
         self.composites.values().collect()
     }
+}
+
+fn parse_inline_stretch(label: &str, raw: &RawChannelSpec) -> Result<ChannelStretch> {
+    let min = raw
+        .min
+        .ok_or_else(|| ComposatError::Recipe(format!("{label}: missing 'min'")))?;
+    let max = raw
+        .max
+        .ok_or_else(|| ComposatError::Recipe(format!("{label}: missing 'max'")))?;
+    validate_stretch(
+        label,
+        ChannelStretch {
+            min,
+            max,
+            gamma: raw.gamma.unwrap_or(1.0),
+        },
+    )
 }

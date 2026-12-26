@@ -28,6 +28,8 @@ pub struct CompositeRequest {
     pub output_path: PathBuf,
     /// Optional per-request target area overriding `RenderOptions::target_area`.
     pub target_area: Option<AreaDefinition>,
+    /// Optional enhancement preset name overriding the recipe default.
+    pub enhancement: Option<String>,
 }
 
 impl CompositeRequest {
@@ -36,11 +38,17 @@ impl CompositeRequest {
             composite: composite.into(),
             output_path: output_path.into(),
             target_area: None,
+            enhancement: None,
         }
     }
 
     pub fn with_target_area(mut self, area: AreaDefinition) -> Self {
         self.target_area = Some(area);
+        self
+    }
+
+    pub fn with_enhancement(mut self, enhancement: impl Into<String>) -> Self {
+        self.enhancement = Some(enhancement.into());
         self
     }
 }
@@ -229,15 +237,19 @@ impl Scene {
         let mut resolved: Vec<(&CompositeRequest, CompositeRecipe, AreaDefinition)> =
             Vec::with_capacity(requests.len());
         for req in requests {
-            let recipe = self
+            let mut recipe = self
                 .registry
                 .resolve_for_dataset(&req.composite, self.dataset.as_ref())?;
-            if options.format.is_single_band() && !recipe.is_single_band() {
-                return Err(ComposatError::Recipe(format!(
-                    "composite '{}' is multi-band and cannot be rendered as {:?}",
-                    req.composite, options.format
-                )));
+            if let Some(ref enh_name) = req.enhancement {
+                if options.format == PixelFormat::Float32 {
+                    return Err(ComposatError::Recipe(format!(
+                        "composite '{}': --enhancement '{}' cannot be combined with Float32 format (Float32 writes raw physical values)",
+                        req.composite, enh_name
+                    )));
+                }
+                recipe = self.registry.apply_enhancement(&recipe, enh_name)?;
             }
+            recipe.validate_format(options.format)?;
             let req_bands = recipe.required_bands();
             let mut wavelengths_um = Vec::with_capacity(req_bands.len());
             for band in &req_bands {

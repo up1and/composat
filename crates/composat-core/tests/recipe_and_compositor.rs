@@ -1,7 +1,8 @@
 use composat_core::{
-    encode_colorized_tile, encode_rgb_tile, encode_single_band_tile, evaluate_composite_tile,
-    BandKey, BandTileMap, CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind,
-    CompositeScratch, PixelFormat, RecipeRegistry, ComposatError,
+    encode_rgb_tile, encode_scalar_tile, evaluate_composite_tile, BandKey, BandTileMap,
+    CalibrationTarget, ChannelExpr, ChannelStretch, CompositeKind, CompositeScratch,
+    EnhancementPreset, PixelFormat, RecipeRegistry, RgbEnhancement, ScalarEnhancement,
+    ComposatError,
 };
 use tempfile::TempDir;
 
@@ -57,15 +58,21 @@ fn test_builtin_recipes_load_and_validate() {
 
     let fog = reg.get("fog").unwrap();
     assert_eq!(fog.required_bands(), bks(&["B11", "B13", "B14", "B15"]));
-    if let CompositeKind::RgbDiff { red, green, blue } = &fog.kind {
+    if let CompositeKind::RgbDiff {
+        red,
+        green,
+        blue,
+        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
+    } = &fog.kind
+    {
         assert_eq!(red.expr, ChannelExpr::Difference(bk("B15"), bk("B13")));
-        assert_eq!((red.stretch.min, red.stretch.max), (-4.0, 2.0));
+        assert_eq!((sr.min, sr.max), (-4.0, 2.0));
         assert_eq!(green.expr, ChannelExpr::Difference(bk("B14"), bk("B11")));
-        assert_eq!((green.stretch.min, green.stretch.max), (0.0, 6.0));
+        assert_eq!((sg.min, sg.max), (0.0, 6.0));
         assert_eq!(blue.expr, ChannelExpr::Band(bk("B13")));
-        assert_eq!((blue.stretch.min, blue.stretch.max), (243.0, 283.0));
+        assert_eq!((sb.min, sb.max), (243.0, 283.0));
     } else {
-        panic!("expected fog to be RgbDiff");
+        panic!("expected fog to be RgbDiff with PerChannel enhancement");
     }
 
     let dm = reg.get("day_microphysics").unwrap();
@@ -74,12 +81,17 @@ fn test_builtin_recipes_load_and_validate() {
         dm.required_bands(),
         bks(&["B04", "B07", "B13", "B14", "B16"])
     );
-    if let CompositeKind::RgbDiff { green, blue, .. } = &dm.kind {
+    if let CompositeKind::RgbDiff {
+        green,
+        enhancement: RgbEnhancement::PerChannel { green: sg, blue: sb, .. },
+        ..
+    } = &dm.kind
+    {
         assert!(matches!(green.expr, ChannelExpr::NirReflectance { .. }));
-        assert!((green.stretch.gamma - 2.5).abs() < 1e-6);
-        assert_eq!((blue.stretch.min, blue.stretch.max), (203.0, 323.0));
+        assert!((sg.gamma - 2.5).abs() < 1e-6);
+        assert_eq!((sb.min, sb.max), (203.0, 323.0));
     } else {
-        panic!("expected day_microphysics to be RgbDiff");
+        panic!("expected day_microphysics to be RgbDiff with PerChannel enhancement");
     }
 
     let fire = reg.get("fire_temperature").unwrap();
@@ -94,25 +106,34 @@ fn test_builtin_recipes_load_and_validate() {
 
     let swv = reg.get("simple_water_vapor").unwrap();
     assert_eq!(swv.required_bands(), bks(&["B08", "B10", "B13"]));
-    if let CompositeKind::RgbDiff { red, green, blue } = &swv.kind {
-        assert!((red.stretch.min - 278.96).abs() < 1e-4 && (red.stretch.max - 202.29).abs() < 1e-4);
-        assert!((red.stretch.gamma - 10.0).abs() < 1e-5);
-        assert!((green.stretch.gamma - 5.5).abs() < 1e-5);
-        assert!((blue.stretch.gamma - 5.5).abs() < 1e-5);
+    if let CompositeKind::RgbDiff {
+        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
+        ..
+    } = &swv.kind
+    {
+        assert!((sr.min - 278.96).abs() < 1e-4 && (sr.max - 202.29).abs() < 1e-4);
+        assert!((sr.gamma - 10.0).abs() < 1e-5);
+        assert!((sg.gamma - 5.5).abs() < 1e-5);
+        assert!((sb.gamma - 5.5).abs() < 1e-5);
     } else {
-        panic!("expected simple_water_vapor to be RgbDiff");
+        panic!("expected simple_water_vapor to be RgbDiff with PerChannel enhancement");
     }
 
     let dwv = reg.get("differential_water_vapor").unwrap();
     assert_eq!(dwv.required_bands(), bks(&["B08", "B10"]));
-    if let CompositeKind::RgbDiff { red, green, blue } = &dwv.kind {
+    if let CompositeKind::RgbDiff {
+        red,
+        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
+        ..
+    } = &dwv.kind
+    {
         assert_eq!(red.expr, ChannelExpr::Difference(bk("B10"), bk("B08")));
-        assert_eq!((red.stretch.min, red.stretch.max), (30.0, -3.0));
-        assert!((red.stretch.gamma - 3.5).abs() < 1e-5);
-        assert!((green.stretch.gamma - 2.5).abs() < 1e-5);
-        assert!((blue.stretch.gamma - 2.5).abs() < 1e-5);
+        assert_eq!((sr.min, sr.max), (30.0, -3.0));
+        assert!((sr.gamma - 3.5).abs() < 1e-5);
+        assert!((sg.gamma - 2.5).abs() < 1e-5);
+        assert!((sb.gamma - 2.5).abs() < 1e-5);
     } else {
-        panic!("expected differential_water_vapor to be RgbDiff");
+        panic!("expected differential_water_vapor to be RgbDiff with PerChannel enhancement");
     }
 
     let snow = reg.get("snow").unwrap();
@@ -121,18 +142,29 @@ fn test_builtin_recipes_load_and_validate() {
         snow.required_bands(),
         bks(&["B04", "B05", "B07", "B14", "B16"])
     );
-    if let CompositeKind::RgbDiff { red, green, blue } = &snow.kind {
+    if let CompositeKind::RgbDiff {
+        blue,
+        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
+        ..
+    } = &snow.kind
+    {
         assert!(matches!(blue.expr, ChannelExpr::NirReflectance { .. }));
-        assert!((red.stretch.gamma - 1.7).abs() < 1e-6);
-        assert!((green.stretch.gamma - 1.7).abs() < 1e-6);
-        assert!((blue.stretch.gamma - 1.7).abs() < 1e-6);
+        assert!((sr.gamma - 1.7).abs() < 1e-6);
+        assert!((sg.gamma - 1.7).abs() < 1e-6);
+        assert!((sb.gamma - 1.7).abs() < 1e-6);
     } else {
-        panic!("expected snow to be RgbDiff");
+        panic!("expected snow to be RgbDiff with PerChannel enhancement");
     }
 
     let cir = reg.get("colorized_ir_clouds").unwrap();
     assert_eq!(cir.required_bands(), bks(&["B13"]));
-    assert!(matches!(cir.kind, CompositeKind::ColorizedBand { .. }));
+    assert!(matches!(
+        cir.kind,
+        CompositeKind::SingleBand {
+            enhancement: ScalarEnhancement::Colormap(_),
+            ..
+        }
+    ));
 
     let nat = reg.get("natural_color").unwrap();
     assert_eq!(nat.required_bands(), bks(&["B03", "B04", "B05"]));
@@ -149,21 +181,31 @@ fn test_builtin_recipes_load_and_validate() {
 
     let dust = reg.get("dust").unwrap();
     assert_eq!(dust.required_bands(), bks(&["B11", "B13", "B15"]));
-    if let CompositeKind::RgbDiff { red, green, blue } = &dust.kind {
+    if let CompositeKind::RgbDiff {
+        red,
+        green,
+        blue,
+        enhancement: RgbEnhancement::PerChannel { green: sg, .. },
+    } = &dust.kind
+    {
         assert_eq!(red.expr, ChannelExpr::Difference(bk("B15"), bk("B13")));
         assert_eq!(green.expr, ChannelExpr::Difference(bk("B13"), bk("B11")));
         assert_eq!(blue.expr, ChannelExpr::Band(bk("B13")));
-        assert!((green.stretch.gamma - 2.5).abs() < 1e-6);
+        assert!((sg.gamma - 2.5).abs() < 1e-6);
     } else {
-        panic!("expected dust to be RgbDiff");
+        panic!("expected dust to be RgbDiff with PerChannel enhancement");
     }
 
     let airmass = reg.get("airmass").unwrap();
-    if let CompositeKind::RgbDiff { blue, .. } = &airmass.kind {
-        assert_eq!(blue.stretch.min, 243.0);
-        assert_eq!(blue.stretch.max, 208.0);
+    if let CompositeKind::RgbDiff {
+        enhancement: RgbEnhancement::PerChannel { blue: sb, .. },
+        ..
+    } = &airmass.kind
+    {
+        assert_eq!(sb.min, 243.0);
+        assert_eq!(sb.max, 208.0);
     } else {
-        panic!("expected airmass to be RgbDiff");
+        panic!("expected airmass to be RgbDiff with PerChannel enhancement");
     }
 
     let conv = reg.get("convection").unwrap();
@@ -209,24 +251,27 @@ fn test_builtin_recipes_load_and_validate() {
 fn test_external_toml_and_yaml_override_and_validation_errors() {
     let mut reg = RecipeRegistry::builtin().unwrap();
 
-    // Override `dust` and add weighted `hybrid_test` via TOML, using custom `[enhancements]`.
+    // Override `dust` and add weighted `hybrid_test` via TOML, using composite-level `[enhancements]`.
     let toml_override = r#"
-[enhancements.split_window_diff]
-min = -4.0
-max = 2.0
-gamma = 1.0
+[enhancements.dust_vivid]
+kind = "per_channel"
+description = "Custom vivid dust stretch"
+red   = { min = -4.0, max = 2.0, gamma = 1.0 }
+green = { min = 0.0,  max = 15.0, gamma = 2.0 }
+blue  = { min = 260.0, max = 290.0 }
 
-[enhancements.dust_green_gamma]
-min = 0.0
-max = 15.0
-gamma = 2.5
+[enhancements.ir_custom_gray]
+kind = "linear"
+min = 200.0
+max = 310.0
 
 [composites.dust]
 type = "rgb_diff"
 description = "Custom Dust"
-red   = { expr = "B15 - B13", enhancement = "split_window_diff" }
-green = { expr = "B13 - B11", enhancement = "dust_green_gamma", gamma = 2.0 }
-blue  = { expr = "B13", min = 260.0, max = 290.0 }
+red   = { expr = "B15 - B13" }
+green = { expr = "B13 - B11" }
+blue  = { expr = "B13" }
+enhancement = "dust_vivid"
 
 [composites.hybrid_test]
 type = "rgb_diff"
@@ -237,8 +282,14 @@ blue  = { expr = "B01", min = 0.0, max = 100.0 }
 "#;
     reg.load_toml_str(toml_override).unwrap();
     assert_eq!(reg.get("dust").unwrap().description, "Custom Dust");
-    if let CompositeKind::RgbDiff { green, .. } = &reg.get("dust").unwrap().kind {
-        assert!((green.stretch.gamma - 2.0).abs() < 1e-6);
+    if let CompositeKind::RgbDiff {
+        enhancement: RgbEnhancement::PerChannel { green, .. },
+        ..
+    } = &reg.get("dust").unwrap().kind
+    {
+        assert!((green.gamma - 2.0).abs() < 1e-6);
+    } else {
+        panic!("expected PerChannel enhancement on custom dust");
     }
     let hybrid = reg.get("hybrid_test").unwrap();
     assert_eq!(hybrid.native_resolution_m, Some(2000));
@@ -247,7 +298,7 @@ blue  = { expr = "B01", min = 0.0, max = 100.0 }
         assert!(matches!(green.expr, ChannelExpr::Linear(_)));
     }
 
-    // Load a single-band YAML recipe from disk.
+    // Load a single-band YAML recipe referencing a named enhancement from disk.
     let tmp = TempDir::new().unwrap();
     let yaml_path = tmp.path().join("custom.yaml");
     std::fs::write(
@@ -259,8 +310,7 @@ composites:
     description: Grayscale B13
     channel:
       expr: B13
-      min: 200.0
-      max: 310.0
+    enhancement: ir_custom_gray
 "#,
     )
     .unwrap();
@@ -307,8 +357,13 @@ fn test_stretch_inverted_range_gamma_and_nan_quantization() {
     let g = [0.0f32, 7.5, 15.0, 7.5];
     let b = [243.0f32, 225.5, 208.0, 225.5];
 
+    let enh = RgbEnhancement::PerChannel {
+        red: sr,
+        green: sg,
+        blue: sb,
+    };
     let mut rgba = vec![0u8; 4 * 4];
-    encode_rgb_tile(&r, &g, &b, sr, sg, sb, PixelFormat::Rgba8, &mut rgba);
+    encode_rgb_tile(&r, &g, &b, &enh, PixelFormat::Rgba8, &mut rgba);
 
     assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
     let expected_g = (0.5f32.powf(1.0 / 2.5) * 255.0 + 0.5) as u8;
@@ -324,9 +379,7 @@ fn test_stretch_inverted_range_gamma_and_nan_quantization() {
         &r,
         &g,
         &b,
-        sr,
-        sg,
-        sb,
+        &enh,
         PixelFormat::Rgb8 { nodata: 7 },
         &mut rgb,
     );
@@ -337,10 +390,11 @@ fn test_stretch_inverted_range_gamma_and_nan_quantization() {
 fn test_colorized_ir_clouds_colormap() {
     let reg = RecipeRegistry::builtin().unwrap();
     let cir = reg.get("colorized_ir_clouds").unwrap();
-    let colormap = match &cir.kind {
-        CompositeKind::ColorizedBand { colormap, .. } => colormap,
-        _ => panic!("expected ColorizedBand"),
+    let enh = match &cir.kind {
+        CompositeKind::SingleBand { enhancement, .. } => enhancement,
+        _ => panic!("expected SingleBand with Colormap"),
     };
+    assert!(enh.is_colormap());
 
     // 193.15 K -> spectral crimson [158, 1, 66]
     // 253.14 K -> spectral purple [94, 79, 162]
@@ -349,7 +403,7 @@ fn test_colorized_ir_clouds_colormap() {
     // NaN -> transparent [0, 0, 0, 0]
     let vals = [193.15f32, 253.14, 253.15, 303.15, f32::NAN];
     let mut out = vec![0u8; vals.len() * 4];
-    encode_colorized_tile(&vals, colormap, PixelFormat::Rgba8, &mut out);
+    encode_scalar_tile(&vals, enh, PixelFormat::Rgba8, &mut out);
     assert_eq!(&out[0..4], &[158, 1, 66, 255]);
     assert_eq!(&out[4..8], &[94, 79, 162, 255]);
     assert_eq!(&out[8..12], &[255, 255, 255, 255]);
@@ -375,11 +429,11 @@ fn test_single_band_resolve_and_encode() {
     }
     assert!(reg.resolve("nonexistent_band").is_err());
 
-    // Direct encode_single_band_tile for Float32 (preserves raw values & NaN) and Gray8 (inverted + gamma).
+    // Direct encode_scalar_tile for Float32 (preserves raw values & NaN) and Gray8 (inverted + gamma).
     let vals = [320.0f32, 255.0, 190.0, f32::NAN];
-    let stretch = ChannelStretch::new(320.0, 190.0, 1.0);
+    let enh = ScalarEnhancement::Linear(ChannelStretch::new(320.0, 190.0, 1.0));
     let mut f32_out = vec![0u8; vals.len() * 4];
-    encode_single_band_tile(&vals, stretch, PixelFormat::Float32, &mut f32_out);
+    encode_scalar_tile(&vals, &enh, PixelFormat::Float32, &mut f32_out);
     let decoded: Vec<f32> = f32_out
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -390,7 +444,7 @@ fn test_single_band_resolve_and_encode() {
     assert!(decoded[3].is_nan());
 
     let mut gray_out = vec![0u8; vals.len()];
-    encode_single_band_tile(&vals, stretch, PixelFormat::Gray8 { nodata: 9 }, &mut gray_out);
+    encode_scalar_tile(&vals, &enh, PixelFormat::Gray8 { nodata: 9 }, &mut gray_out);
     assert_eq!(gray_out, vec![0, 128, 255, 9]);
 
     // Multi-band composite rejects single-band PixelFormat.
@@ -698,7 +752,7 @@ channel = { expr = "ir_123 - ir_105", min = -4.0, max = 2.0 }
         let mut reg = RecipeRegistry::builtin_for(sensor).unwrap();
         reg.load_toml_str(custom).unwrap();
         match &reg.get("custom_split").unwrap().kind {
-            CompositeKind::SingleBand { channel } => {
+            CompositeKind::SingleBand { channel, .. } => {
                 assert_eq!(channel.expr, ChannelExpr::Difference(bk(expected_a), bk(expected_b)));
             }
             _ => panic!("expected SingleBand"),
@@ -723,4 +777,113 @@ channel = { expr = "vis_green", min = 0.0, max = 100.0 }
     let resolved = ahi.resolve("ir_105").unwrap();
     assert!(resolved.is_single_band());
     assert_eq!(resolved.required_bands(), bks(&["B13"]));
+}
+
+#[test]
+fn test_unified_enhancement_presets_and_overrides() {
+    use composat_core::SensorKind;
+
+    let reg = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
+    let agri = RecipeRegistry::builtin_for(SensorKind::Agri).unwrap();
+    assert_eq!(reg.list_enhancements().len(), 5);
+    assert_eq!(agri.list_enhancements().len(), 5);
+    assert_eq!(agri.list().len(), 0);
+    for name in [
+        "cira_true_color",
+        "crefl_true_color",
+        "natural_color_gamma",
+        "ir_clouds_spectral",
+        "ir_clouds_grey",
+    ] {
+        assert!(reg.enhancement(name).is_some(), "missing enhancement '{name}'");
+    }
+
+    // colorized_ir_clouds is SingleBand with Colormap: allows Rgba8/Rgb8/Float32, rejects Gray8.
+    let cir = reg.get("colorized_ir_clouds").unwrap();
+    assert!(cir.is_single_band());
+    assert!(cir.validate_format(PixelFormat::Rgba8).is_ok());
+    assert!(cir.validate_format(PixelFormat::Rgb8 { nodata: 0 }).is_ok());
+    assert!(cir.validate_format(PixelFormat::Float32).is_ok());
+    assert!(matches!(
+        cir.validate_format(PixelFormat::Gray8 { nodata: 0 }),
+        Err(ComposatError::Recipe(_))
+    ));
+
+    // Applying crefl_true_color overrides true_color and geo_color day enhancement.
+    let tc = reg.get("true_color").unwrap();
+    let tc_crefl = reg.apply_enhancement(tc, "crefl_true_color").unwrap();
+    match &tc_crefl.kind {
+        CompositeKind::TrueColor(spec) => {
+            assert!(matches!(spec.enhancement, RgbEnhancement::PiecewiseLinear(_)));
+        }
+        _ => panic!("expected TrueColor"),
+    }
+    let gc = reg.get("geo_color").unwrap();
+    let gc_crefl = reg.apply_enhancement(gc, "crefl_true_color").unwrap();
+    match &gc_crefl.kind {
+        CompositeKind::DayNight(dn) => {
+            assert!(matches!(dn.day.enhancement, RgbEnhancement::PiecewiseLinear(_)));
+        }
+        _ => panic!("expected DayNight"),
+    }
+
+    // Applying ir_clouds_spectral to resolved ir_105 (B13) renders exact colormap RGBA and rejects Gray8.
+    let ir105 = reg.resolve("ir_105").unwrap();
+    let ir105_colored = reg.apply_enhancement(&ir105, "ir_clouds_spectral").unwrap();
+    assert!(matches!(
+        ir105_colored.validate_format(PixelFormat::Gray8 { nodata: 0 }),
+        Err(ComposatError::Recipe(_))
+    ));
+    let vals = [193.15f32, 253.15, 303.15, f32::NAN];
+    let mut map = BandTileMap::new();
+    map.insert(bk("B13"), &vals);
+    let mut scratch = CompositeScratch::new();
+    let mut out = vec![0u8; vals.len() * 4];
+    evaluate_composite_tile(&ir105_colored, &map, PixelFormat::Rgba8, &mut scratch, &mut out)
+        .unwrap();
+    assert_eq!(&out[0..4], &[158, 1, 66, 255]);
+    assert_eq!(&out[4..8], &[255, 255, 255, 255]);
+    assert_eq!(&out[8..12], &[0, 0, 0, 255]);
+    assert_eq!(&out[12..16], &[0, 0, 0, 0]);
+
+    // Incompatible or unknown presets fail cleanly.
+    let dust = reg.get("dust").unwrap();
+    assert!(matches!(
+        reg.apply_enhancement(dust, "ir_clouds_spectral"),
+        Err(ComposatError::Recipe(_))
+    ));
+    assert!(matches!(
+        reg.apply_enhancement(tc, "ir_clouds_spectral"),
+        Err(ComposatError::Recipe(_))
+    ));
+    assert!(matches!(
+        reg.apply_enhancement(&ir105, "cira_true_color"),
+        Err(ComposatError::Recipe(_))
+    ));
+    assert!(matches!(
+        reg.apply_enhancement(tc, "does_not_exist"),
+        Err(ComposatError::Recipe(_))
+    ));
+    // Double-check EnhancementPreset metadata helpers.
+    assert_eq!(reg.enhancement("ir_clouds_spectral").unwrap().preset.target_label(), "scalar");
+    assert_eq!(reg.enhancement("cira_true_color").unwrap().preset.target_label(), "rgb");
+    assert_eq!(reg.enhancement("crefl_true_color").unwrap().preset.target_label(), "any");
+    assert!(matches!(
+        reg.enhancement("ir_clouds_spectral").unwrap().preset,
+        EnhancementPreset::Colormap(_)
+    ));
+
+    // Legacy type = "colorized_band" is no longer supported.
+    let mut r = RecipeRegistry::builtin().unwrap();
+    let err = r
+        .load_toml_str(
+            r#"
+[composites.legacy_cir]
+type = "colorized_band"
+channel = { expr = "B13" }
+palettes = [{ colors = "greys", min_value = 200.0, max_value = 300.0 }]
+"#,
+        )
+        .expect_err("legacy colorized_band type must be rejected");
+    assert!(matches!(err, ComposatError::Recipe(_)));
 }

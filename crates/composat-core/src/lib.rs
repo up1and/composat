@@ -21,10 +21,10 @@ pub use compositor::{
     CompositeContext, CompositeScratch, NightBackground,
 };
 pub use enhancer::{
-    apply_enhancement_in_place, cira_stretch_pixel, encode_colorized_tile, encode_rgb_tile,
-    encode_rgb_tile_enhanced, encode_single_band_tile, encode_unit_rgb_tile, quantize_unit_to_u8,
-    ChannelStretch, ColorStop, Colormap, ColormapSegmentSpec, PiecewiseLinearStretch, PixelFormat,
-    RgbEnhancement, CIRA_MIN_REFLECTANCE,
+    apply_enhancement_in_place, cira_stretch_pixel, encode_rgb_tile, encode_scalar_tile,
+    encode_unit_rgb_tile, quantize_unit_to_u8, ChannelStretch, ColorStop, Colormap,
+    ColormapSegmentSpec, EnhancementPreset, PiecewiseLinearStretch, PixelFormat, RgbEnhancement,
+    ScalarEnhancement, CIRA_MIN_REFLECTANCE,
 };
 pub use error::{Result, ComposatError};
 pub use geo::{
@@ -58,8 +58,8 @@ pub use reader::hsd::{
 pub use reader::{BandAccessPattern, BandSource, RowStripStream, SatelliteDataset, StripRef};
 pub use recipe::{
     ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, DayNightSpec, GeoColorNightSpec,
-    ModifierKind, NightIrAlphaSpec, NightLayerSpec, RecipeRegistry, SharpenSpec, TrueColorBandSpec,
-    TrueColorGreenSpec, TrueColorSpec,
+    ModifierKind, NamedEnhancement, NightChannelSpec, NightIrAlphaSpec, NightLayerSpec,
+    RecipeRegistry, SharpenSpec, TrueColorBandSpec, TrueColorGreenSpec, TrueColorSpec,
 };
 pub use resample::{
     detect_strategy, BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy,

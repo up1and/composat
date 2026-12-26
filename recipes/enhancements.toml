@@ -1,0 +1,36 @@
+# Built-in named enhancement presets shared across all sensors.
+# Referenced by recipes/composites.toml or overridden via CLI `--enhancement <preset>`.
+
+[enhancements.cira_true_color]
+kind = "cira_stretch"
+description = "CIRA logarithmic true-color stretch (reflectance %)"
+
+[enhancements.crefl_true_color]
+kind = "piecewise_linear"
+description = "MODIS/CREFL piecewise-linear true-color curve"
+xp = [0.0, 25.0, 55.0, 100.0, 255.0]
+fp = [0.0, 90.0, 140.0, 175.0, 255.0]
+min = 0.0
+max = 100.0
+reference_scale_factor = 255.0
+
+[enhancements.natural_color_gamma]
+kind = "linear"
+description = "Linear stretch [0..120]% with gamma 1.8"
+min = 0.0
+max = 120.0
+gamma = 1.8
+
+[enhancements.ir_clouds_spectral]
+kind = "colormap"
+description = "10.5um cold cloud tops (spectral 193-253K) + warm surface (greys 253-303K)"
+palettes = [
+  { colors = "spectral", min_value = 193.15, max_value = 253.149999 },
+  { colors = "greys",    min_value = 253.15, max_value = 303.15 },
+]
+
+[enhancements.ir_clouds_grey]
+kind = "linear"
+description = "Inverted IR window grayscale (320K dark -> 190K bright)"
+min = 320.0
+max = 190.0

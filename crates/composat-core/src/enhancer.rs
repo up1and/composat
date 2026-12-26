@@ -99,7 +99,7 @@ pub fn quantize_unit_to_u8(v: f32) -> u8 {
 
 /// Fused stretch, gamma, NaN-masking, and RGBA8/RGB8 interleaving pass over one tile.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_rgb_tile(
+fn encode_per_channel_rgb_tile(
     r: &[f32],
     g: &[f32],
     b: &[f32],
@@ -186,56 +186,163 @@ pub fn encode_rgb_tile(
         }
         PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
             unreachable!(
-                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
             )
         }
     }
 }
 
-/// Encode a single-band physical tile as `Float32` (raw values, canonical `NaN`),
-/// `Gray8` (stretched with optional gamma and `nodata`), or replicated RGB/RGBA.
-pub fn encode_single_band_tile(
+/// Visual enhancement applied to a single scalar physical channel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScalarEnhancement {
+    Linear(ChannelStretch),
+    PiecewiseLinear(PiecewiseLinearStretch),
+    Colormap(Colormap),
+}
+
+impl ScalarEnhancement {
+    #[inline]
+    pub const fn is_colormap(&self) -> bool {
+        matches!(self, Self::Colormap(_))
+    }
+}
+
+/// Encode a single-band physical tile using a `ScalarEnhancement`.
+/// `PixelFormat::Float32` always writes raw physical values (canonical `NaN`) regardless of enhancement.
+pub fn encode_scalar_tile(
     values: &[f32],
-    stretch: ChannelStretch,
+    enhancement: &ScalarEnhancement,
     format: PixelFormat,
     out: &mut [u8],
 ) {
     let n = values.len();
     debug_assert_eq!(out.len(), n * format.bytes_per_pixel());
-    match format {
-        PixelFormat::Float32 => {
-            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                let v = values[i];
-                let bytes = if v.is_nan() {
-                    f32::NAN.to_le_bytes()
-                } else {
-                    v.to_le_bytes()
-                };
-                dst.copy_from_slice(&bytes);
-            }
+    if format == PixelFormat::Float32 {
+        for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+            let v = values[i];
+            let bytes = if v.is_nan() {
+                f32::NAN.to_le_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            dst.copy_from_slice(&bytes);
         }
-        PixelFormat::Gray8 { nodata } => {
-            let inv_span = 1.0 / (stretch.max - stretch.min);
-            let use_gamma = (stretch.gamma - 1.0).abs() > 1e-6;
-            let inv_gamma = 1.0 / stretch.gamma;
-            for (i, dst) in out.iter_mut().enumerate() {
-                let v = values[i];
-                if v.is_nan() {
-                    *dst = nodata;
-                } else {
-                    let mut t = ((v - stretch.min) * inv_span).clamp(0.0, 1.0);
-                    if use_gamma {
-                        t = t.powf(inv_gamma);
+        return;
+    }
+
+    match enhancement {
+        ScalarEnhancement::Linear(stretch) => match format {
+            PixelFormat::Gray8 { nodata } => {
+                let inv_span = 1.0 / (stretch.max - stretch.min);
+                let use_gamma = (stretch.gamma - 1.0).abs() > 1e-6;
+                let inv_gamma = 1.0 / stretch.gamma;
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let v = values[i];
+                    if v.is_nan() {
+                        *dst = nodata;
+                    } else {
+                        let mut t = ((v - stretch.min) * inv_span).clamp(0.0, 1.0);
+                        if use_gamma {
+                            t = t.powf(inv_gamma);
+                        }
+                        *dst = quantize_unit_to_u8(t);
                     }
-                    *dst = quantize_unit_to_u8(t);
                 }
             }
-        }
-        PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
-            encode_rgb_tile(
-                values, values, values, stretch, stretch, stretch, format, out,
-            );
-        }
+            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                encode_per_channel_rgb_tile(
+                    values, values, values, *stretch, *stretch, *stretch, format, out,
+                );
+            }
+            PixelFormat::Float32 => unreachable!(),
+        },
+        ScalarEnhancement::PiecewiseLinear(pw) => match format {
+            PixelFormat::Gray8 { nodata } => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let v = values[i];
+                    if v.is_nan() {
+                        *dst = nodata;
+                    } else {
+                        *dst = quantize_unit_to_u8(pw.apply_pixel(v));
+                    }
+                }
+            }
+            PixelFormat::Rgba8 => {
+                for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+                    let v = values[i];
+                    if v.is_nan() {
+                        dst[0] = 0;
+                        dst[1] = 0;
+                        dst[2] = 0;
+                        dst[3] = 0;
+                    } else {
+                        let q = quantize_unit_to_u8(pw.apply_pixel(v));
+                        dst[0] = q;
+                        dst[1] = q;
+                        dst[2] = q;
+                        dst[3] = 255;
+                    }
+                }
+            }
+            PixelFormat::Rgb8 { nodata } => {
+                for (i, dst) in out.chunks_exact_mut(3).enumerate() {
+                    let v = values[i];
+                    if v.is_nan() {
+                        dst[0] = nodata;
+                        dst[1] = nodata;
+                        dst[2] = nodata;
+                    } else {
+                        let q = quantize_unit_to_u8(pw.apply_pixel(v));
+                        dst[0] = q;
+                        dst[1] = q;
+                        dst[2] = q;
+                    }
+                }
+            }
+            PixelFormat::Float32 => unreachable!(),
+        },
+        ScalarEnhancement::Colormap(colormap) => match format {
+            PixelFormat::Rgba8 => {
+                for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+                    match colormap.map_pixel(values[i]) {
+                        Some(rgb) => {
+                            dst[0] = quantize_unit_to_u8(rgb[0]);
+                            dst[1] = quantize_unit_to_u8(rgb[1]);
+                            dst[2] = quantize_unit_to_u8(rgb[2]);
+                            dst[3] = 255;
+                        }
+                        None => {
+                            dst[0] = 0;
+                            dst[1] = 0;
+                            dst[2] = 0;
+                            dst[3] = 0;
+                        }
+                    }
+                }
+            }
+            PixelFormat::Rgb8 { nodata } => {
+                for (i, dst) in out.chunks_exact_mut(3).enumerate() {
+                    match colormap.map_pixel(values[i]) {
+                        Some(rgb) => {
+                            dst[0] = quantize_unit_to_u8(rgb[0]);
+                            dst[1] = quantize_unit_to_u8(rgb[1]);
+                            dst[2] = quantize_unit_to_u8(rgb[2]);
+                        }
+                        None => {
+                            dst[0] = nodata;
+                            dst[1] = nodata;
+                            dst[2] = nodata;
+                        }
+                    }
+                }
+            }
+            PixelFormat::Gray8 { .. } => {
+                unreachable!(
+                    "colormap enhancement cannot be encoded as Gray8; check CompositeRecipe::validate_format first"
+                )
+            }
+            PixelFormat::Float32 => unreachable!(),
+        },
     }
 }
 
@@ -369,6 +476,76 @@ pub enum RgbEnhancement {
     PiecewiseLinear(PiecewiseLinearStretch),
 }
 
+/// Unified named enhancement preset stored in `RecipeRegistry` and applied via CLI `--enhancement`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnhancementPreset {
+    Linear(ChannelStretch),
+    CiraStretch,
+    PiecewiseLinear(PiecewiseLinearStretch),
+    Colormap(Colormap),
+    PerChannel {
+        red: ChannelStretch,
+        green: ChannelStretch,
+        blue: ChannelStretch,
+    },
+}
+
+impl EnhancementPreset {
+    #[inline]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Linear(_) => "linear",
+            Self::CiraStretch => "cira_stretch",
+            Self::PiecewiseLinear(_) => "piecewise_linear",
+            Self::Colormap(_) => "colormap",
+            Self::PerChannel { .. } => "per_channel",
+        }
+    }
+
+    #[inline]
+    pub const fn target_label(&self) -> &'static str {
+        match self {
+            Self::Linear(_) | Self::PiecewiseLinear(_) => "any",
+            Self::CiraStretch | Self::PerChannel { .. } => "rgb",
+            Self::Colormap(_) => "scalar",
+        }
+    }
+
+    pub fn to_scalar(&self, name: &str) -> Result<ScalarEnhancement> {
+        match self {
+            Self::Linear(s) => Ok(ScalarEnhancement::Linear(*s)),
+            Self::PiecewiseLinear(pw) => Ok(ScalarEnhancement::PiecewiseLinear(pw.clone())),
+            Self::Colormap(cm) => Ok(ScalarEnhancement::Colormap(cm.clone())),
+            Self::CiraStretch => Err(ComposatError::Recipe(format!(
+                "enhancement '{name}' (cira_stretch) only applies to RGB composites"
+            ))),
+            Self::PerChannel { .. } => Err(ComposatError::Recipe(format!(
+                "enhancement '{name}' (per_channel) only applies to RGB composites"
+            ))),
+        }
+    }
+
+    pub fn to_rgb(&self, name: &str) -> Result<RgbEnhancement> {
+        match self {
+            Self::Linear(s) => Ok(RgbEnhancement::PerChannel {
+                red: *s,
+                green: *s,
+                blue: *s,
+            }),
+            Self::CiraStretch => Ok(RgbEnhancement::CiraStretch),
+            Self::PiecewiseLinear(pw) => Ok(RgbEnhancement::PiecewiseLinear(pw.clone())),
+            Self::PerChannel { red, green, blue } => Ok(RgbEnhancement::PerChannel {
+                red: *red,
+                green: *green,
+                blue: *blue,
+            }),
+            Self::Colormap(_) => Err(ComposatError::Recipe(format!(
+                "enhancement '{name}' (colormap) only applies to single-band composites"
+            ))),
+        }
+    }
+}
+
 /// Apply an `RgbEnhancement` in place, normalizing physical channel values into `[0.0, 1.0]`.
 /// Preserves `NaN`.
 pub fn apply_enhancement_in_place(
@@ -454,7 +631,7 @@ pub fn encode_unit_rgb_tile(
         }
         PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
             unreachable!(
-                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
             )
         }
     }
@@ -558,7 +735,7 @@ impl Colormap {
     pub fn from_segments(segments: &[ColormapSegmentSpec]) -> Result<Self> {
         if segments.is_empty() {
             return Err(ComposatError::Recipe(
-                "colorized_band requires at least one palette segment".to_string(),
+                "colormap requires at least one palette segment".to_string(),
             ));
         }
         let mut stops = Vec::new();
@@ -623,60 +800,8 @@ impl Colormap {
     }
 }
 
-/// Apply a `Colormap` to a single-band tile, mask `NaN`s, and pack into RGBA8 or RGB8 bytes.
-pub fn encode_colorized_tile(
-    values: &[f32],
-    colormap: &Colormap,
-    format: PixelFormat,
-    out: &mut [u8],
-) {
-    let n = values.len();
-    debug_assert_eq!(out.len(), n * format.samples_per_pixel());
-    match format {
-        PixelFormat::Rgba8 => {
-            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                match colormap.map_pixel(values[i]) {
-                    Some(rgb) => {
-                        dst[0] = quantize_unit_to_u8(rgb[0]);
-                        dst[1] = quantize_unit_to_u8(rgb[1]);
-                        dst[2] = quantize_unit_to_u8(rgb[2]);
-                        dst[3] = 255;
-                    }
-                    None => {
-                        dst[0] = 0;
-                        dst[1] = 0;
-                        dst[2] = 0;
-                        dst[3] = 0;
-                    }
-                }
-            }
-        }
-        PixelFormat::Rgb8 { nodata } => {
-            for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                match colormap.map_pixel(values[i]) {
-                    Some(rgb) => {
-                        dst[0] = quantize_unit_to_u8(rgb[0]);
-                        dst[1] = quantize_unit_to_u8(rgb[1]);
-                        dst[2] = quantize_unit_to_u8(rgb[2]);
-                    }
-                    None => {
-                        dst[0] = nodata;
-                        dst[1] = nodata;
-                        dst[2] = nodata;
-                    }
-                }
-            }
-        }
-        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
-            unreachable!(
-                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
-            )
-        }
-    }
-}
-
 /// Apply an `RgbEnhancement`, mask `NaN`s, and pack into RGBA8 or RGB8 output bytes.
-pub fn encode_rgb_tile_enhanced(
+pub fn encode_rgb_tile(
     r: &[f32],
     g: &[f32],
     b: &[f32],
@@ -686,7 +811,7 @@ pub fn encode_rgb_tile_enhanced(
 ) {
     match enhancement {
         RgbEnhancement::PerChannel { red, green, blue } => {
-            encode_rgb_tile(r, g, b, *red, *green, *blue, format, out);
+            encode_per_channel_rgb_tile(r, g, b, *red, *green, *blue, format, out);
         }
         RgbEnhancement::CiraStretch => {
             let n = r.len();
@@ -730,7 +855,7 @@ pub fn encode_rgb_tile_enhanced(
                 }
                 PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
                     unreachable!(
-                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
                     )
                 }
             }
@@ -777,7 +902,7 @@ pub fn encode_rgb_tile_enhanced(
                 }
                 PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
                     unreachable!(
-                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::is_single_band first"
+                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
                     )
                 }
             }

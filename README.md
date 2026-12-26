@@ -22,6 +22,7 @@ composat/
 │   └── composat-cli/    # Command-line interface (binary name: composat)
 ├── recipes/
 │   ├── sensors.toml      # Standard spectral band aliases & minimal per-sensor overrides
+│   ├── enhancements.toml # Shared named curve & colormap enhancement presets
 │   └── composites.toml   # Shared sensor-agnostic composite recipes (18)
 └── scripts/
     └── pyspectral_h5_to_rlut.py  # One-time Python helper to export Rayleigh .rlut lookup tables
@@ -75,11 +76,12 @@ composat inspect -i data/meteosat/<fci_product_dir>/
 composat inspect -i data/hsd/HS_H09_20261225_0220_FLDK/HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2
 ```
 
-### List Composites
+### List Composites & Enhancements
 
 ```bash
 composat list-composites --sensor ahi   # or abi / fci
 composat list-composites --sensor fci --recipe custom.toml
+composat list-enhancements
 ```
 
 ### Render Composites
@@ -100,6 +102,13 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c true_color -o output/east_asia.tif \
   --proj EPSG:4326 --extent 100,15,145,48 --size 2250x1650 \
   --lut-dir ./luts
+
+# Override enhancement preset (global or per-composite in batch mode)
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c true_color --enhancement crefl_true_color -o output/tc_crefl.tif
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c true_color,ir_105 --enhancement true_color=crefl_true_color,ir_105=ir_clouds_spectral \
+  --out-dir output/
 
 # Export single-band physical GeoTIFFs (Float32, NaN nodata, Predictor=3)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
@@ -133,6 +142,7 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 | `--night-background` | Optional RGB8/RGBA8 geographic TIFF/GeoTIFF background for day/night composites | black |
 | `--rayleigh-fallback` | Missing `.rlut` policy: `none` (error) / `analytic` | `none` |
 | `--no-sharpen` | Disable RatioSharpenedRGB sharpening for `true_color` | `false` |
+| `--enhancement` | Override visual enhancement preset (`preset` or `comp=preset,...`) | recipe default |
 | `--memory-limit` | `MemoryBounded` cache budget (e.g. `512`, `512M`, `1G`) | auto |
 | `--cache-dir` | Directory for temporary spill files | system temp dir |
 | `--recipe` | External TOML / YAML recipe override file | - |
@@ -145,7 +155,7 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 
 ## Built-in Composites
 
-All 18 built-in composites are defined once in [recipes/composites.toml](recipes/composites.toml) using standard spectral channel aliases (`vis_blue`, `vis_green`, `vis_red`, `nir_086`, `ir_39`, `ir_105`, `ir_112`, `ir_123`, ...). Per-sensor band mappings and minimal overrides live in [recipes/sensors.toml](recipes/sensors.toml):
+All 18 built-in composites are defined once in [recipes/composites.toml](recipes/composites.toml) using standard spectral channel aliases (`vis_blue`, `vis_green`, `vis_red`, `nir_086`, `ir_39`, `ir_105`, `ir_112`, `ir_123`, ...). Per-sensor band mappings and minimal overrides live in [recipes/sensors.toml](recipes/sensors.toml), and shared named curve/colormap presets live in [recipes/enhancements.toml](recipes/enhancements.toml):
 
 - **True Color & Day/Night**: `true_color`, `true_color_with_night_ir`, `geo_color`, `natural_color`, `colorized_ir_clouds`
 - **Meteorological RGBs**: `airmass`, `dust`, `ash`, `night_microphysics`, `fog`, `day_microphysics`, `convection`, `fire_temperature`, `cloud_phase_distinction`, `cloudtop`, `simple_water_vapor`, `differential_water_vapor`, `snow`

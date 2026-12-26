@@ -50,13 +50,10 @@ high_stretch_min = 310.0
 high_stretch_max = 190.0
 
 [composites.colorized_ir_clouds]
-type = "colorized_band"
+type = "single_band"
 description = "Colorized IR clouds (10.5um spectral cold cloud tops + greyscale warm surface)"
 channel = { expr = "ir_105" }
-palettes = [
-  { colors = "spectral", min_value = 193.15, max_value = 253.149999 },
-  { colors = "greys",    min_value = 253.15, max_value = 303.15 },
-]
+enhancement = "ir_clouds_spectral"
 
 [composites.natural_color]
 type = "true_color"
@@ -66,7 +63,7 @@ red         = { band = "nir_16" }
 green       = { band = "nir_086" }
 blue        = { band = "vis_red" }
 sharpen     = { high_res_band = "vis_red" }
-enhancement = { kind = "linear", min = 0.0, max = 120.0, gamma = 1.8 }
+enhancement = "natural_color_gamma"
 
 [composites.airmass]
 type = "rgb_diff"

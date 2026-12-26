@@ -84,6 +84,12 @@ enum Commands {
         #[arg(long)]
         recipe: Option<PathBuf>,
     },
+    /// List all built-in and optional custom enhancement presets.
+    ListEnhancements {
+        /// Optional external TOML/YAML recipe file defining additional enhancements.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+    },
     /// Render one or more meteorological RGB composites to streaming GeoTIFF(s).
     Render {
         /// Path to a directory containing satellite dataset files (HSD, GOES ABI, or Meteosat-12 FCI).
@@ -149,6 +155,9 @@ enum Commands {
         /// Disable 500 m RatioSharpenedRGB sharpening for `true_color`.
         #[arg(long, default_value_t = false)]
         no_sharpen: bool,
+        /// Override visual enhancement preset (e.g. `crefl_true_color` or `true_color=crefl_true_color,ir_105=ir_clouds_spectral`).
+        #[arg(long)]
+        enhancement: Option<String>,
         /// Optional external TOML/YAML recipe override file.
         #[arg(long)]
         recipe: Option<PathBuf>,
@@ -236,6 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             method,
         } => cmd_verify_geo(&input, band, proj, extent, bbox, size, method)?,
         Commands::ListComposites { sensor, recipe } => cmd_list_composites(sensor, recipe)?,
+        Commands::ListEnhancements { recipe } => cmd_list_enhancements(recipe)?,
         Commands::Render {
             input,
             composites,
@@ -258,6 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rayleigh_fallback,
             resolution,
             no_sharpen,
+            enhancement,
             recipe,
             threads,
         } => cmd_render(
@@ -282,6 +293,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rayleigh_fallback,
             resolution,
             no_sharpen,
+            enhancement,
             recipe,
             threads,
         )?,
@@ -914,6 +926,75 @@ fn cmd_list_composites(
     Ok(())
 }
 
+fn cmd_list_enhancements(recipe: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reg = RecipeRegistry::builtin()?;
+    if let Some(path) = recipe {
+        reg.load_file(&path)?;
+    }
+    println!(
+        "{:<24} {:<8} {:<18} Description",
+        "Enhancement", "Target", "Kind"
+    );
+    println!("{}", "-".repeat(102));
+    for enh in reg.list_enhancements() {
+        println!(
+            "{:<24} {:<8} {:<18} {}",
+            enh.name,
+            enh.preset.target_label(),
+            enh.preset.kind_name(),
+            enh.description
+        );
+    }
+    Ok(())
+}
+
+fn parse_enhancement_overrides(
+    spec: &str,
+    composite_names: &[String],
+) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty --enhancement value".into());
+    }
+    if !trimmed.contains('=') {
+        if trimmed.contains(',') {
+            return Err(
+                "multiple --enhancement values require 'composite=preset' syntax (e.g. true_color=crefl_true_color,ir_105=ir_clouds_spectral)"
+                    .into(),
+            );
+        }
+        return Ok(vec![Some(trimmed.to_string()); composite_names.len()]);
+    }
+    let mut out = vec![None; composite_names.len()];
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        let (comp, preset) = entry.split_once('=').ok_or_else(|| {
+            format!("invalid --enhancement entry '{entry}' (expected 'composite=preset')")
+        })?;
+        let comp = comp.trim();
+        let preset = preset.trim();
+        if comp.is_empty() || preset.is_empty() {
+            return Err(format!(
+                "invalid --enhancement entry '{entry}' (both composite and preset must be non-empty)"
+            )
+            .into());
+        }
+        let idx = composite_names
+            .iter()
+            .position(|c| c == comp)
+            .ok_or_else(|| {
+                format!(
+                    "--enhancement references composite '{comp}', which is not in --composites"
+                )
+            })?;
+        if out[idx].is_some() {
+            return Err(format!("duplicate --enhancement entry for composite '{comp}'").into());
+        }
+        out[idx] = Some(preset.to_string());
+    }
+    Ok(out)
+}
+
 fn parse_memory_limit_bytes(s: &str) -> Result<usize, Box<dyn std::error::Error>> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -959,6 +1040,7 @@ fn cmd_render(
     rayleigh_fallback: CliRayleighFallback,
     resolution: Option<u32>,
     no_sharpen: bool,
+    enhancement: Option<String>,
     recipe: Option<PathBuf>,
     threads: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -970,6 +1052,10 @@ fn cmd_render(
     if names.is_empty() {
         return Err("no composite names provided via --composites".into());
     }
+    let enhancement_overrides = match enhancement.as_deref() {
+        Some(spec) => parse_enhancement_overrides(spec, &names)?,
+        None => vec![None; names.len()],
+    };
 
     let store_mode = match (memory_limit, cache_dir) {
         (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
@@ -1029,6 +1115,9 @@ fn cmd_render(
         let mut req = CompositeRequest::new(name, out_path);
         if let Some(area) = req_area {
             req = req.with_target_area(area);
+        }
+        if let Some(ref enh) = enhancement_overrides[idx] {
+            req = req.with_enhancement(enh);
         }
         requests.push(req);
     }

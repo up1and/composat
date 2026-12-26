@@ -4,8 +4,8 @@ pub use background::NightBackground;
 
 use crate::band::BandKey;
 use crate::enhancer::{
-    apply_enhancement_in_place, encode_colorized_tile, encode_rgb_tile, encode_rgb_tile_enhanced,
-    encode_single_band_tile, encode_unit_rgb_tile, PixelFormat,
+    apply_enhancement_in_place, encode_rgb_tile, encode_scalar_tile, encode_unit_rgb_tile,
+    PixelFormat,
 };
 use crate::error::{Result, ComposatError};
 use crate::geo::{AreaDefinition, TileAngles};
@@ -276,12 +276,7 @@ pub fn evaluate_composite_tile_with_context(
     scratch: &mut CompositeScratch,
     out_bytes: &mut [u8],
 ) -> Result<()> {
-    if format.is_single_band() && !recipe.is_single_band() {
-        return Err(ComposatError::Recipe(format!(
-            "composite '{}' is multi-band and cannot be encoded as single-band {:?}",
-            recipe.name, format
-        )));
-    }
+    recipe.validate_format(format)?;
     let bpp = format.bytes_per_pixel();
     if out_bytes.len() % bpp != 0 {
         return Err(ComposatError::Resample(format!(
@@ -292,7 +287,12 @@ pub fn evaluate_composite_tile_with_context(
     let pixel_count = out_bytes.len() / bpp;
 
     match &recipe.kind {
-        CompositeKind::RgbDiff { red, green, blue } => {
+        CompositeKind::RgbDiff {
+            red,
+            green,
+            blue,
+            enhancement,
+        } => {
             scratch.resize(pixel_count);
             eval_channel_spec_with_context(red, bands, ctx, &mut scratch.r[..pixel_count])?;
             eval_channel_spec_with_context(green, bands, ctx, &mut scratch.g[..pixel_count])?;
@@ -301,31 +301,22 @@ pub fn evaluate_composite_tile_with_context(
                 &scratch.r[..pixel_count],
                 &scratch.g[..pixel_count],
                 &scratch.b[..pixel_count],
-                red.stretch,
-                green.stretch,
-                blue.stretch,
+                enhancement,
                 format,
                 out_bytes,
             );
         }
-        CompositeKind::SingleBand { channel } => {
+        CompositeKind::SingleBand {
+            channel,
+            enhancement,
+        } => {
             scratch.resize(pixel_count);
             eval_channel_spec_with_context(channel, bands, ctx, &mut scratch.r[..pixel_count])?;
-            encode_single_band_tile(
-                &scratch.r[..pixel_count],
-                channel.stretch,
-                format,
-                out_bytes,
-            );
-        }
-        CompositeKind::ColorizedBand { expr, colormap } => {
-            scratch.resize(pixel_count);
-            eval_channel_expr_with_context(expr, bands, ctx, &mut scratch.r[..pixel_count])?;
-            encode_colorized_tile(&scratch.r[..pixel_count], colormap, format, out_bytes);
+            encode_scalar_tile(&scratch.r[..pixel_count], enhancement, format, out_bytes);
         }
         CompositeKind::TrueColor(spec) => {
             eval_true_color_planes(spec, bands, ctx, pixel_count, scratch)?;
-            encode_rgb_tile_enhanced(
+            encode_rgb_tile(
                 &scratch.r[..pixel_count],
                 &scratch.g[..pixel_count],
                 &scratch.b[..pixel_count],
