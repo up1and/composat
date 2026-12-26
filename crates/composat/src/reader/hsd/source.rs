@@ -97,26 +97,23 @@ impl HsdBandSource {
                 part_idx: seg_idx as u32,
                 block_idx: block_idx as u32,
             };
-            let block_data = if let Some(hit) = self.cache.get(key)? {
-                self.stats.record_lru_hit();
-                hit
-            } else {
-                self.stats.record_lru_miss();
-                let b_start = block_idx * CACHE_BLOCK_ROWS;
-                let b_rows = (seg_lines - b_start).min(CACHE_BLOCK_ROWS);
+            let b_start = block_idx * CACHE_BLOCK_ROWS;
+            let b_rows = (seg_lines - b_start).min(CACHE_BLOCK_ROWS);
+            let (block_data, hit) = self.cache.get_or_load(key, || {
                 let pixel_count = seg_width * b_rows;
                 let mut raw = vec![0u8; pixel_count * 2];
                 let off = base_offset + ((b_start * seg_width) * 2) as u64;
                 positioned_read_exact(file, off, &mut raw)?;
                 let mut decoded = vec![0u16; pixel_count];
                 byte_order.decode_u16_slice(&raw, &mut decoded);
-                let arc: Arc<[u16]> = decoded.into();
-                self.cache.insert(key, Arc::clone(&arc));
-                arc
-            };
+                Ok(decoded.into())
+            })?;
+            if hit {
+                self.stats.record_lru_hit();
+            } else {
+                self.stats.record_lru_miss();
+            }
 
-            let b_start = block_idx * CACHE_BLOCK_ROWS;
-            let b_rows = (seg_lines - b_start).min(CACHE_BLOCK_ROWS);
             let b_end = b_start + b_rows;
             let copy_start = local_start.max(b_start);
             let copy_end = local_end.min(b_end);

@@ -14,19 +14,6 @@ pub const DEFAULT_ATMOSPHERE: &str = "us-standard";
 
 const RLUT_HEADER_LEN: usize = 30;
 
-/// Compute standard IEEE 802.3 reflected CRC-32 (`0xEDB88320`), matching Python `zlib.crc32`.
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
 /// Policy controlling how Rayleigh scattering correction data is resolved.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RayleighMode {
@@ -172,7 +159,7 @@ impl RayleighLut {
         let stored_crc = u32::from_le_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]);
 
         if (flags & RLUT_FLAG_HAS_CRC32) != 0 {
-            let computed = crc32_ieee(&bytes[RLUT_HEADER_LEN..]);
+            let computed = crc32fast::hash(&bytes[RLUT_HEADER_LEN..]);
             if computed != stored_crc {
                 return Err(ComposatError::Modifier(format!(
                     "RLUT CRC-32 mismatch: stored=0x{stored_crc:08X}, computed=0x{computed:08X}"
@@ -323,7 +310,7 @@ impl RayleighLut {
             }
         }
 
-        let crc = crc32_ieee(&buf[RLUT_HEADER_LEN..]);
+        let crc = crc32fast::hash(&buf[RLUT_HEADER_LEN..]);
         buf[26..30].copy_from_slice(&crc.to_le_bytes());
         buf
     }

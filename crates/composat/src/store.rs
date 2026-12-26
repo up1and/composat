@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
+
+use quick_cache::sync::{Cache as QuickCache, DefaultLifecycle, GuardResult};
+use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::band::BandKey;
-use crate::error::{Result, ComposatError};
+use crate::error::{ComposatError, Result};
 use crate::reader::{BandSource, RowStripStream, SatelliteDataset};
 
 /// Default block height (in rows) for random-access LRU caching of sequential segments.
@@ -155,121 +158,53 @@ pub struct BlockCacheKey {
     pub block_idx: u32,
 }
 
-struct CacheEntry {
-    data: Arc<[u16]>,
-    last_used: u64,
-}
+#[derive(Clone, Default)]
+struct BlockWeighter;
 
-struct BlockLruCache {
-    budget_bytes: usize,
-    used_bytes: usize,
-    clock: u64,
-    entries: HashMap<BlockCacheKey, CacheEntry>,
-    order: BTreeMap<u64, BlockCacheKey>,
-}
-
-impl BlockLruCache {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes,
-            used_bytes: 0,
-            clock: 0,
-            entries: HashMap::new(),
-            order: BTreeMap::new(),
-        }
-    }
-
-    fn get(&mut self, key: BlockCacheKey) -> Option<Arc<[u16]>> {
-        let entry = self.entries.get_mut(&key)?;
-        self.order.remove(&entry.last_used);
-        self.clock += 1;
-        entry.last_used = self.clock;
-        self.order.insert(self.clock, key);
-        Some(Arc::clone(&entry.data))
-    }
-
-    fn insert(&mut self, key: BlockCacheKey, data: Arc<[u16]>) {
-        let entry_bytes = data.len() * std::mem::size_of::<u16>();
-        if entry_bytes > self.budget_bytes || self.budget_bytes == 0 {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.order.remove(&old.last_used);
-            self.used_bytes -= old.data.len() * std::mem::size_of::<u16>();
-        }
-        while self.used_bytes + entry_bytes > self.budget_bytes {
-            let Some((&oldest_ts, &oldest_key)) = self.order.iter().next() else {
-                break;
-            };
-            self.order.remove(&oldest_ts);
-            if let Some(evicted) = self.entries.remove(&oldest_key) {
-                self.used_bytes -= evicted.data.len() * std::mem::size_of::<u16>();
-            }
-        }
-        self.clock += 1;
-        self.order.insert(self.clock, key);
-        self.entries.insert(
-            key,
-            CacheEntry {
-                data,
-                last_used: self.clock,
-            },
-        );
-        self.used_bytes += entry_bytes;
+impl Weighter<BlockCacheKey, Arc<[u16]>> for BlockWeighter {
+    #[inline]
+    fn weight(&self, _key: &BlockCacheKey, val: &Arc<[u16]>) -> u64 {
+        (val.len() * std::mem::size_of::<u16>()).max(1) as u64
     }
 }
 
-enum InFlightState {
-    Loading,
-    Ready(Arc<[u16]>),
-    Failed,
-}
+type BlockCache = QuickCache<BlockCacheKey, Arc<[u16]>, BlockWeighter>;
 
-struct InFlightSlot {
-    state: Mutex<InFlightState>,
-    cvar: Condvar,
-}
-
-struct InFlightGuard<'a> {
-    inflight: &'a Mutex<HashMap<BlockCacheKey, Arc<InFlightSlot>>>,
-    key: BlockCacheKey,
-    slot: Arc<InFlightSlot>,
-    armed: bool,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Ok(mut map) = self.inflight.lock() {
-            if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
-                map.remove(&self.key);
-            }
-        }
-        if let Ok(mut state) = self.slot.state.lock() {
-            *state = InFlightState::Failed;
-            self.slot.cvar.notify_all();
-        }
-    }
-}
-
-/// Thread-safe byte-budgeted LRU block cache shared across all bands in a `BandStore`.
+/// Thread-safe byte-budgeted block cache shared across all bands in a `BandStore`.
 ///
-/// Supports single-flight loading via [`get_or_load`](Self::get_or_load) so concurrent worker
-/// threads requesting the same uncached block decompress it at most once.
+/// Backed by `quick_cache::sync::Cache` (sharded S3-FIFO) with single-flight loading via
+/// [`get_or_load`](Self::get_or_load) so concurrent worker threads requesting the same uncached
+/// block decompress it at most once.
 pub struct SharedBlockCache {
     budget_bytes: usize,
-    inner: Mutex<BlockLruCache>,
-    inflight: Mutex<HashMap<BlockCacheKey, Arc<InFlightSlot>>>,
+    cache: Option<BlockCache>,
 }
 
 impl SharedBlockCache {
     pub fn new(budget_bytes: usize) -> Self {
+        let cache = if budget_bytes == 0 {
+            None
+        } else {
+            // Keep per-shard budgets large enough for full 0.5 km HSD 64-row blocks (~2.8 MiB).
+            let target_shards = (budget_bytes / (4 * 1024 * 1024)).clamp(1, 16);
+            let shards = 1usize << (usize::BITS - 1 - target_shards.leading_zeros());
+            let estimated_items = (budget_bytes / (512 * 1024)).max(shards * 4);
+            let options = OptionsBuilder::new()
+                .shards(shards)
+                .estimated_items_capacity(estimated_items)
+                .weight_capacity(budget_bytes as u64)
+                .build()
+                .expect("valid quick_cache options");
+            Some(QuickCache::with_options(
+                options,
+                BlockWeighter,
+                DefaultHashBuilder::default(),
+                DefaultLifecycle::default(),
+            ))
+        };
         Self {
             budget_bytes,
-            inner: Mutex::new(BlockLruCache::new(budget_bytes)),
-            inflight: Mutex::new(HashMap::new()),
+            cache,
         }
     }
 
@@ -280,136 +215,34 @@ impl SharedBlockCache {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.budget_bytes > 0
+        self.cache.is_some()
     }
 
-    pub fn get(&self, key: BlockCacheKey) -> Result<Option<Arc<[u16]>>> {
-        let mut lru = self
-            .inner
-            .lock()
-            .map_err(|_| ComposatError::Store("LRU mutex poisoned".to_string()))?;
-        Ok(lru.get(key))
-    }
-
-    pub fn insert(&self, key: BlockCacheKey, data: Arc<[u16]>) {
-        if self.budget_bytes == 0 {
-            return;
-        }
-        if let Ok(mut lru) = self.inner.lock() {
-            lru.insert(key, data);
-        }
-    }
-
-    /// Look up `key` in the LRU cache, or load it using single-flight deduplication so only one
+    /// Look up `key` in the cache, or load it using single-flight deduplication so only one
     /// thread executes `loader` for a given `key` at a time.
     ///
     /// Returns `(data, was_hit)` where `was_hit` is `true` for direct cache hits and waiters
     /// that received the leader's loaded block.
-    ///
-    /// Lock ordering invariant: `self.inflight` -> `self.inner` (never reversed).
-    /// `slot.state` is only ever locked on its own.
     pub fn get_or_load<F>(&self, key: BlockCacheKey, loader: F) -> Result<(Arc<[u16]>, bool)>
     where
         F: FnOnce() -> Result<Arc<[u16]>>,
     {
-        if self.budget_bytes == 0 {
+        let Some(cache) = &self.cache else {
             return Ok((loader()?, false));
-        }
-
-        // Fast path: check LRU without touching `inflight`.
-        if let Some(hit) = self.get(key)? {
-            return Ok((hit, true));
-        }
-
-        // Slow path: coordinate concurrent misses through `inflight`.
-        let (wait_slot, leader_slot) = {
-            let mut inflight = self
-                .inflight
-                .lock()
-                .map_err(|_| ComposatError::Store("inflight mutex poisoned".to_string()))?;
-
-            // Re-check LRU in case a previous leader finished before we locked `inflight`.
-            {
-                let mut lru = self
-                    .inner
-                    .lock()
-                    .map_err(|_| ComposatError::Store("LRU mutex poisoned".to_string()))?;
-                if let Some(hit) = lru.get(key) {
-                    return Ok((hit, true));
-                }
-            }
-
-            if let Some(existing) = inflight.get(&key) {
-                (Some(Arc::clone(existing)), None)
-            } else {
-                let slot = Arc::new(InFlightSlot {
-                    state: Mutex::new(InFlightState::Loading),
-                    cvar: Condvar::new(),
-                });
-                inflight.insert(key, Arc::clone(&slot));
-                (None, Some(slot))
-            }
         };
 
-        if let Some(slot) = wait_slot {
-            let mut state = slot
-                .state
-                .lock()
-                .map_err(|_| ComposatError::Store("inflight slot mutex poisoned".to_string()))?;
-            while matches!(*state, InFlightState::Loading) {
-                state = slot
-                    .cvar
-                    .wait(state)
-                    .map_err(|_| ComposatError::Store("inflight slot mutex poisoned".to_string()))?;
+        match cache.get_value_or_guard(&key, None) {
+            GuardResult::Value(val) => Ok((val, true)),
+            GuardResult::Guard(guard) => {
+                // Dropping `guard` on error or panic releases waiting threads automatically.
+                let data = loader()?;
+                let _ = guard.insert(Arc::clone(&data));
+                Ok((data, false))
             }
-            return match &*state {
-                InFlightState::Ready(data) => Ok((Arc::clone(data), true)),
-                InFlightState::Failed => {
-                    drop(state);
-                    Ok((loader()?, false))
-                }
-                InFlightState::Loading => unreachable!(),
-            };
-        }
-
-        let slot = leader_slot.expect("leader slot present when wait_slot is None");
-        let mut guard = InFlightGuard {
-            inflight: &self.inflight,
-            key,
-            slot: Arc::clone(&slot),
-            armed: true,
-        };
-
-        // Run loader with zero locks held; `guard` wakes waiters and cleans up on error or panic.
-        let data = loader()?;
-
-        {
-            let mut inflight = self
-                .inflight
-                .lock()
-                .map_err(|_| ComposatError::Store("inflight mutex poisoned".to_string()))?;
-            {
-                let mut lru = self
-                    .inner
-                    .lock()
-                    .map_err(|_| ComposatError::Store("LRU mutex poisoned".to_string()))?;
-                lru.insert(key, Arc::clone(&data));
-            }
-            if inflight
-                .get(&key)
-                .is_some_and(|s| Arc::ptr_eq(s, &slot))
-            {
-                inflight.remove(&key);
+            GuardResult::Timeout => {
+                unreachable!("get_value_or_guard without timeout cannot time out")
             }
         }
-
-        guard.armed = false;
-        if let Ok(mut state) = slot.state.lock() {
-            *state = InFlightState::Ready(Arc::clone(&data));
-            slot.cvar.notify_all();
-        }
-
-        Ok((data, false))
     }
 }
 
@@ -626,5 +459,88 @@ impl BandStore {
         }
 
         src.read_rect_raw(x, y, w, h, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(block_idx: u32) -> BlockCacheKey {
+        BlockCacheKey {
+            band_slot: 0,
+            part_idx: 0,
+            block_idx,
+        }
+    }
+
+    #[test]
+    fn shared_block_cache_evicts_over_budget() {
+        // Each block is 128 * 2 = 256 bytes; budget fits at most 2 blocks (512 bytes).
+        let cache = SharedBlockCache::new(512);
+        let load = |idx: u32| {
+            cache
+                .get_or_load(key(idx), || Ok(Arc::from(vec![idx as u16; 128])))
+                .expect("load ok")
+        };
+
+        let (d0, hit0) = load(0);
+        assert!(!hit0);
+        assert_eq!(d0[0], 0);
+        let (_, hit0_again) = load(0);
+        assert!(hit0_again);
+
+        let (_, hit1) = load(1);
+        assert!(!hit1);
+        let (_, hit2) = load(2);
+        assert!(!hit2);
+
+        // Under the 512-byte budget, S3-FIFO holds at most 2 blocks (2 * 256 bytes).
+        let inner = cache.cache.as_ref().expect("cache enabled");
+        assert!(inner.weight() <= 512, "weight {} exceeded budget", inner.weight());
+        assert!(inner.len() <= 2, "len {} exceeded 2 blocks", inner.len());
+        assert!(
+            !(inner.contains_key(&key(0)) && inner.contains_key(&key(1)) && inner.contains_key(&key(2))),
+            "expected at least one block to be evicted"
+        );
+    }
+
+    #[test]
+    fn shared_block_cache_zero_budget_bypasses() {
+        let cache = SharedBlockCache::new(0);
+        assert!(!cache.is_enabled());
+        let calls = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let (data, hit) = cache
+                .get_or_load(key(7), || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::from(vec![9u16; 16]))
+                })
+                .expect("load ok");
+            assert!(!hit);
+            assert_eq!(data[0], 9);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn shared_block_cache_recovers_after_loader_error() {
+        let cache = SharedBlockCache::new(4096);
+        let err = cache
+            .get_or_load(key(1), || Err(ComposatError::Store("boom".to_string())))
+            .expect_err("first load should fail");
+        assert!(err.to_string().contains("boom"));
+
+        let (data, hit1) = cache
+            .get_or_load(key(1), || Ok(Arc::from(vec![42u16; 32])))
+            .expect("retry should succeed");
+        assert!(!hit1);
+        assert_eq!(data[0], 42);
+
+        let (data2, hit2) = cache
+            .get_or_load(key(1), || panic!("should be cached"))
+            .expect("cached hit");
+        assert!(hit2);
+        assert_eq!(data2[0], 42);
     }
 }

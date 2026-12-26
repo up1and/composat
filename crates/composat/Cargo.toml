@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 bzip2.workspace = true
+crc32fast.workspace = true
 crossbeam-channel.workspace = true
 flate2.workspace = true
 hdf5-pure.workspace = true
 mzstd.workspace = true
 proj4rs.workspace = true
+quick_cache.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
