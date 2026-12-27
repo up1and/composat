@@ -51,157 +51,56 @@ fn find_attr<'a>(attrs: &'a [H5Attribute], key: &str) -> Option<&'a H5Attribute>
     attrs.iter().find(|a| a.name == key)
 }
 
+macro_rules! match_h5_int {
+    ($dtype:expr, $ty:ident => $body:expr, _ => $fallback:expr $(,)?) => {
+        match $dtype {
+            Datatype::FixedPoint { size: 1, signed: true, .. } => { type $ty = i8; $body }
+            Datatype::FixedPoint { size: 1, signed: false, .. } => { type $ty = u8; $body }
+            Datatype::FixedPoint { size: 2, signed: true, .. } => { type $ty = i16; $body }
+            Datatype::FixedPoint { size: 2, signed: false, .. } => { type $ty = u16; $body }
+            Datatype::FixedPoint { size: 4, signed: true, .. } => { type $ty = i32; $body }
+            Datatype::FixedPoint { size: 4, signed: false, .. } => { type $ty = u32; $body }
+            Datatype::FixedPoint { size: 8, signed: true, .. } => { type $ty = i64; $body }
+            Datatype::FixedPoint { size: 8, signed: false, .. } => { type $ty = u64; $body }
+            _ => $fallback,
+        }
+    };
+}
+
+macro_rules! match_h5_numeric {
+    ($dtype:expr, $ty:ident => $body:expr, _ => $fallback:expr $(,)?) => {
+        match $dtype {
+            Datatype::FloatingPoint { size: 4, .. } => { type $ty = f32; $body }
+            Datatype::FloatingPoint { size: 8, .. } => { type $ty = f64; $body }
+            other => match_h5_int!(other, $ty => $body, _ => $fallback),
+        }
+    };
+}
+
 pub(crate) fn attr_f64(attrs: &[H5Attribute], key: &str) -> Option<f64> {
     let attr = find_attr(attrs, key)?;
-    match &attr.datatype {
-        Datatype::FloatingPoint { size: 4, .. } => attr.read_scalar::<f32>().ok().map(|v| v as f64),
-        Datatype::FloatingPoint { size: 8, .. } => attr.read_scalar::<f64>().ok(),
-        Datatype::FixedPoint {
-            size: 1,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i8>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 1,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u8>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i16>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u16>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i32>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u32>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i64>().ok().map(|v| v as f64),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u64>().ok().map(|v| v as f64),
-        _ => None,
-    }
+    match_h5_numeric!(&attr.datatype, T => attr.read_scalar::<T>().ok().map(|v| v as f64), _ => None)
 }
 
 pub(crate) fn attr_i64(attrs: &[H5Attribute], key: &str) -> Option<i64> {
     let attr = find_attr(attrs, key)?;
-    match &attr.datatype {
-        Datatype::FixedPoint {
-            size: 1,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i8>().ok().map(i64::from),
-        Datatype::FixedPoint {
-            size: 1,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u8>().ok().map(i64::from),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i16>().ok().map(i64::from),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u16>().ok().map(i64::from),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i32>().ok().map(i64::from),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u32>().ok().map(i64::from),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: true,
-            ..
-        } => attr.read_scalar::<i64>().ok(),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: false,
-            ..
-        } => attr.read_scalar::<u64>().ok().and_then(|u| i64::try_from(u).ok()),
-        _ => None,
-    }
+    match_h5_int!(&attr.datatype, T => attr.read_scalar::<T>().ok().and_then(|v| i64::try_from(v).ok()), _ => None)
 }
 
 pub(crate) fn attr_i64_pair(attrs: &[H5Attribute], key: &str) -> Option<(i64, i64)> {
     let attr = find_attr(attrs, key)?;
-    macro_rules! read_pair {
-        ($ty:ty, $conv:expr) => {{
-            let vals = attr.read_1d::<$ty>().ok()?;
+    match_h5_int!(
+        &attr.datatype,
+        T => {
+            let vals = attr.read_1d::<T>().ok()?;
             if vals.len() == 2 {
-                Some(($conv(vals[0])?, $conv(vals[1])?))
+                Some((i64::try_from(vals[0]).ok()?, i64::try_from(vals[1]).ok()?))
             } else {
                 None
             }
-        }};
-    }
-    match &attr.datatype {
-        Datatype::FixedPoint {
-            size: 1,
-            signed: true,
-            ..
-        } => read_pair!(i8, |v: i8| Some(i64::from(v))),
-        Datatype::FixedPoint {
-            size: 1,
-            signed: false,
-            ..
-        } => read_pair!(u8, |v: u8| Some(i64::from(v))),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: true,
-            ..
-        } => read_pair!(i16, |v: i16| Some(i64::from(v))),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: false,
-            ..
-        } => read_pair!(u16, |v: u16| Some(i64::from(v))),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: true,
-            ..
-        } => read_pair!(i32, |v: i32| Some(i64::from(v))),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: false,
-            ..
-        } => read_pair!(u32, |v: u32| Some(i64::from(v))),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: true,
-            ..
-        } => read_pair!(i64, Some),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: false,
-            ..
-        } => read_pair!(u64, |v: u64| i64::try_from(v).ok()),
+        },
         _ => None,
-    }
+    )
 }
 
 pub(crate) fn attr_string(attrs: &[H5Attribute], key: &str) -> Option<String> {
@@ -210,146 +109,43 @@ pub(crate) fn attr_string(attrs: &[H5Attribute], key: &str) -> Option<String> {
 
 /// Read a numeric HDF5 dataset and widen every element to `f64`.
 pub(crate) fn read_dataset_f64(ds: &H5Dataset, path: &Path) -> Result<Vec<f64>> {
-    macro_rules! read_as_f64 {
-        ($ty:ty) => {{
-            let arr = ds.read_array::<$ty>().map_err(|e| h5_err(path, e))?;
+    let dtype = ds.dtype();
+    match_h5_numeric!(
+        dtype,
+        T => {
+            let arr = ds.read_array::<T>().map_err(|e| h5_err(path, e))?;
             Ok(arr.into_iter().map(|v| v as f64).collect())
-        }};
-    }
-    match ds.dtype() {
-        Datatype::FloatingPoint { size: 4, .. } => read_as_f64!(f32),
-        Datatype::FloatingPoint { size: 8, .. } => {
-            let arr = ds.read_array::<f64>().map_err(|e| h5_err(path, e))?;
-            Ok(arr.into_iter().collect())
-        }
-        Datatype::FixedPoint {
-            size: 1,
-            signed: true,
-            ..
-        } => read_as_f64!(i8),
-        Datatype::FixedPoint {
-            size: 1,
-            signed: false,
-            ..
-        } => read_as_f64!(u8),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: true,
-            ..
-        } => read_as_f64!(i16),
-        Datatype::FixedPoint {
-            size: 2,
-            signed: false,
-            ..
-        } => read_as_f64!(u16),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: true,
-            ..
-        } => read_as_f64!(i32),
-        Datatype::FixedPoint {
-            size: 4,
-            signed: false,
-            ..
-        } => read_as_f64!(u32),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: true,
-            ..
-        } => read_as_f64!(i64),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: false,
-            ..
-        } => read_as_f64!(u64),
-        other => Err(h5_err(
+        },
+        _ => Err(h5_err(
             path,
-            format!("unsupported numeric datatype {other:?} for dataset '{}'", ds.name()),
+            format!("unsupported numeric datatype {dtype:?} for dataset '{}'", ds.name()),
         )),
-    }
+    )
 }
 
 /// Read an integer HDF5 dataset and convert every element to `i32` (checked for wider types).
 pub(crate) fn read_dataset_i32(ds: &H5Dataset, path: &Path) -> Result<Vec<i32>> {
-    macro_rules! read_checked_i32 {
-        ($ty:ty) => {{
-            let arr = ds.read_array::<$ty>().map_err(|e| h5_err(path, e))?;
+    let dtype = ds.dtype();
+    match_h5_int!(
+        dtype,
+        T => {
+            let arr = ds.read_array::<T>().map_err(|e| h5_err(path, e))?;
             arr.into_iter()
                 .map(|v| {
                     i32::try_from(v).map_err(|_| {
                         h5_err(
                             path,
-                            format!(
-                                "value {v} in dataset '{}' exceeds i32 range",
-                                ds.name()
-                            ),
+                            format!("value {v} in dataset '{}' exceeds i32 range", ds.name()),
                         )
                     })
                 })
                 .collect()
-        }};
-    }
-    match ds.dtype() {
-        Datatype::FixedPoint {
-            size: 1,
-            signed: true,
-            ..
-        } => {
-            let arr = ds.read_array::<i8>().map_err(|e| h5_err(path, e))?;
-            Ok(arr.into_iter().map(i32::from).collect())
-        }
-        Datatype::FixedPoint {
-            size: 1,
-            signed: false,
-            ..
-        } => {
-            let arr = ds.read_array::<u8>().map_err(|e| h5_err(path, e))?;
-            Ok(arr.into_iter().map(i32::from).collect())
-        }
-        Datatype::FixedPoint {
-            size: 2,
-            signed: true,
-            ..
-        } => {
-            let arr = ds.read_array::<i16>().map_err(|e| h5_err(path, e))?;
-            Ok(arr.into_iter().map(i32::from).collect())
-        }
-        Datatype::FixedPoint {
-            size: 2,
-            signed: false,
-            ..
-        } => {
-            let arr = ds.read_array::<u16>().map_err(|e| h5_err(path, e))?;
-            Ok(arr.into_iter().map(i32::from).collect())
-        }
-        Datatype::FixedPoint {
-            size: 4,
-            signed: true,
-            ..
-        } => {
-            let arr = ds.read_array::<i32>().map_err(|e| h5_err(path, e))?;
-            Ok(arr.into_iter().collect())
-        }
-        Datatype::FixedPoint {
-            size: 4,
-            signed: false,
-            ..
-        } => read_checked_i32!(u32),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: true,
-            ..
-        } => read_checked_i32!(i64),
-        Datatype::FixedPoint {
-            size: 8,
-            signed: false,
-            ..
-        } => read_checked_i32!(u64),
-        other => Err(h5_err(
+        },
+        _ => Err(h5_err(
             path,
-            format!("unsupported integer datatype {other:?} for dataset '{}'", ds.name()),
+            format!("unsupported integer datatype {dtype:?} for dataset '{}'", ds.name()),
         )),
-    }
+    )
 }
 
 /// Read an optional scalar dataset widened to `f64`, returning `Ok(None)` if missing or empty.
