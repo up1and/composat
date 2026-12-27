@@ -1,0 +1,587 @@
+use super::sharpen::{apply_ratio_sharpen, GuideChannel};
+use super::{
+    has_mod, require_angles, require_band_plane, BandTileMap, CompositeContext, CompositeScratch,
+};
+use crate::band::BandKey;
+use crate::error::{ComposatError, Result};
+use crate::geo::TileAngles;
+use crate::modifier::{
+    rayleigh_correct_slice, sunz_correct_slice, sunz_reduce_in_place, RayleighBandSet,
+};
+use crate::recipe::{ModifierKind, TrueColorBandSpec, TrueColorGreenSpec, TrueColorSpec};
+
+#[derive(Copy, Clone, Debug)]
+enum RayleighAttenuationRef<'a> {
+    SelfSunz,
+    External(&'a [f32]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_solar_modifiers(
+    raw: &[f32],
+    band: &BandKey,
+    modifiers: &[ModifierKind],
+    spec: &TrueColorSpec,
+    angles: Option<&TileAngles>,
+    rayleigh: Option<&RayleighBandSet>,
+    red_sunz_ref: RayleighAttenuationRef<'_>,
+    tmp: &mut [f32],
+    out: &mut [f32],
+) -> Result<()> {
+    let n = out.len();
+    if has_mod(modifiers, ModifierKind::SunzCorrected) {
+        let ang = angles.expect("validated above");
+        sunz_correct_slice(raw, &ang.sun_zenith[..n], spec.sunz, tmp);
+    } else {
+        tmp.copy_from_slice(raw);
+    }
+
+    if has_mod(modifiers, ModifierKind::RayleighCorrected) {
+        let ang = angles.expect("validated above");
+        let ray_set = rayleigh.ok_or_else(|| {
+            ComposatError::Modifier(format!("missing RayleighBandSet for band {band}"))
+        })?;
+        let ray_src = ray_set.get(band).ok_or_else(|| {
+            ComposatError::Modifier(format!("missing Rayleigh LUT/source for band {band}"))
+        })?;
+        let att_ref = match red_sunz_ref {
+            RayleighAttenuationRef::SelfSunz => Some(&*tmp),
+            RayleighAttenuationRef::External(slice) => Some(slice),
+        };
+        rayleigh_correct_slice(tmp, att_ref, ang, ray_src, spec.rayleigh, out);
+    } else {
+        out.copy_from_slice(tmp);
+    }
+
+    if has_mod(modifiers, ModifierKind::SunzReduced) {
+        let ang = angles.expect("validated above");
+        sunz_reduce_in_place(out, &ang.sun_zenith[..n], spec.sunz_reducer);
+    }
+    Ok(())
+}
+
+fn apply_nir_modifiers(
+    raw: &[f32],
+    modifiers: &[ModifierKind],
+    spec: &TrueColorSpec,
+    angles: Option<&TileAngles>,
+    out: &mut [f32],
+) {
+    let n = out.len();
+    if has_mod(modifiers, ModifierKind::SunzCorrected) {
+        let ang = angles.expect("validated above");
+        sunz_correct_slice(raw, &ang.sun_zenith[..n], spec.sunz, out);
+    } else {
+        out.copy_from_slice(raw);
+    }
+    if has_mod(modifiers, ModifierKind::SunzReduced) {
+        let ang = angles.expect("validated above");
+        sunz_reduce_in_place(out, &ang.sun_zenith[..n], spec.sunz_reducer);
+    }
+}
+
+pub(super) fn eval_true_color_planes(
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    scratch.resize_true_color(pixel_count);
+
+    let needs_angles = !spec.red.modifiers.is_empty()
+        || !spec.blue.modifiers.is_empty()
+        || match &spec.green {
+            TrueColorGreenSpec::Single(ch) => !ch.modifiers.is_empty(),
+            TrueColorGreenSpec::HybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => !modifiers.is_empty(),
+        };
+    let angles = if needs_angles {
+        Some(require_angles(ctx, pixel_count)?)
+    } else {
+        ctx.angles
+    };
+
+    let any_rayleigh = has_mod(&spec.red.modifiers, ModifierKind::RayleighCorrected)
+        || has_mod(&spec.blue.modifiers, ModifierKind::RayleighCorrected)
+        || match &spec.green {
+            TrueColorGreenSpec::Single(ch) => has_mod(&ch.modifiers, ModifierKind::RayleighCorrected),
+            TrueColorGreenSpec::HybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => {
+                has_mod(modifiers, ModifierKind::RayleighCorrected)
+            }
+        };
+
+    eval_red_plane(spec, bands, ctx, angles, any_rayleigh, pixel_count, scratch)?;
+    eval_blue_plane(spec, bands, ctx, angles, pixel_count, scratch)?;
+    eval_green_plane(spec, bands, ctx, angles, pixel_count, scratch)?;
+    eval_true_color_sharpen(spec, bands, ctx, pixel_count, scratch)?;
+
+    Ok(())
+}
+
+fn eval_red_plane(
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    any_rayleigh: bool,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    // 1. Red channel: SunZ -> aux_red_sunz (kept un-reduced for Rayleigh cloud attenuation).
+    let raw_r = require_band_plane(bands, &spec.red.band, pixel_count)?;
+    if any_rayleigh && !has_mod(&spec.red.modifiers, ModifierKind::SunzCorrected) {
+        let ang = angles.expect("validated above");
+        sunz_correct_slice(
+            raw_r,
+            &ang.sun_zenith[..pixel_count],
+            spec.sunz,
+            &mut scratch.aux_red_sunz[..pixel_count],
+        );
+        apply_solar_modifiers(
+            raw_r,
+            &spec.red.band,
+            &spec.red.modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+            &mut scratch.tmp[..pixel_count],
+            &mut scratch.r[..pixel_count],
+        )?;
+    } else {
+        apply_solar_modifiers(
+            raw_r,
+            &spec.red.band,
+            &spec.red.modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::SelfSunz,
+            &mut scratch.aux_red_sunz[..pixel_count],
+            &mut scratch.r[..pixel_count],
+        )?;
+    }
+    Ok(())
+}
+
+fn eval_blue_plane(
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    // 2. Blue channel: SunZ -> Rayleigh (attenuated by aux_red_sunz) -> optional SunZ reduce.
+    let raw_b = require_band_plane(bands, &spec.blue.band, pixel_count)?;
+    apply_solar_modifiers(
+        raw_b,
+        &spec.blue.band,
+        &spec.blue.modifiers,
+        spec,
+        angles,
+        ctx.rayleigh,
+        RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+        &mut scratch.tmp[..pixel_count],
+        &mut scratch.b[..pixel_count],
+    )?;
+    Ok(())
+}
+
+fn eval_green_plane(
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    // 3. Green channel (Single, HybridGreen, NdviHybridGreen, or SyntheticGreen).
+    match &spec.green {
+        TrueColorGreenSpec::Single(ch) => {
+            eval_green_single(ch, spec, bands, ctx, angles, pixel_count, scratch)?;
+        }
+        TrueColorGreenSpec::HybridGreen {
+            base,
+            nir,
+            fraction,
+            modifiers,
+        } => {
+            eval_hybrid_green(
+                base,
+                nir,
+                *fraction,
+                modifiers,
+                spec,
+                bands,
+                ctx,
+                angles,
+                pixel_count,
+                scratch,
+            )?;
+        }
+        TrueColorGreenSpec::NdviHybridGreen {
+            base,
+            red,
+            nir,
+            ndvi_min,
+            ndvi_max,
+            limits,
+            strength,
+            modifiers,
+        } => {
+            eval_ndvi_hybrid_green(
+                base,
+                red,
+                nir,
+                *ndvi_min,
+                *ndvi_max,
+                *limits,
+                *strength,
+                modifiers,
+                spec,
+                bands,
+                ctx,
+                angles,
+                pixel_count,
+                scratch,
+            )?;
+        }
+        TrueColorGreenSpec::SyntheticGreen {
+            red,
+            blue,
+            nir,
+            weights,
+            modifiers,
+        } => {
+            eval_synthetic_green(
+                red,
+                blue,
+                nir,
+                *weights,
+                modifiers,
+                spec,
+                bands,
+                ctx,
+                angles,
+                pixel_count,
+                scratch,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn eval_green_single(
+    ch: &TrueColorBandSpec,
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    let raw_g = require_band_plane(bands, &ch.band, pixel_count)?;
+    apply_solar_modifiers(
+        raw_g,
+        &ch.band,
+        &ch.modifiers,
+        spec,
+        angles,
+        ctx.rayleigh,
+        RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+        &mut scratch.tmp[..pixel_count],
+        &mut scratch.g[..pixel_count],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_hybrid_green(
+    base: &BandKey,
+    nir: &BandKey,
+    fraction: f32,
+    modifiers: &[ModifierKind],
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    let raw_base = require_band_plane(bands, base, pixel_count)?;
+    apply_solar_modifiers(
+        raw_base,
+        base,
+        modifiers,
+        spec,
+        angles,
+        ctx.rayleigh,
+        RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+        &mut scratch.tmp[..pixel_count],
+        &mut scratch.g[..pixel_count],
+    )?;
+
+    // NIR receives SunZ correction (and optional SunZ reduction), no Rayleigh scattering.
+    let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+    scratch.aux_nir.resize(pixel_count, 0.0);
+    apply_nir_modifiers(
+        raw_nir,
+        modifiers,
+        spec,
+        angles,
+        &mut scratch.aux_nir[..pixel_count],
+    );
+
+    let one_minus_f = 1.0 - fraction;
+    let f = fraction;
+    for i in 0..pixel_count {
+        scratch.g[i] = one_minus_f * scratch.g[i] + f * scratch.aux_nir[i];
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_ndvi_hybrid_green(
+    base: &BandKey,
+    red: &BandKey,
+    nir: &BandKey,
+    ndvi_min: f32,
+    ndvi_max: f32,
+    limits: [f32; 2],
+    strength: f32,
+    modifiers: &[ModifierKind],
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    let raw_base = require_band_plane(bands, base, pixel_count)?;
+    apply_solar_modifiers(
+        raw_base,
+        base,
+        modifiers,
+        spec,
+        angles,
+        ctx.rayleigh,
+        RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+        &mut scratch.tmp[..pixel_count],
+        &mut scratch.g[..pixel_count],
+    )?;
+
+    let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+    scratch.aux_nir.resize(pixel_count, 0.0);
+    apply_nir_modifiers(
+        raw_nir,
+        modifiers,
+        spec,
+        angles,
+        &mut scratch.aux_nir[..pixel_count],
+    );
+
+    // Reuse corrected red plane when `red == spec.red.band`, otherwise compute separately.
+    let red_plane: &[f32] = if red == &spec.red.band {
+        &scratch.r[..pixel_count]
+    } else {
+        let raw_ndvi_red = require_band_plane(bands, red, pixel_count)?;
+        scratch.aux_ndvi_red.resize(pixel_count, 0.0);
+        apply_solar_modifiers(
+            raw_ndvi_red,
+            red,
+            modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+            &mut scratch.tmp[..pixel_count],
+            &mut scratch.aux_ndvi_red[..pixel_count],
+        )?;
+        &scratch.aux_ndvi_red[..pixel_count]
+    };
+
+    let inv_ndvi_span = 1.0 / (ndvi_max - ndvi_min);
+    let lim0 = limits[0];
+    let lim_span = limits[1] - limits[0];
+    let use_strength = (strength - 1.0).abs() > 1e-6;
+    let s = strength;
+
+    for i in 0..pixel_count {
+        let gb = scratch.g[i];
+        let rv = red_plane[i];
+        let nv = scratch.aux_nir[i];
+        if !gb.is_finite() || !rv.is_finite() || !nv.is_finite() {
+            scratch.g[i] = f32::NAN;
+            continue;
+        }
+        let denom = nv + rv;
+        let ndvi = if denom.abs() <= 1e-7 {
+            ndvi_min
+        } else {
+            ((nv - rv) / denom).clamp(ndvi_min, ndvi_max)
+        };
+        let mut u = ((ndvi - ndvi_min) * inv_ndvi_span).clamp(0.0, 1.0);
+        if use_strength {
+            let us = u.powf(s);
+            let omus = (1.0 - u).powf(s);
+            let d = us + omus;
+            u = if d > 0.0 { us / d } else { 0.0 };
+        }
+        let f = lim0 + u * lim_span;
+        scratch.g[i] = (1.0 - f) * gb + f * nv;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_synthetic_green(
+    red: &BandKey,
+    blue: &BandKey,
+    nir: &BandKey,
+    weights: [f32; 3],
+    modifiers: &[ModifierKind],
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    // Reuse already-corrected red & blue planes when matching `spec.red`/`spec.blue`.
+    let red_plane: &[f32] = if red == &spec.red.band {
+        &scratch.r[..pixel_count]
+    } else {
+        let raw_syn_red = require_band_plane(bands, red, pixel_count)?;
+        scratch.aux_ndvi_red.resize(pixel_count, 0.0);
+        apply_solar_modifiers(
+            raw_syn_red,
+            red,
+            modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+            &mut scratch.tmp[..pixel_count],
+            &mut scratch.aux_ndvi_red[..pixel_count],
+        )?;
+        &scratch.aux_ndvi_red[..pixel_count]
+    };
+
+    let blue_plane: &[f32] = if blue == &spec.blue.band {
+        &scratch.b[..pixel_count]
+    } else {
+        let raw_syn_blue = require_band_plane(bands, blue, pixel_count)?;
+        scratch.aux_syn_blue.resize(pixel_count, 0.0);
+        apply_solar_modifiers(
+            raw_syn_blue,
+            blue,
+            modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+            &mut scratch.tmp[..pixel_count],
+            &mut scratch.aux_syn_blue[..pixel_count],
+        )?;
+        &scratch.aux_syn_blue[..pixel_count]
+    };
+
+    // NIR receives SunZ correction (and optional SunZ reduction), NO Rayleigh scattering.
+    let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+    scratch.aux_nir.resize(pixel_count, 0.0);
+    apply_nir_modifiers(
+        raw_nir,
+        modifiers,
+        spec,
+        angles,
+        &mut scratch.aux_nir[..pixel_count],
+    );
+
+    let [w_r, w_nir, w_b] = weights;
+    for i in 0..pixel_count {
+        scratch.g[i] = w_r * red_plane[i] + w_nir * scratch.aux_nir[i] + w_b * blue_plane[i];
+    }
+    Ok(())
+}
+
+fn eval_true_color_sharpen(
+    spec: &TrueColorSpec,
+    bands: &BandTileMap<'_>,
+    ctx: CompositeContext<'_>,
+    pixel_count: usize,
+    scratch: &mut CompositeScratch,
+) -> Result<()> {
+    // 4. Optional high-res RatioSharpenedRGB using 2x2 box-mean of high-res guide band.
+    if ctx.enable_sharpen && spec.sharpen.enabled {
+        let tw = ctx.tile_width;
+        let th = ctx.tile_height;
+        if tw == 0 || th == 0 || tw * th != pixel_count {
+            return Err(ComposatError::Resample(format!(
+                "RatioSharpenedRGB tile dims {tw}x{th} do not match pixel count {pixel_count}"
+            )));
+        }
+        let guide_band = &spec.sharpen.high_res_band;
+        let guide_channel = if guide_band == &spec.red.band {
+            GuideChannel::Red
+        } else if guide_band == &spec.blue.band {
+            GuideChannel::Blue
+        } else if matches!(&spec.green, TrueColorGreenSpec::Single(ch) if &ch.band == guide_band) {
+            GuideChannel::Green
+        } else {
+            GuideChannel::External
+        };
+
+        let lw = tw.div_ceil(2);
+        let lh = th.div_ceil(2);
+        scratch.guide_low.resize(lw * lh, f32::NAN);
+
+        match guide_channel {
+            GuideChannel::Red => apply_ratio_sharpen(
+                &scratch.r[..pixel_count],
+                &mut scratch.guide_low[..lw * lh],
+                [&mut scratch.g[..pixel_count], &mut scratch.b[..pixel_count]],
+                tw,
+                th,
+                &spec.sharpen,
+            ),
+            GuideChannel::Green => apply_ratio_sharpen(
+                &scratch.g[..pixel_count],
+                &mut scratch.guide_low[..lw * lh],
+                [&mut scratch.r[..pixel_count], &mut scratch.b[..pixel_count]],
+                tw,
+                th,
+                &spec.sharpen,
+            ),
+            GuideChannel::Blue => apply_ratio_sharpen(
+                &scratch.b[..pixel_count],
+                &mut scratch.guide_low[..lw * lh],
+                [&mut scratch.r[..pixel_count], &mut scratch.g[..pixel_count]],
+                tw,
+                th,
+                &spec.sharpen,
+            ),
+            GuideChannel::External => {
+                let guide = require_band_plane(bands, guide_band, pixel_count)?;
+                apply_ratio_sharpen(
+                    guide,
+                    &mut scratch.guide_low[..lw * lh],
+                    [
+                        &mut scratch.r[..pixel_count],
+                        &mut scratch.g[..pixel_count],
+                        &mut scratch.b[..pixel_count],
+                    ],
+                    tw,
+                    th,
+                    &spec.sharpen,
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
