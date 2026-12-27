@@ -25,7 +25,7 @@ enum Commands {
     ListComposites(cmd::list::ListCompositesArgs),
     /// List all built-in and optional custom enhancement presets.
     ListEnhancements(cmd::list::ListEnhancementsArgs),
-    /// Render one or more meteorological RGB composites to streaming GeoTIFF(s).
+    /// Render one or more composites or bands to GeoTIFF/COG, PNG, WebP, or NetCDF-4.
     Render(cmd::render::RenderArgs),
 }
 

@@ -9,13 +9,13 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
   - **GOES-16/17/18/19 ABI**: NetCDF-4/HDF5 L1b reader via `hdf5-reader` (`sweep=x` fixed-grid GEOS).
   - **Meteosat-12 FCI**: Multi-chunk NetCDF-4/HDF5 L1c reader via `hdf5-reader` (row-sorted chunk assembly, automatic South-to-North flip, dual-gain `ir_38`, FDHSI/HRFI coexistence).
 - **Adaptive low-overhead I/O**: Streaming / spill-backed `BandStore` for HSD (~`275 MB` peak RAM on 500 m AHI full disk) and chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4 so concurrent tiles decompress each chunk once.
-- **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, and streaming GeoTIFF / BigTIFF output (`deflate` / `zstd` / `lzw` / `none`).
+- **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, and atomic output in GeoTIFF / BigTIFF / COG (`deflate` / `zstd` / `lzw` / `none`), streaming PNG, lossless WebP, and CF-1.8 NetCDF-4 (`deflate`+`shuffle` / `none`; buffered in memory before write, no streaming disk output).
 - **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (real green on AHI/FCI, 3-band synthetic green on ABI), with SunZ, Rayleigh correction, sharpening, and CIRA stretch.
 - **Extensible recipe engine**: Add or override composite recipes via external TOML or YAML files.
 
 ## Documentation
 
-- [Architecture & Pipeline](docs/architecture.md) — Crate layout, tiled/streaming execution, memory modes, projections, and GeoTIFF/COG output.
+- [Architecture & Pipeline](docs/architecture.md) — Crate layout, tiled/streaming execution, memory modes, projections, and GeoTIFF/COG/PNG/WebP/NetCDF-4 writers.
 - [Sensors, Calibration & Rayleigh LUTs](docs/sensors-and-luts.md) — Supported sensors (AHI, ABI, FCI), band alias table, calibration modes, and `.rlut` setup.
 - [Recipes & Enhancements](docs/recipes.md) — Built-in composites, custom TOML/YAML recipe syntax, modifiers, and enhancement presets.
 - [CLI, Rust & Python Reference](docs/cli-and-python.md) — Command-line subcommands, Rust crate facade, and Python (`composat-py`) API.
@@ -25,7 +25,7 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 ```text
 composat/
 ├── crates/
-│   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF/COG writer
+│   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF/COG/PNG/WebP/NetCDF-4 writers
 │   ├── composat-cli/   # Command-line interface (binary name: composat)
 │   └── composat-py/    # Optional PyO3 Python bindings
 ├── docs/               # Reference docs: architecture, sensors/LUTs, recipes, CLI & API
@@ -130,6 +130,15 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c dust --cog --tile-size 512 --compression deflate \
   -o output/dust_cog.tif
+
+# Export PNG (streaming strips, rgba8/rgb8/gray8), WebP (lossless, max 16383x16383, rgba8/rgb8),
+# or CF-1.8 NetCDF-4 (buffered in memory, not streamed to disk)
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c dust -o output/dust.png
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c dust --proj EPSG:4326 --bbox 100,15,145,48 --size 2250x1650 -o output/dust.webp
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c B13 --format float32 --proj EPSG:4326 --bbox 100,15,145,48 --resolution 2000 -o output/b13.nc
 ```
 
 Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <meters>` to override each composite's default finest band resolution.
@@ -140,16 +149,17 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 | --- | --- | --- |
 | `-i, --input` | Dataset directory (HSD, GOES ABI, or Meteosat-12 FCI) | required |
 | `-c, --composites` | Comma-separated composite names or band keys (e.g. `dust`, `B13`, `C13`, `ir_105`) | required |
-| `-o, --output` | Output GeoTIFF path (single composite only) | - |
-| `--out-dir` | Output directory for batch renders (`<composite>.tif`) | `.` |
+| `-o, --output` | Output file path (single composite only; `.tif`/`.tiff`, `.png`, `.webp`, `.nc`/`.nc4` infers format) | - |
+| `--out-dir` | Output directory for batch renders (`<composite>.<ext>`) | `.` |
+| `--output-format` | Output container format: `geotiff` / `png` / `webp` / `netcdf` (`nc`, `nc4`) | inferred from `-o`, or `geotiff` with `--out-dir` |
 | `--resolution` | Override target resolution in meters for all outputs | finest band |
 | `--proj` | Target PROJ4 string or EPSG code (e.g. `EPSG:4326`, `EPSG:3857`, `web_mercator`) | native GEOS |
 | `--extent` | Target extent `min_x,min_y,max_x,max_y` in projection units | - |
 | `--bbox` | Geographic bounding box `lon_min,lat_min,lon_max,lat_max` (WGS84; mutually exclusive with `--extent`) | - |
 | `--size` | Target raster size `WxH` | derived from `--resolution` |
 | `--method` | Resampling kernel: `nearest` / `bilinear` | `bilinear` |
-| `--compression` | GeoTIFF codec: `deflate` / `zstd` / `lzw` / `none` | `deflate` |
-| `--layout` | Block layout: `tiled` / `stripped` | `tiled` (`stripped` with `--streaming`) |
+| `--compression` | Codec: `deflate` / `zstd` / `lzw` / `none` (NetCDF supports `deflate` and `none`; ignored by PNG/WebP) | `deflate` |
+| `--layout` | Block layout: `tiled` / `stripped` (PNG normalizes to `stripped`; NetCDF aligns HDF5 chunks to block size) | `tiled` (`stripped` with `--streaming`) |
 | `--streaming` | Zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`) | `false` |
 | `--tile-size` | Tile edge size (multiple of 16) or strip height in rows | `512` |
 | `--format` | Output pixel format: `rgba8` / `rgb8` / `gray8` / `float32` (`gray8`/`float32` require single band) | `rgba8` |
@@ -215,7 +225,7 @@ fn main() -> composat::Result<()> {
             r.output_path.display(),
             r.width,
             r.height,
-            r.elapsed
+            r.timings.total
         );
     }
     Ok(())

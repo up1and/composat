@@ -9,7 +9,7 @@
 | `composat inspect -i <path>` | Inspect a dataset directory or single `.DAT`/`.DAT.bz2`/`.nc` file without decompressing pixel payloads. |
 | `composat list-composites --sensor <ahi\|abi\|fci> [--recipe <file>]` | List available composites and their resolved bands for a sensor. |
 | `composat list-enhancements [--recipe <file>]` | List built-in and custom enhancement presets. |
-| `composat render -i <dir> -c <list> ...` | Render one or more composites/bands to GeoTIFF or COG. |
+| `composat render -i <dir> -c <list> ...` | Render one or more composites/bands to GeoTIFF/COG, PNG, WebP, or NetCDF-4. |
 | `composat verify-read -i <dir> -b <band> [...]` | Benchmark single-band read/calibration throughput and cache stats across store modes. |
 | `composat verify-geo -i <dir> [...]` | Verify GEOS projection round-trip accuracy, viewing angles, and tiled resampling. |
 
@@ -32,15 +32,24 @@ composat render -i data/goes/GOES19_2026d100_0400/ \
 # Single-band Float32 physical values (Kelvin / %)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c B13 --format float32 -o output/b13_bt.tif
+
+# Export PNG (streaming strips), lossless WebP (max 16383x16383), or NetCDF-4
+# Note: NetCDF-4 buffers the full output frame in memory rather than streaming to disk.
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c dust -o output/dust.png
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c dust --proj EPSG:4326 --bbox 100,15,145,48 --size 2250x1650 -o output/dust.webp
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c B13 --format float32 --proj EPSG:4326 --bbox 100,15,145,48 --resolution 2000 -o output/b13.nc
 ```
 
-Key flags: `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--streaming`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--cache-dir`, `--recipe`, `--threads`.
+Key flags: `--output-format <geotiff|png|webp|netcdf>`, `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--streaming`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--cache-dir`, `--recipe`, `--threads`.
 
 ---
 
 ## Rust Library (`composat`)
 
-The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `PixelFormat`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
+The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `OutputFormat`, `PixelFormat`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
 
 ```rust
 use composat::{AreaDefinition, RayleighMode, RenderOptions, Scene};
@@ -64,7 +73,7 @@ fn main() -> composat::Result<()> {
     };
 
     let report = scene.render("true_color", "output/east_asia_tc.tif", &opts)?;
-    println!("{}x{} in {:.2?}", report.width, report.height, report.elapsed);
+    println!("{}x{} in {:.2?}", report.width, report.height, report.timings.total);
     Ok(())
 }
 ```
@@ -108,10 +117,11 @@ report = scene.render(
     target_area=None,          # AreaDefinition or None (native GEOS)
     enhancement=None,          # optional preset override
     native_resolution_m=None,  # override native resolution in meters
+    output_format=None,        # geotiff | png | webp | netcdf (inferred from output_path if None)
     cog=True,
     tile_size=512,
     stripped_rows=None,        # set to write stripped layout instead of tiled
-    compression="deflate",     # deflate | zstd | lzw | none
+    compression="deflate",     # deflate | zstd | lzw | none (NetCDF: deflate | none)
     format="rgba8",            # rgba8 | rgb8 | gray8 | float32
     nodata=0,
     bigtiff="auto",            # auto | always | never
@@ -126,5 +136,5 @@ print(report.to_dict())
 
 - `Scene` properties: `.sensor`, `.platform`, `.available_bands`, `.composites`, `.enhancements`
 - `Scene` methods: `.clear_cache()`, `.store_stats() -> StoreStats`
-- `RenderReport` / `StoreStats`: expose timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
+- `RenderReport` / `StoreStats`: expose `output_format`, timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
 - Errors raise `composat.ComposatError` (subclass of `RuntimeError`).

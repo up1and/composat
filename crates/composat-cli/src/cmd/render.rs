@@ -30,7 +30,7 @@ pub struct RenderArgs {
     pub output_format: Option<OutputFormat>,
     #[command(flatten)]
     pub area: AreaArgs,
-    /// Output GeoTIFF block layout (`tiled` or `stripped`; defaults to `tiled`, or `stripped` when `--streaming` is set).
+    /// Output block layout (`tiled` or `stripped`; defaults to `tiled`, or `stripped` when `--streaming` is set; PNG always normalizes to `stripped`, NetCDF aligns HDF5 chunk shape to the layout).
     #[arg(long)]
     pub layout: Option<TiffLayout>,
     /// Use zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`).
