@@ -5,8 +5,8 @@ use std::str::FromStr;
 use composat::store::mib_to_bytes;
 use composat::{
     segments_for_bbox as core_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
-    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormat, RayleighMode,
-    RecipeRegistry, RenderOptions, RenderReport as CoreRenderReport, ResampleMethod,
+    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormatMode,
+    RayleighMode, RecipeRegistry, RenderOptions, RenderReport as CoreRenderReport, ResampleMethod,
     Scene as CoreScene, SensorKind, StoreStats as CoreStoreStats, TiffLayout,
 };
 use pyo3::create_exception;
@@ -50,7 +50,7 @@ fn build_render_options(
         output_format,
         layout: TiffLayout::from_options(tile_size, stripped_rows).map_err(PyValueError::new_err)?,
         compression: Compression::from_str(compression).map_err(PyValueError::new_err)?,
-        format: PixelFormat::parse_with_nodata(format, nodata).map_err(PyValueError::new_err)?,
+        format: PixelFormatMode::parse_with_nodata(format, nodata).map_err(PyValueError::new_err)?,
         bigtiff: BigTiffMode::from_str(bigtiff).map_err(PyValueError::new_err)?,
         cog,
         resample_method: ResampleMethod::from_str(resample).map_err(PyValueError::new_err)?,
@@ -298,6 +298,11 @@ impl RenderReport {
     }
 
     #[getter]
+    fn pixel_format(&self) -> &'static str {
+        self.inner.pixel_format.name()
+    }
+
+    #[getter]
     fn width(&self) -> usize {
         self.inner.width
     }
@@ -375,6 +380,7 @@ impl RenderReport {
             self.inner.output_path.to_string_lossy().into_owned(),
         )?;
         d.set_item("output_format", self.inner.output_format.name())?;
+        d.set_item("pixel_format", self.inner.pixel_format.name())?;
         d.set_item("width", self.inner.width)?;
         d.set_item("height", self.inner.height)?;
         d.set_item("file_bytes", self.inner.file_bytes)?;
@@ -507,7 +513,7 @@ impl Scene {
         tile_size = 512,
         stripped_rows = None,
         compression = "deflate",
-        format = "rgba8",
+        format = "auto",
         nodata = 0,
         bigtiff = "auto",
         resample = "bilinear",

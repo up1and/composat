@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::band::{BandKey, CalibMode, CalibrationTarget, PhysicalQuantity, SensorKind};
 use crate::compositor::NightBackground;
-use crate::enhancer::PixelFormat;
+use crate::enhancer::{PixelFormat, PixelFormatMode};
 use crate::error::{Result, ComposatError};
 use crate::geo::AreaDefinition;
 use crate::modifier::{RayleighBandSet, RayleighMode, RayleighSource};
@@ -39,7 +39,7 @@ pub struct RenderOptions {
     pub output_format: Option<OutputFormat>,
     pub layout: TiffLayout,
     pub compression: Compression,
-    pub format: PixelFormat,
+    pub format: PixelFormatMode,
     pub bigtiff: BigTiffMode,
     pub bigtiff_threshold_bytes: u64,
     /// Write Cloud Optimized GeoTIFF (2×2 overviews + IFDs-before-data layout). Requires tiled layout.
@@ -61,7 +61,7 @@ impl Default for RenderOptions {
             output_format: None,
             layout: TiffLayout::default(),
             compression: Compression::Deflate,
-            format: PixelFormat::Rgba8,
+            format: PixelFormatMode::Auto { nodata: 0 },
             bigtiff: BigTiffMode::Auto,
             bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
             cog: false,
@@ -89,6 +89,7 @@ pub struct RenderReport {
     pub composite: String,
     pub output_path: PathBuf,
     pub output_format: OutputFormat,
+    pub pixel_format: PixelFormat,
     pub width: usize,
     pub height: usize,
     pub file_bytes: u64,
@@ -144,6 +145,7 @@ struct PreparedRender {
     target_area: AreaDefinition,
     rayleigh_set: Option<Arc<RayleighBandSet>>,
     effective_layout: TiffLayout,
+    effective_format: PixelFormat,
     output_format: OutputFormat,
 }
 
@@ -385,6 +387,29 @@ impl Scene {
         options: &RenderOptions,
         output_format: OutputFormat,
     ) -> Result<PreparedRender> {
+        let mut recipe = self
+            .registry
+            .resolve_for_dataset(composite, self.dataset.as_ref())?;
+        if let Some(ref enh_name) = options.enhancement {
+            if options.format == PixelFormatMode::Explicit(PixelFormat::Float32) {
+                return Err(ComposatError::Recipe(format!(
+                    "composite '{composite}': enhancement override '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
+                )));
+            }
+            recipe = self.registry.apply_enhancement(&recipe, enh_name)?;
+        }
+
+        let effective_format = match options.format {
+            PixelFormatMode::Explicit(fmt) => fmt,
+            PixelFormatMode::Auto { nodata } => {
+                if recipe.is_scalar() && output_format != OutputFormat::Webp {
+                    PixelFormat::Gray8 { nodata }
+                } else {
+                    PixelFormat::Rgba8
+                }
+            }
+        };
+
         let effective_layout = match output_format {
             OutputFormat::GeoTiff => {
                 if options.cog && !matches!(options.layout, TiffLayout::Tiled { .. }) {
@@ -401,7 +426,7 @@ impl Scene {
                         "COG output is only supported for GeoTIFF".to_string(),
                     ));
                 }
-                if options.format == PixelFormat::Float32 {
+                if effective_format == PixelFormat::Float32 {
                     return Err(ComposatError::Writer(
                         "PNG output does not support Float32 pixel format (use rgba8, rgb8, or gray8)"
                             .to_string(),
@@ -422,7 +447,7 @@ impl Scene {
                         "COG output is only supported for GeoTIFF".to_string(),
                     ));
                 }
-                if matches!(options.format, PixelFormat::Gray8 { .. } | PixelFormat::Float32) {
+                if matches!(effective_format, PixelFormat::Gray8 { .. } | PixelFormat::Float32) {
                     return Err(ComposatError::Writer(
                         "WebP output only supports rgba8 and rgb8 pixel formats (gray8 and float32 are not supported)"
                             .to_string(),
@@ -446,18 +471,7 @@ impl Scene {
             }
         };
 
-        let mut recipe = self
-            .registry
-            .resolve_for_dataset(composite, self.dataset.as_ref())?;
-        if let Some(ref enh_name) = options.enhancement {
-            if options.format == PixelFormat::Float32 {
-                return Err(ComposatError::Recipe(format!(
-                    "composite '{composite}': enhancement override '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
-                )));
-            }
-            recipe = self.registry.apply_enhancement(&recipe, enh_name)?;
-        }
-        recipe.validate_format(options.format)?;
+        recipe.validate_format(effective_format)?;
         let req_bands = recipe.required_bands();
         let mut wavelengths_um = Vec::with_capacity(req_bands.len());
         for band in &req_bands {
@@ -540,6 +554,7 @@ impl Scene {
             target_area,
             rayleigh_set,
             effective_layout,
+            effective_format,
             output_format,
         })
     }
@@ -603,7 +618,7 @@ impl Scene {
         let sched_opts = ScheduleOptions {
             layout: prepared.effective_layout,
             resample_method: options.resample_method,
-            format: options.format,
+            format: prepared.effective_format,
             threads: options.threads,
             calib_mode: options.calib_mode,
             rayleigh_mode: options.rayleigh_mode,
@@ -630,7 +645,7 @@ impl Scene {
                 let gt_opts = GeoTiffOptions {
                     layout: prepared.effective_layout,
                     compression: options.compression,
-                    format: options.format,
+                    format: prepared.effective_format,
                     bigtiff: options.bigtiff,
                     bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
                 };
@@ -660,7 +675,7 @@ impl Scene {
                     prepared.target_area.width(),
                     prepared.target_area.height(),
                     PngOptions {
-                        format: options.format,
+                        format: prepared.effective_format,
                         rows_per_strip,
                     },
                 )?;
@@ -677,7 +692,7 @@ impl Scene {
                     prepared.target_area.height(),
                     WebpOptions {
                         layout: prepared.effective_layout,
-                        format: options.format,
+                        format: prepared.effective_format,
                     },
                 )?;
                 (
@@ -699,7 +714,7 @@ impl Scene {
                 } else {
                     Some(composite.to_string())
                 };
-                let units = if options.format == PixelFormat::Float32
+                let units = if prepared.effective_format == PixelFormat::Float32
                     && prepared.recipe.is_single_band()
                 {
                     if prepared.recipe.calibration == CalibrationTarget::Radiance {
@@ -734,7 +749,7 @@ impl Scene {
                     &prepared.target_area,
                     NetcdfOptions {
                         layout: prepared.effective_layout,
-                        format: options.format,
+                        format: prepared.effective_format,
                         deflate_level,
                         shuffle,
                         metadata,
@@ -769,6 +784,7 @@ impl Scene {
             composite: composite.to_string(),
             output_path: out_path.to_path_buf(),
             output_format: prepared.output_format,
+            pixel_format: prepared.effective_format,
             width: prepared.target_area.width(),
             height: prepared.target_area.height(),
             file_bytes,

@@ -141,7 +141,7 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c B13 --format float32 --proj EPSG:4326 --bbox 100,15,145,48 --resolution 2000 -o output/b13.nc
 ```
 
-Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <meters>` to override each composite's default finest band resolution.
+Use `--format gray8` / `--format float32` for explicit single-band output, `--format rgba8` when transparency is required (e.g., single-band PNG space mask), and `--resolution <meters>` to override each composite's default finest band resolution.
 
 ### Common `render` Flags
 
@@ -162,7 +162,7 @@ Use `--format gray8` for stretched 8-bit single-band output, and `--resolution <
 | `--layout` | Block layout: `tiled` / `stripped` (PNG normalizes to `stripped`; NetCDF aligns HDF5 chunks to block size) | `tiled` (`stripped` with `--streaming`) |
 | `--streaming` | Zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`) | `false` |
 | `--tile-size` | Tile edge size (multiple of 16) or strip height in rows | `512` |
-| `--format` | Output pixel format: `rgba8` / `rgb8` / `gray8` / `float32` (`gray8`/`float32` require single band) | `rgba8` |
+| `--format` | Output pixel format: `auto` / `rgba8` / `rgb8` / `gray8` / `float32` (`auto` picks `gray8` for uncolored single bands and `rgba8` for RGB, colormapped, or WebP; `gray8`/`float32` require single band) | `auto` |
 | `--nodata` | `GDAL_NODATA` value in `rgb8` and `gray8` modes | `0` |
 | `--lut-dir` | Directory containing `.rlut` Rayleigh lookup tables | auto search |
 | `--night-background` | Optional RGB8/RGBA8 geographic TIFF/GeoTIFF background for day/night composites | black |

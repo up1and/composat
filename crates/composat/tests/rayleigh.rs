@@ -287,7 +287,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         rayleigh_mode: RayleighMode::LutRequired,
         threads: 2,
         ..Default::default()

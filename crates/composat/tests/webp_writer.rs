@@ -424,7 +424,7 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
                 tile_width: 16,
                 tile_height: 16,
             },
-            format,
+            format: format.into(),
             threads: 4,
             ..RenderOptions::default()
         };
@@ -447,7 +447,7 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
     let custom_out = out_dir.join("b13.dat");
     let explicit_opts = RenderOptions {
         output_format: Some(OutputFormat::Webp),
-        format: PixelFormat::Rgb8 { nodata: 0 },
+        format: PixelFormat::Rgb8 { nodata: 0 }.into(),
         target_area: Some(
             AreaDefinition::from_lonlat_bbox(
                 "crop",
@@ -474,7 +474,7 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
     let stream_val_opts = RenderOptions {
         output_format: Some(OutputFormat::Webp),
         layout: TiffLayout::Stripped { rows_per_strip: 16 },
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         ..RenderOptions::default()
     };
     let stream_render_opts = RenderOptions {
@@ -490,7 +490,7 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
     // 4. Reject invalid combinations in both validate() and render().
     let gray_opts = RenderOptions {
         output_format: Some(OutputFormat::Webp),
-        format: PixelFormat::Gray8 { nodata: 0 },
+        format: PixelFormat::Gray8 { nodata: 0 }.into(),
         ..RenderOptions::default()
     };
     assert!(scene.validate("B13", &gray_opts).is_err());
@@ -500,7 +500,7 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
 
     let f32_opts = RenderOptions {
         output_format: Some(OutputFormat::Webp),
-        format: PixelFormat::Float32,
+        format: PixelFormat::Float32.into(),
         ..RenderOptions::default()
     };
     assert!(scene.validate("B13", &f32_opts).is_err());

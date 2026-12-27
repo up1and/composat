@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use composat::{
-    BandStoreMode, BigTiffMode, Compression, PixelFormat,
+    BandStoreMode, BigTiffMode, Compression, PixelFormat, PixelFormatMode,
     TiffLayout,
 };
 
@@ -54,6 +54,32 @@ fn test_core_enum_from_str() {
         PixelFormat::Rgba8
     );
     assert!(PixelFormat::from_str("uint16").is_err());
+    assert_eq!(PixelFormat::Rgba8.name(), "rgba8");
+    assert_eq!(PixelFormat::Rgb8 { nodata: 7 }.to_string(), "rgb8");
+    assert_eq!(PixelFormat::Gray8 { nodata: 9 }.to_string(), "gray8");
+    assert_eq!(PixelFormat::Float32.to_string(), "float32");
+
+    // PixelFormatMode FromStr + nodata + Display + From<PixelFormat>
+    assert_eq!(PixelFormatMode::default(), PixelFormatMode::Auto { nodata: 0 });
+    assert_eq!(
+        PixelFormatMode::from(PixelFormat::Rgb8 { nodata: 3 }),
+        PixelFormatMode::Explicit(PixelFormat::Rgb8 { nodata: 3 })
+    );
+    assert_eq!(
+        PixelFormatMode::from_str(" AUTO ").unwrap(),
+        PixelFormatMode::Auto { nodata: 0 }
+    );
+    assert_eq!(
+        PixelFormatMode::parse_with_nodata("auto", 11).unwrap(),
+        PixelFormatMode::Auto { nodata: 11 }
+    );
+    assert_eq!(
+        PixelFormatMode::parse_with_nodata("gray8", 5).unwrap(),
+        PixelFormatMode::Explicit(PixelFormat::Gray8 { nodata: 5 })
+    );
+    assert_eq!(PixelFormatMode::Auto { nodata: 11 }.to_string(), "auto");
+    assert_eq!(PixelFormatMode::Explicit(PixelFormat::Float32).to_string(), "float32");
+    assert!(PixelFormatMode::from_str("uint16").is_err());
 
     // TiffLayout FromStr + builders
     assert_eq!(

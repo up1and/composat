@@ -235,6 +235,7 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual((r1.width, r1.height), (16, 16))
             self.assertEqual(r1.file_bytes, out1.stat().st_size)
             self.assertEqual(r1.overview_count, 0)
+            self.assertEqual(r1.pixel_format, "float32")
             self.assertGreaterEqual(r1.prepare_seconds, 0.0)
             self.assertGreaterEqual(r1.render_seconds, 0.0)
             self.assertGreaterEqual(r1.finalize_seconds, 0.0)
@@ -246,6 +247,7 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertIsInstance(report_dict["store_stats"], dict)
             self.assertEqual(report_dict["store_stats"], r1.store_stats.to_dict())
             self.assertEqual(report_dict["file_bytes"], r1.file_bytes)
+            self.assertEqual(report_dict["pixel_format"], "float32")
             self.assertEqual(report_dict["elapsed_seconds"], r1.elapsed_seconds)
             json.dumps(report_dict)
 
@@ -370,6 +372,23 @@ class ComposatBindingTest(unittest.TestCase):
                 scene.render("B13", root / "bad_cog.nc", target_area=area, cog=True)
             with self.assertRaises(composat.ComposatError):
                 scene.render("B13", root / "bad_lzw.nc", target_area=area, compression="lzw")
+
+            # Default format="auto" selects gray8 for uncolored single-band, rgba8 for colormapped / WebP.
+            auto_tif = scene.render("B13", root / "auto_b13.tif", target_area=area)
+            self.assertEqual(auto_tif.pixel_format, "gray8")
+            self.assertEqual(auto_tif.to_dict()["pixel_format"], "gray8")
+
+            auto_col = scene.render(
+                "B13",
+                root / "auto_b13_color.tif",
+                target_area=area,
+                enhancement="ir_clouds_spectral",
+            )
+            self.assertEqual(auto_col.pixel_format, "rgba8")
+
+            auto_webp = scene.render("B13", root / "auto_b13.webp", target_area=area)
+            self.assertEqual(auto_webp.output_format, "webp")
+            self.assertEqual(auto_webp.pixel_format, "rgba8")
 
 
 if __name__ == "__main__":

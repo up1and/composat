@@ -25,7 +25,7 @@ pub mod store;
 pub mod writer;
 
 pub use band::{BandKey, BandMeta, CalibMode, SensorKind};
-pub use enhancer::PixelFormat;
+pub use enhancer::{PixelFormat, PixelFormatMode};
 pub use error::{ComposatError, Result};
 pub use geo::{AreaDefinition, CrsDescriptor};
 pub use modifier::RayleighMode;

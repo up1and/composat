@@ -92,6 +92,17 @@ impl PixelFormat {
         matches!(self, Self::Gray8 { .. } | Self::Float32)
     }
 
+    /// Return the canonical lowercase name for this pixel format.
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "rgba8",
+            Self::Rgb8 { .. } => "rgb8",
+            Self::Gray8 { .. } => "gray8",
+            Self::Float32 => "float32",
+        }
+    }
+
     /// Return a copy of this format with `nodata` applied to `Rgb8`/`Gray8` variants.
     #[inline]
     pub const fn with_nodata(self, nodata: u8) -> Self {
@@ -108,6 +119,12 @@ impl PixelFormat {
     }
 }
 
+impl std::fmt::Display for PixelFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl FromStr for PixelFormat {
     type Err = String;
 
@@ -121,6 +138,70 @@ impl FromStr for PixelFormat {
                 "unsupported pixel format '{other}' (expected rgba8, rgb8, gray8, or float32)"
             )),
         }
+    }
+}
+
+/// Pixel format preference on `RenderOptions`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PixelFormatMode {
+    /// Choose automatically: `Gray8 { nodata }` for uncolored single-band recipes
+    /// (falling back to `Rgba8` for containers like WebP that disallow grayscale),
+    /// `Rgba8` for RGB or colormapped recipes.
+    Auto { nodata: u8 },
+    /// Force an explicit pixel format.
+    Explicit(PixelFormat),
+}
+
+impl Default for PixelFormatMode {
+    fn default() -> Self {
+        Self::Auto { nodata: 0 }
+    }
+}
+
+impl From<PixelFormat> for PixelFormatMode {
+    fn from(fmt: PixelFormat) -> Self {
+        Self::Explicit(fmt)
+    }
+}
+
+impl PixelFormatMode {
+    /// Return a copy of this mode with `nodata` applied to `Auto`, `Rgb8`, and `Gray8`.
+    #[inline]
+    pub const fn with_nodata(self, nodata: u8) -> Self {
+        match self {
+            Self::Auto { .. } => Self::Auto { nodata },
+            Self::Explicit(fmt) => Self::Explicit(fmt.with_nodata(nodata)),
+        }
+    }
+
+    /// Parse a pixel format mode name and apply `nodata` to `Auto`, `Rgb8`, and `Gray8`.
+    pub fn parse_with_nodata(s: &str, nodata: u8) -> std::result::Result<Self, String> {
+        s.parse::<Self>().map(|m| m.with_nodata(nodata))
+    }
+}
+
+impl std::fmt::Display for PixelFormatMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto { .. } => f.write_str("auto"),
+            Self::Explicit(fmt) => f.write_str(fmt.name()),
+        }
+    }
+}
+
+impl FromStr for PixelFormatMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase().replace('-', "_");
+        if normalized == "auto" {
+            return Ok(Self::Auto { nodata: 0 });
+        }
+        PixelFormat::from_str(&normalized).map(Self::Explicit).map_err(|_| {
+            format!(
+                "unsupported pixel format '{normalized}' (expected auto, rgba8, rgb8, gray8, or float32)"
+            )
+        })
     }
 }
 

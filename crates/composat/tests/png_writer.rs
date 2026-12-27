@@ -341,7 +341,7 @@ fn test_scene_png_render_parity_streaming_and_validation() {
             tile_width: 16,
             tile_height: 16,
         },
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         threads: 4,
         ..RenderOptions::default()
     };
@@ -364,7 +364,7 @@ fn test_scene_png_render_parity_streaming_and_validation() {
     let custom_out = out_dir.join("b13.dat");
     let explicit_opts = RenderOptions {
         output_format: Some(OutputFormat::Png),
-        format: PixelFormat::Gray8 { nodata: 0 },
+        format: PixelFormat::Gray8 { nodata: 0 }.into(),
         target_area: Some(
             AreaDefinition::from_lonlat_bbox(
                 "crop",
@@ -393,7 +393,7 @@ fn test_scene_png_render_parity_streaming_and_validation() {
             "B13",
             &stream_out,
             &RenderOptions {
-                format: PixelFormat::Rgb8 { nodata: 0 },
+                format: PixelFormat::Rgb8 { nodata: 0 }.into(),
                 ..RenderOptions::default()
             },
         )
@@ -407,7 +407,7 @@ fn test_scene_png_render_parity_streaming_and_validation() {
     // 4. Reject invalid combinations via validate and render without creating output files.
     let f32_png_opts = RenderOptions {
         output_format: Some(OutputFormat::Png),
-        format: PixelFormat::Float32,
+        format: PixelFormat::Float32.into(),
         ..RenderOptions::default()
     };
     assert!(scene.validate("B13", &f32_png_opts).is_err());

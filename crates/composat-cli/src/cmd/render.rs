@@ -5,8 +5,8 @@ use clap::Args;
 use composat::store::parse_memory_limit_bytes;
 use composat::writer::BIGTIFF_AUTO_THRESHOLD_BYTES;
 use composat::{
-    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormat, RayleighMode,
-    RenderOptions, ResampleMethod, Scene, TiffLayout,
+    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormatMode,
+    RayleighMode, RenderOptions, ResampleMethod, Scene, TiffLayout,
 };
 
 use super::{AreaArgs, CliResult};
@@ -42,10 +42,10 @@ pub struct RenderArgs {
     /// Compression codec (`deflate`, `zstd`, `lzw`, or `none`; NetCDF supports `deflate` and `none`; pure Rust).
     #[arg(long, default_value = "deflate")]
     pub compression: Compression,
-    /// Output pixel format (`rgba8`, `rgb8`, `gray8`, or `float32`; `gray8`/`float32` require single-band recipes or band codes like `B13`).
-    #[arg(long, default_value = "rgba8")]
-    pub format: PixelFormat,
-    /// NoData value written in `rgb8` and `gray8` modes (`GDAL_NODATA`).
+    /// Output pixel format (`auto`, `rgba8`, `rgb8`, `gray8`, or `float32`; `auto` selects `gray8` for uncolored single-band recipes and `rgba8` for RGB, colormapped, or WebP outputs; `gray8`/`float32` require single-band recipes or band codes like `B13`).
+    #[arg(long, default_value = "auto")]
+    pub format: PixelFormatMode,
+    /// NoData value written in `rgb8` and `gray8` modes (including `auto` when it resolves to `gray8`; `GDAL_NODATA`).
     #[arg(long, default_value_t = 0)]
     pub nodata: u8,
     /// Resampling kernel (`nearest` or `bilinear`).
@@ -236,10 +236,11 @@ pub fn run(args: RenderArgs) -> CliResult {
             "none"
         };
         println!(
-            "Rendered {:<26} -> {} | fmt={} | {}x{} | bigtiff={} | cog={} | overviews={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            "Rendered {:<26} -> {} | fmt={} | pix={} | {}x{} | bigtiff={} | cog={} | overviews={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
             r.composite,
             r.output_path.display(),
             r.output_format,
+            r.pixel_format,
             r.width,
             r.height,
             r.is_bigtiff,

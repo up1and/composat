@@ -786,7 +786,7 @@ fn test_scene_netcdf_render_parity_streaming_and_validation() {
                 tile_width: 16,
                 tile_height: 16,
             },
-            format,
+            format: format.into(),
             threads: 4,
             ..RenderOptions::default()
         };
@@ -862,7 +862,7 @@ fn test_scene_netcdf_render_parity_streaming_and_validation() {
             &RenderOptions {
                 output_format: Some(OutputFormat::NetCdf),
                 compression: Compression::None,
-                format: PixelFormat::Float32,
+                format: PixelFormat::Float32.into(),
                 target_area: Some(
                     AreaDefinition::from_lonlat_bbox(
                         "crop",
@@ -889,7 +889,7 @@ fn test_scene_netcdf_render_parity_streaming_and_validation() {
     let stream_val_opts = RenderOptions {
         output_format: Some(OutputFormat::NetCdf),
         layout: TiffLayout::Stripped { rows_per_strip: 16 },
-        format: PixelFormat::Float32,
+        format: PixelFormat::Float32.into(),
         ..RenderOptions::default()
     };
     let stream_render_opts = RenderOptions {

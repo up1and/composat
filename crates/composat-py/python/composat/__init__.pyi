@@ -75,6 +75,8 @@ class RenderReport:
     @property
     def output_format(self) -> str: ...
     @property
+    def pixel_format(self) -> str: ...
+    @property
     def width(self) -> int: ...
     @property
     def height(self) -> int: ...
@@ -139,7 +141,7 @@ class Scene:
         tile_size: int = 512,
         stripped_rows: int | None = None,
         compression: str = "deflate",
-        format: str = "rgba8",
+        format: str = "auto",
         nodata: int = 0,
         bigtiff: str = "auto",
         resample: str = "bilinear",

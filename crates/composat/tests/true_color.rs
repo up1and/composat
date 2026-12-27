@@ -158,7 +158,7 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
                     tile_height: 32,
                 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
+                format: PixelFormat::Rgba8.into(),
                 threads: 2,
                 ..Default::default()
             },
@@ -192,7 +192,7 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
                     tile_height: 32,
                 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
+                format: PixelFormat::Rgba8.into(),
                 threads: 2,
                 ..Default::default()
             },
@@ -232,7 +232,7 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
                     tile_height: 32,
                 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
+                format: PixelFormat::Rgba8.into(),
                 threads: 2,
                 ..Default::default()
             },
@@ -288,7 +288,7 @@ fn test_sunz_reducer_and_natural_color_blue_sharpening() {
                     tile_height: 32,
                 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
+                format: PixelFormat::Rgba8.into(),
                 threads: 2,
                 ..Default::default()
             },

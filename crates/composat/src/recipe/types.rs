@@ -215,6 +215,16 @@ impl CompositeRecipe {
         matches!(self.kind, CompositeKind::SingleBand { .. })
     }
 
+    /// True if this recipe produces an uncolored 1-channel raster eligible for `Gray8`
+    /// (as opposed to [`is_single_band`](Self::is_single_band), which also includes colormapped single-band recipes).
+    #[inline]
+    pub fn is_scalar(&self) -> bool {
+        matches!(
+            &self.kind,
+            CompositeKind::SingleBand { enhancement, .. } if !enhancement.is_colormap()
+        )
+    }
+
     /// Validate that this recipe (and its enhancement) can be encoded in `format`.
     pub fn validate_format(&self, format: PixelFormat) -> Result<()> {
         match format {

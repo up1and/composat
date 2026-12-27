@@ -50,7 +50,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Float32,
+        format: PixelFormat::Float32.into(),
         threads: 2,
         ..Default::default()
     };
@@ -85,7 +85,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
             &RenderOptions {
                 layout: TiffLayout::Stripped { rows_per_strip: 16 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Float32,
+                format: PixelFormat::Float32.into(),
                 threads: 2,
                 ..Default::default()
             },
@@ -113,7 +113,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
                     tile_height: 32,
                 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Gray8 { nodata: 0 },
+                format: PixelFormat::Gray8 { nodata: 0 }.into(),
                 threads: 2,
                 ..Default::default()
             },
@@ -132,7 +132,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
                 "dust",
                 &bad_out,
                 &RenderOptions {
-                    format: fmt,
+                    format: fmt.into(),
                     ..Default::default()
                 },
             )
@@ -203,7 +203,7 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         resample_method: composat::ResampleMethod::Bilinear,
         threads: 2,
         ..Default::default()
@@ -298,7 +298,7 @@ fn test_scene_render_cog_and_reject_stripped() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         threads: 2,
         ..Default::default()
     };
@@ -318,4 +318,76 @@ fn test_scene_render_cog_and_reject_stripped() {
     assert_eq!(reg_rep.overview_count, 0);
     assert_valid_cog_structure(&cog_out, &[(72, 56), (36, 28), (18, 14)], false, true);
     assert_eq!(decode_u8_tiff(&cog_out), decode_u8_tiff(&regular_out));
+}
+
+#[test]
+fn test_scene_render_pixel_format_auto() {
+    use composat::{OutputFormat, PixelFormatMode};
+
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let w = 32u16;
+    let h = 32u16;
+    let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
+    pixels[0] = 65534; // Space Mask
+    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
+    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
+
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let default_opts = RenderOptions::default();
+
+    // Uncolored single-band -> Gray8 for GeoTIFF, PNG, and NetCDF.
+    let tif_r = scene.render("B13", out_dir.join("b13.tif"), &default_opts).unwrap();
+    assert_eq!(tif_r.pixel_format, PixelFormat::Gray8 { nodata: 0 });
+    assert_eq!(decode_u8_tiff(&tif_r.output_path).len(), (w as usize) * (h as usize));
+
+    let nodata_r = scene
+        .render(
+            "B13",
+            out_dir.join("b13_nd7.tif"),
+            &RenderOptions {
+                format: PixelFormatMode::Auto { nodata: 7 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(nodata_r.pixel_format, PixelFormat::Gray8 { nodata: 7 });
+    assert_eq!(decode_u8_tiff(&nodata_r.output_path)[0], 7);
+
+    let png_r = scene.render("B13", out_dir.join("b13.png"), &default_opts).unwrap();
+    assert_eq!(png_r.output_format, OutputFormat::Png);
+    assert_eq!(png_r.pixel_format, PixelFormat::Gray8 { nodata: 0 });
+
+    let nc_r = scene.render("B13", out_dir.join("b13.nc"), &default_opts).unwrap();
+    assert_eq!(nc_r.output_format, OutputFormat::NetCdf);
+    assert_eq!(nc_r.pixel_format, PixelFormat::Gray8 { nodata: 0 });
+
+    // Single-band with colormap enhancement -> Rgba8.
+    let col_r = scene
+        .render(
+            "B13",
+            out_dir.join("b13_color.tif"),
+            &RenderOptions {
+                enhancement: Some("ir_clouds_spectral".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(col_r.pixel_format, PixelFormat::Rgba8);
+    assert_eq!(decode_u8_tiff(&col_r.output_path).len(), (w as usize) * (h as usize) * 4);
+
+    // Single-band to WebP falls back from Gray8 to Rgba8.
+    let webp_r = scene.render("B13", out_dir.join("b13.webp"), &default_opts).unwrap();
+    assert_eq!(webp_r.output_format, OutputFormat::Webp);
+    assert_eq!(webp_r.pixel_format, PixelFormat::Rgba8);
+
+    // Multi-band RGB composite -> Rgba8.
+    let dust_r = scene.render("dust", out_dir.join("dust.tif"), &default_opts).unwrap();
+    assert_eq!(dust_r.pixel_format, PixelFormat::Rgba8);
 }

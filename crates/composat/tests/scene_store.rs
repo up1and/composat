@@ -37,7 +37,7 @@ fn test_scene_shared_bandstore_and_explicit_native_streaming() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         threads: 2,
         ..Default::default()
     };
@@ -84,7 +84,7 @@ fn test_scene_shared_bandstore_and_explicit_native_streaming() {
             &RenderOptions {
                 layout: TiffLayout::Stripped { rows_per_strip: 16 },
                 compression: Compression::Deflate,
-                format: PixelFormat::Rgba8,
+                format: PixelFormat::Rgba8.into(),
                 threads: 2,
                 ..Default::default()
             },
@@ -131,7 +131,7 @@ fn test_scene_reuses_bandstore_across_different_target_areas() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         threads: 2,
         ..Default::default()
     };
@@ -188,7 +188,7 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     let stripped_opts = RenderOptions {
         layout: TiffLayout::Stripped { rows_per_strip: 16 },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         threads: 2,
         ..Default::default()
     };
@@ -214,7 +214,7 @@ fn test_scene_reuses_bandstore_across_render_calls() {
             tile_height: 32,
         },
         compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
+        format: PixelFormat::Rgba8.into(),
         threads: 2,
         ..Default::default()
     };
@@ -324,7 +324,7 @@ fn test_auto_store_mode_forwards_cache_dir_and_lru_budget() {
             tile_width: 16,
             tile_height: 16,
         },
-        format: PixelFormat::Gray8 { nodata: 0 },
+        format: PixelFormat::Gray8 { nodata: 0 }.into(),
         ..RenderOptions::default()
     };
 

@@ -43,13 +43,13 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c B13 --format float32 --proj EPSG:4326 --bbox 100,15,145,48 --resolution 2000 -o output/b13.nc
 ```
 
-Key flags: `--output-format <geotiff|png|webp|netcdf>`, `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--streaming`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--cache-dir`, `--recipe`, `--threads`.
+Key flags: `--output-format <geotiff|png|webp|netcdf>`, `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <auto|rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--streaming`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--cache-dir`, `--recipe`, `--threads`.
 
 ---
 
 ## Rust Library (`composat`)
 
-The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `OutputFormat`, `PixelFormat`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
+The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `OutputFormat`, `PixelFormat`, `PixelFormatMode`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
 
 ```rust
 use composat::{AreaDefinition, RayleighMode, RenderOptions, Scene};
@@ -122,7 +122,7 @@ report = scene.render(
     tile_size=512,
     stripped_rows=None,        # set to write stripped layout instead of tiled
     compression="deflate",     # deflate | zstd | lzw | none (NetCDF: deflate | none)
-    format="rgba8",            # rgba8 | rgb8 | gray8 | float32
+    format="auto",             # auto | rgba8 | rgb8 | gray8 | float32
     nodata=0,
     bigtiff="auto",            # auto | always | never
     resample="bilinear",       # bilinear | nearest
@@ -136,5 +136,5 @@ print(report.to_dict())
 
 - `Scene` properties: `.sensor`, `.platform`, `.available_bands`, `.composites`, `.enhancements`
 - `Scene` methods: `.clear_cache()`, `.store_stats() -> StoreStats`
-- `RenderReport` / `StoreStats`: expose `output_format`, timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
+- `RenderReport` / `StoreStats`: expose `output_format`, `pixel_format`, timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
 - Errors raise `composat.ComposatError` (subclass of `RuntimeError`).
