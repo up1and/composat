@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hdf5_pure::{Error as H5Error, File as H5File, FormatError as H5FormatError};
+use hdf5_reader::Hdf5File as H5File;
 
 use crate::band::{BandKey, BandMeta, ByteOrder, PhysicalQuantity, SensorKind};
 use crate::error::{ComposatError, Result};
@@ -11,9 +11,9 @@ use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::fci::calibration::FciCalibParams;
 use crate::reader::fci::source::FciBandSource;
 use crate::reader::hdf5_util::{
-    attr_f64, attr_i64, attr_i64_pair, attr_str, chunk_shape_2d, h5_err,
+    attr_f64, attr_i64, attr_i64_pair, attr_string, chunk_shape_2d, h5_err, is_h5_not_found,
     nominal_resolution_from_step_m, open_hdf5_streaming, parse_cf_geos_projection,
-    parse_u16_encoding, read_valid_scalar_f64,
+    parse_u16_encoding, read_dataset_f64, read_valid_scalar_f64,
 };
 use crate::reader::time::parse_ymd_hms_to_mjd;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
@@ -195,7 +195,7 @@ fn nominal_wavelength_um(ch_name: &str) -> Option<f64> {
 
 fn read_pos_row(file: &H5File, path: &Path, ds_path: &str) -> Result<usize> {
     let ds = file.dataset(ds_path).map_err(|e| h5_err(path, e))?;
-    let vals = ds.read_f64().map_err(|e| h5_err(path, e))?;
+    let vals = read_dataset_f64(&ds, path)?;
     let v = *vals
         .first()
         .ok_or_else(|| h5_err(path, format!("dataset '{ds_path}' is empty")))?;
@@ -258,22 +258,28 @@ impl FciDataset {
 
         for path in paths {
             let file = open_hdf5_streaming(path)?;
-            let root_attrs = file.root().attrs().map_err(|e| h5_err(path, e))?;
+            let root_attrs = file
+                .root_group()
+                .map_err(|e| h5_err(path, e))?
+                .attributes()
+                .map_err(|e| h5_err(path, e))?;
 
             if platform.is_none() {
-                platform = Some(map_platform_name(attr_str(&root_attrs, "platform")));
+                platform = Some(map_platform_name(
+                    attr_string(&root_attrs, "platform").as_deref(),
+                ));
             }
             if product_id.is_none() {
                 product_id = Some(
-                    attr_str(&root_attrs, "product_id")
-                        .unwrap_or("FCI-1C-RRAD")
+                    attr_string(&root_attrs, "product_id")
+                        .unwrap_or_else(|| "FCI-1C-RRAD".to_string())
                         .trim()
                         .to_string(),
                 );
             }
 
             if let Ok(time_ds) = file.dataset("time") {
-                if let Ok(vals) = time_ds.read_f64() {
+                if let Ok(vals) = read_dataset_f64(&time_ds, path) {
                     for &t in &vals {
                         if t.is_finite() && (0.0..1e30).contains(&t) {
                             min_time_sec = min_time_sec.min(t);
@@ -282,25 +288,27 @@ impl FciDataset {
                     }
                 }
             }
-            if let Some(mjd) =
-                attr_str(&root_attrs, "time_coverage_start").and_then(parse_ymd_hms_to_mjd)
+            if let Some(mjd) = attr_string(&root_attrs, "time_coverage_start")
+                .as_deref()
+                .and_then(parse_ymd_hms_to_mjd)
             {
                 min_fallback_mjd = min_fallback_mjd.min(mjd);
             }
-            if let Some(mjd) =
-                attr_str(&root_attrs, "time_coverage_end").and_then(parse_ymd_hms_to_mjd)
+            if let Some(mjd) = attr_string(&root_attrs, "time_coverage_end")
+                .as_deref()
+                .and_then(parse_ymd_hms_to_mjd)
             {
                 max_fallback_mjd = max_fallback_mjd.max(mjd);
             }
 
             if let Ok(esd_ds) = file.dataset("state/celestial/earth_sun_distance") {
-                if let Ok(attrs) = esd_ds.attrs() {
-                    if attr_str(&attrs, "units").is_some_and(|u| u.to_ascii_lowercase().contains("km"))
-                    {
-                        esd_is_km = true;
-                    }
+                let attrs = esd_ds.attributes();
+                if attr_string(&attrs, "units")
+                    .is_some_and(|u| u.to_ascii_lowercase().contains("km"))
+                {
+                    esd_is_km = true;
                 }
-                if let Ok(vals) = esd_ds.read_f64() {
+                if let Ok(vals) = read_dataset_f64(&esd_ds, path) {
                     for &v in &vals {
                         if v.is_finite() && v > 0.0 && v < 1e30 {
                             esd_sum += v;
@@ -315,17 +323,17 @@ impl FciDataset {
                 parse_cf_geos_projection(&file, path, "data/mtg_geos_projection", SweepAxis::Y)?;
 
             let data_grp = file.group("data").map_err(|e| h5_err(path, e))?;
-            let ch_names = data_grp.groups().map_err(|e| h5_err(path, e))?;
+            let (ch_names, _) = data_grp.member_names().map_err(|e| h5_err(path, e))?;
 
             for ch_name in ch_names {
                 let rad_path = format!("data/{ch_name}/measured/effective_radiance");
                 let rad_ds = match file.dataset(&rad_path) {
                     Ok(ds) => ds,
-                    Err(H5Error::Format(H5FormatError::PathNotFound(_))) => continue,
+                    Err(e) if is_h5_not_found(&e) => continue,
                     Err(e) => return Err(h5_err(path, e)),
                 };
 
-                let shape = rad_ds.shape().map_err(|e| h5_err(path, e))?;
+                let shape = rad_ds.shape();
                 if shape.len() != 2 {
                     return Err(h5_err(
                         path,
@@ -353,12 +361,12 @@ impl FciDataset {
                 let row_start_0 = start_row_1 - 1;
                 let row_end_0 = end_row_1;
 
-                let chunk_shape = chunk_shape_2d(&rad_ds, path)?;
+                let chunk_shape = chunk_shape_2d(&rad_ds);
 
                 let x_ds = file
                     .dataset(&format!("data/{ch_name}/measured/x"))
                     .map_err(|e| h5_err(path, e))?;
-                let x_attrs = x_ds.attrs().map_err(|e| h5_err(path, e))?;
+                let x_attrs = x_ds.attributes();
                 let x_scale = attr_f64(&x_attrs, "scale_factor")
                     .ok_or_else(|| h5_err(path, format!("missing x scale_factor for {ch_name}")))?;
                 let x_off = attr_f64(&x_attrs, "add_offset").unwrap_or(0.0);
@@ -377,7 +385,7 @@ impl FciDataset {
                 let y_ds = file
                     .dataset(&format!("data/{ch_name}/measured/y"))
                     .map_err(|e| h5_err(path, e))?;
-                let y_attrs = y_ds.attrs().map_err(|e| h5_err(path, e))?;
+                let y_attrs = y_ds.attributes();
                 let y_scale = attr_f64(&y_attrs, "scale_factor")
                     .ok_or_else(|| h5_err(path, format!("missing y scale_factor for {ch_name}")))?;
                 let y_off = attr_f64(&y_attrs, "add_offset").unwrap_or(0.0);
@@ -421,10 +429,10 @@ impl FciDataset {
                     (false, 1.0 * y_scale + y_off, -y_scale)
                 };
 
-                let rad_dt = rad_ds.datatype().map_err(|e| h5_err(path, e))?;
-                let rad_attrs = rad_ds.attrs().map_err(|e| h5_err(path, e))?;
+                let rad_dt = rad_ds.dtype();
+                let rad_attrs = rad_ds.attributes();
                 let (byte_order, signed_raw) =
-                    parse_u16_encoding(path, &rad_dt, &rad_attrs, &rad_path)?;
+                    parse_u16_encoding(path, rad_dt, &rad_attrs, &rad_path)?;
 
                 let scale_factor = attr_f64(&rad_attrs, "scale_factor").unwrap_or(1.0);
                 let add_offset = attr_f64(&rad_attrs, "add_offset").unwrap_or(0.0);

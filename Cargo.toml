@@ -17,7 +17,8 @@ clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 crossbeam-channel = "0.5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-hdf5-pure = "0.48"
+hdf5-reader = { version = "0.13", default-features = false }
+hdf5-writer = "0.13"
 image-webp = "0.2"
 mzstd = "0.2"
 png = "0.18"

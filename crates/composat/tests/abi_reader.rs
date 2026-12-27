@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hdf5_pure::{AttrValue, DeflateLevel, FileBuilder};
+use hdf5_writer::{
+    AttributeBuilder, DatasetBuilder, FilterDescription, Hdf5Builder, WriteOptions, FILTER_DEFLATE,
+};
 use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::geo::SweepAxis;
 use composat::reader::abi::AbiDataset;
@@ -29,74 +31,88 @@ fn build_synthetic_abi_file(
     step_rad: f64,
     is_vnir: bool,
 ) {
-    let mut fb = FileBuilder::new();
-    fb.set_attr("platform_ID", AttrValue::String("G19".to_string()));
-    fb.set_attr("scene_id", AttrValue::String("Full Disk".to_string()));
-
-    fb.create_dataset("band_id")
-        .with_i32_data(&[band_id])
-        .with_shape(&[1]);
-    fb.create_dataset("band_wavelength")
-        .with_f64_data(&[wavelength_um])
-        .with_shape(&[1]);
-    // 2026-04-10T04:05:00Z = 829065900 seconds since 2000-01-01T12:00:00Z (J2000 noon)
-    fb.create_dataset("t").with_f64_data(&[829_065_900.0]);
+    let mut fb = Hdf5Builder::new()
+        .attribute(AttributeBuilder::fixed_string("platform_ID", "G19"))
+        .attribute(AttributeBuilder::fixed_string("scene_id", "Full Disk"))
+        .dataset(DatasetBuilder::typed_data("band_id", vec![1], &[band_id]).unwrap())
+        .dataset(
+            DatasetBuilder::typed_data("band_wavelength", vec![1], &[wavelength_um]).unwrap(),
+        )
+        // 2026-04-10T04:05:00Z = 829065900 seconds since 2000-01-01T12:00:00Z (J2000 noon)
+        .dataset(DatasetBuilder::typed_data("t", vec![1], &[829_065_900.0_f64]).unwrap());
 
     let x_raw: Vec<i16> = (0..width).map(|i| i as i16).collect();
     let y_raw: Vec<i16> = (0..height).map(|i| i as i16).collect();
     let x_offset = -0.5 * ((width - 1) as f64) * step_rad;
     let y_offset = 0.5 * ((height - 1) as f64) * step_rad;
 
-    fb.create_dataset("x")
-        .with_i16_data(&x_raw)
-        .with_shape(&[width as u64])
-        .set_attr("scale_factor", AttrValue::F64(step_rad))
-        .set_attr("add_offset", AttrValue::F64(x_offset))
-        .set_attr("units", AttrValue::String("rad".to_string()));
-
-    fb.create_dataset("y")
-        .with_i16_data(&y_raw)
-        .with_shape(&[height as u64])
-        .set_attr("scale_factor", AttrValue::F64(-step_rad))
-        .set_attr("add_offset", AttrValue::F64(y_offset))
-        .set_attr("units", AttrValue::String("rad".to_string()));
-
-    fb.create_dataset("goes_imager_projection")
-        .with_i32_data(&[0])
-        .set_attr(
-            "longitude_of_projection_origin",
-            AttrValue::F64(-75.0),
+    fb = fb
+        .dataset(
+            DatasetBuilder::typed_data("x", vec![width as u64], &x_raw)
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("scale_factor", step_rad).unwrap())
+                .attribute(AttributeBuilder::scalar("add_offset", x_offset).unwrap())
+                .attribute(AttributeBuilder::fixed_string("units", "rad")),
         )
-        .set_attr("perspective_point_height", AttrValue::F64(35_786_023.0))
-        .set_attr("semi_major_axis", AttrValue::F64(6_378_137.0))
-        .set_attr("semi_minor_axis", AttrValue::F64(6_356_752.31414))
-        .set_attr("sweep_angle_axis", AttrValue::String("x".to_string()));
-
-    fb.create_dataset("Rad")
-        .with_i16_data(rad_data)
-        .with_shape(&[height as u64, width as u64])
-        .with_chunks(&[chunk_h as u64, chunk_w as u64])
-        .with_deflate(DeflateLevel::One)
-        .set_attr("scale_factor", AttrValue::F64(scale_factor))
-        .set_attr("add_offset", AttrValue::F64(add_offset))
-        .set_attr("_FillValue", AttrValue::I64(fill_value))
-        .set_attr(
-            "valid_range",
-            AttrValue::I64Array(vec![valid_range[0], valid_range[1]]),
+        .dataset(
+            DatasetBuilder::typed_data("y", vec![height as u64], &y_raw)
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("scale_factor", -step_rad).unwrap())
+                .attribute(AttributeBuilder::scalar("add_offset", y_offset).unwrap())
+                .attribute(AttributeBuilder::fixed_string("units", "rad")),
         )
-        .set_attr("_Unsigned", AttrValue::String("true".to_string()))
-        .set_attr("units", AttrValue::String(units.to_string()));
+        .dataset(
+            DatasetBuilder::typed_data("goes_imager_projection", vec![1], &[0_i32])
+                .unwrap()
+                .attribute(
+                    AttributeBuilder::scalar("longitude_of_projection_origin", -75.0_f64).unwrap(),
+                )
+                .attribute(
+                    AttributeBuilder::scalar("perspective_point_height", 35_786_023.0_f64)
+                        .unwrap(),
+                )
+                .attribute(AttributeBuilder::scalar("semi_major_axis", 6_378_137.0_f64).unwrap())
+                .attribute(
+                    AttributeBuilder::scalar("semi_minor_axis", 6_356_752.31414_f64).unwrap(),
+                )
+                .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", "x")),
+        )
+        .dataset(
+            DatasetBuilder::typed_data("Rad", vec![height as u64, width as u64], rad_data)
+                .unwrap()
+                .chunked(vec![chunk_h as u64, chunk_w as u64])
+                .filter(FilterDescription {
+                    id: FILTER_DEFLATE,
+                    name: None,
+                    client_data: vec![1],
+                })
+                .attribute(AttributeBuilder::scalar("scale_factor", scale_factor).unwrap())
+                .attribute(AttributeBuilder::scalar("add_offset", add_offset).unwrap())
+                .attribute(AttributeBuilder::scalar("_FillValue", fill_value).unwrap())
+                .attribute(
+                    AttributeBuilder::vector("valid_range", &[valid_range[0], valid_range[1]])
+                        .unwrap(),
+                )
+                .attribute(AttributeBuilder::fixed_string("_Unsigned", "true"))
+                .attribute(AttributeBuilder::fixed_string("units", units)),
+        );
 
     if is_vnir {
-        fb.create_dataset("kappa0").with_f64_data(&[0.002]);
+        fb = fb.dataset(DatasetBuilder::typed_data("kappa0", vec![1], &[0.002_f64]).unwrap());
     } else {
-        fb.create_dataset("planck_fk1").with_f64_data(&[10_803.3]);
-        fb.create_dataset("planck_fk2").with_f64_data(&[1_392.74]);
-        fb.create_dataset("planck_bc1").with_f64_data(&[0.0755]);
-        fb.create_dataset("planck_bc2").with_f64_data(&[0.99975]);
+        fb = fb
+            .dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
+            .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
+            .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[0.0755_f64]).unwrap())
+            .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.99975_f64]).unwrap());
     }
 
-    fb.write(path).expect("write synthetic ABI HDF5 file");
+    let bytes = fb
+        .into_plan()
+        .expect("plan synthetic ABI HDF5 file")
+        .encode(WriteOptions::default())
+        .expect("encode synthetic ABI HDF5 file");
+    std::fs::write(path, bytes).expect("write synthetic ABI HDF5 file");
 }
 
 #[test]

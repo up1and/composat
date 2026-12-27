@@ -9,7 +9,7 @@ bzip2.workspace = true
 crc32fast.workspace = true
 crossbeam-channel.workspace = true
 flate2.workspace = true
-hdf5-pure.workspace = true
+hdf5-reader.workspace = true
 image-webp.workspace = true
 mzstd.workspace = true
 png.workspace = true
@@ -26,3 +26,4 @@ tracing.workspace = true
 weezl.workspace = true
 
 [dev-dependencies]
+hdf5-writer.workspace = true

@@ -10,9 +10,9 @@ use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::source::AbiBandSource;
 use crate::reader::hdf5_util::{
-    attr_f64, attr_i64, attr_i64_pair, attr_str, chunk_shape_2d, h5_err,
+    attr_f64, attr_i64, attr_i64_pair, attr_string, chunk_shape_2d, h5_err,
     nominal_resolution_from_step_m, open_hdf5_streaming, parse_cf_geos_projection,
-    parse_u16_encoding, read_scalar_f64,
+    parse_u16_encoding, read_dataset_f64, read_dataset_i32, read_scalar_f64,
 };
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 use crate::store::BandStoreContext;
@@ -40,15 +40,15 @@ pub fn is_abi_dir(dir: &Path) -> bool {
     entries.filter_map(|e| e.ok()).any(|e| is_abi_file(&e.path()))
 }
 
-fn read_required_scalar_f64(file: &hdf5_pure::File, path: &Path, name: &str) -> Result<f64> {
+fn read_required_scalar_f64(file: &hdf5_reader::Hdf5File, path: &Path, name: &str) -> Result<f64> {
     read_scalar_f64(file, path, name)?.ok_or_else(|| {
         h5_err(path, format!("missing required scalar dataset '{name}'"))
     })
 }
 
-fn read_band_number(file: &hdf5_pure::File, path: &Path) -> Result<u8> {
+fn read_band_number(file: &hdf5_reader::Hdf5File, path: &Path) -> Result<u8> {
     let ds = file.dataset("band_id").map_err(|e| h5_err(path, e))?;
-    let vals = ds.read_i32().map_err(|e| h5_err(path, e))?;
+    let vals = read_dataset_i32(&ds, path)?;
     let num = *vals
         .first()
         .ok_or_else(|| h5_err(path, "band_id dataset is empty"))?;
@@ -90,10 +90,14 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     let path = path.as_ref();
     let file = open_hdf5_streaming(path)?;
 
-    let root_attrs = file.root().attrs().map_err(|e| h5_err(path, e))?;
-    let platform = map_platform_name(attr_str(&root_attrs, "platform_ID"));
-    let scene_id = attr_str(&root_attrs, "scene_id")
-        .unwrap_or("Unknown")
+    let root_attrs = file
+        .root_group()
+        .map_err(|e| h5_err(path, e))?
+        .attributes()
+        .map_err(|e| h5_err(path, e))?;
+    let platform = map_platform_name(attr_string(&root_attrs, "platform_ID").as_deref());
+    let scene_id = attr_string(&root_attrs, "scene_id")
+        .unwrap_or_else(|| "Unknown".to_string())
         .trim()
         .to_string();
 
@@ -108,7 +112,7 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
 
     // Raster shape, raw integer layout, chunk geometry, and calibration attributes from `Rad`.
     let rad_ds = file.dataset("Rad").map_err(|e| h5_err(path, e))?;
-    let rad_shape = rad_ds.shape().map_err(|e| h5_err(path, e))?;
+    let rad_shape = rad_ds.shape();
     if rad_shape.len() != 2 {
         return Err(h5_err(
             path,
@@ -124,25 +128,25 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
         ));
     }
 
-    let rad_dt = rad_ds.datatype().map_err(|e| h5_err(path, e))?;
-    let chunk_shape = chunk_shape_2d(&rad_ds, path)?;
-    let rad_attrs = rad_ds.attrs().map_err(|e| h5_err(path, e))?;
-    let (byte_order, signed_raw) = parse_u16_encoding(path, &rad_dt, &rad_attrs, "Rad")?;
+    let rad_dt = rad_ds.dtype();
+    let chunk_shape = chunk_shape_2d(&rad_ds);
+    let rad_attrs = rad_ds.attributes();
+    let (byte_order, signed_raw) = parse_u16_encoding(path, rad_dt, &rad_attrs, "Rad")?;
 
     let scale_factor = attr_f64(&rad_attrs, "scale_factor").unwrap_or(1.0);
     let add_offset = attr_f64(&rad_attrs, "add_offset").unwrap_or(0.0);
     let fill_value = attr_i64(&rad_attrs, "_FillValue");
     let valid_range = attr_i64_pair(&rad_attrs, "valid_range");
-    let units = attr_str(&rad_attrs, "units").unwrap_or("");
+    let units = attr_string(&rad_attrs, "units").unwrap_or_default();
     let rad_is_wavenumber = units.contains("cm-1");
 
     // Fixed-grid scan-angle coordinates `x` and `y`.
     let x_ds = file.dataset("x").map_err(|e| h5_err(path, e))?;
-    let x_attrs = x_ds.attrs().map_err(|e| h5_err(path, e))?;
+    let x_attrs = x_ds.attributes();
     let x_scale_attr = attr_f64(&x_attrs, "scale_factor");
     let x_scale = x_scale_attr.unwrap_or(1.0);
     let x_offset = attr_f64(&x_attrs, "add_offset").unwrap_or(0.0);
-    let x_raw = x_ds.read_f64().map_err(|e| h5_err(path, e))?;
+    let x_raw = read_dataset_f64(&x_ds, path)?;
     if x_raw.len() != width {
         return Err(h5_err(
             path,
@@ -153,11 +157,11 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     let x_last_rad = x_raw[width - 1] * x_scale + x_offset;
 
     let y_ds = file.dataset("y").map_err(|e| h5_err(path, e))?;
-    let y_attrs = y_ds.attrs().map_err(|e| h5_err(path, e))?;
+    let y_attrs = y_ds.attributes();
     let y_scale_attr = attr_f64(&y_attrs, "scale_factor");
     let y_scale = y_scale_attr.unwrap_or(1.0);
     let y_offset = attr_f64(&y_attrs, "add_offset").unwrap_or(0.0);
-    let y_raw = y_ds.read_f64().map_err(|e| h5_err(path, e))?;
+    let y_raw = read_dataset_f64(&y_ds, path)?;
     if y_raw.len() != height {
         return Err(h5_err(
             path,

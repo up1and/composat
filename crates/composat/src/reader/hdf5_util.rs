@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::path::Path;
 
-use hdf5_pure::{
-    AttrValue, ChunkCacheConfig, Dataset as H5Dataset, Datatype, DatatypeByteOrder,
-    Error as H5Error, File as H5File, FileAccessProperties, FormatError as H5FormatError, Layout,
-    MetadataCacheConfig,
+use hdf5_reader::error::Error as H5Error;
+use hdf5_reader::{
+    Attribute as H5Attribute, ByteOrder as H5ByteOrder, Dataset as H5Dataset, Datatype, H5Type,
+    Hdf5File as H5File, OpenOptions as H5OpenOptions, SliceInfo, SliceInfoElem,
 };
 
 use crate::band::ByteOrder;
@@ -12,25 +11,19 @@ use crate::error::{ComposatError, Result};
 use crate::geo::SweepAxis;
 use crate::store::{AtomicStoreStats, BlockCacheKey, SharedBlockCache};
 
-/// Default metadata budget per open HDF5 file handle (2 MiB, sufficient for single-band NetCDF-4 files).
-pub(crate) const DEFAULT_HDF5_METADATA_CACHE_BYTES: usize = 2 * 1024 * 1024;
-
 /// Sentinel magnitude above which NetCDF-4 floating-point values are treated as fill values
 /// (e.g. `NC_FILL_FLOAT = 9.96920997e+36`).
 const NC_FLOAT_FILL_THRESHOLD: f64 = 1e30;
 
-/// Open an HDF5/NetCDF-4 file in streaming mode with `hdf5-pure`'s raw chunk cache disabled
-/// so decoded `u16` chunks live exclusively in `composat`'s global `SharedBlockCache`.
+/// Open an HDF5/NetCDF-4 file in range-backed mode with `hdf5-reader`'s internal chunk cache
+/// disabled (which also disables its 32 MiB hot-dataset copy) so decoded `u16` chunks live
+/// exclusively in `composat`'s global `SharedBlockCache` while per-dataset B-tree index LRU caches
+/// remain active.
 pub(crate) fn open_hdf5_streaming(path: &Path) -> Result<H5File> {
-    let props = FileAccessProperties::new()
-        .with_metadata_cache(MetadataCacheConfig::new(DEFAULT_HDF5_METADATA_CACHE_BYTES))
-        .with_chunk_cache(
-            ChunkCacheConfig::new()
-                .with_max_bytes(0)
-                .with_max_slots(0)
-                .with_index_cache(true),
-        );
-    H5File::open_streaming_with_options(path, props).map_err(|e| h5_err(path, e))
+    let opts = H5OpenOptions::default()
+        .with_chunk_cache_bytes(0)
+        .with_chunk_cache_slots(0);
+    H5File::open_with_options(path, opts).map_err(|e| h5_err(path, e))
 }
 
 #[inline]
@@ -41,41 +34,332 @@ pub(crate) fn h5_err(path: &Path, err: impl std::fmt::Display) -> ComposatError 
     }
 }
 
-pub(crate) fn attr_f64(attrs: &HashMap<String, AttrValue>, key: &str) -> Option<f64> {
-    let v = attrs.get(key)?;
-    v.as_f64()
-        .or_else(|| v.as_i64().map(|x| x as f64))
-        .or_else(|| v.as_u64().map(|x| x as f64))
-}
-
-pub(crate) fn attr_i64(attrs: &HashMap<String, AttrValue>, key: &str) -> Option<i64> {
-    let v = attrs.get(key)?;
-    v.as_i64()
-        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
-}
-
-pub(crate) fn attr_i64_pair(attrs: &HashMap<String, AttrValue>, key: &str) -> Option<(i64, i64)> {
-    let v = attrs.get(key)?;
-    let vals = v.to_i64s()?;
-    if vals.len() == 2 {
-        Some((vals[0], vals[1]))
-    } else {
-        None
+/// Return `true` when `err` represents a missing HDF5 dataset, group, or attribute,
+/// recursively unwrapping `Error::Context` wrappers added by `hdf5-reader`.
+pub(crate) fn is_h5_not_found(err: &H5Error) -> bool {
+    match err {
+        H5Error::DatasetNotFound(_) | H5Error::GroupNotFound(_) | H5Error::AttributeNotFound(_) => {
+            true
+        }
+        H5Error::Context { source, .. } => is_h5_not_found(source),
+        _ => false,
     }
 }
 
-pub(crate) fn attr_str<'a>(attrs: &'a HashMap<String, AttrValue>, key: &str) -> Option<&'a str> {
-    attrs.get(key)?.as_str()
+#[inline]
+fn find_attr<'a>(attrs: &'a [H5Attribute], key: &str) -> Option<&'a H5Attribute> {
+    attrs.iter().find(|a| a.name == key)
+}
+
+pub(crate) fn attr_f64(attrs: &[H5Attribute], key: &str) -> Option<f64> {
+    let attr = find_attr(attrs, key)?;
+    match &attr.datatype {
+        Datatype::FloatingPoint { size: 4, .. } => attr.read_scalar::<f32>().ok().map(|v| v as f64),
+        Datatype::FloatingPoint { size: 8, .. } => attr.read_scalar::<f64>().ok(),
+        Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i8>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u8>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i16>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u16>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i32>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u32>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i64>().ok().map(|v| v as f64),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u64>().ok().map(|v| v as f64),
+        _ => None,
+    }
+}
+
+pub(crate) fn attr_i64(attrs: &[H5Attribute], key: &str) -> Option<i64> {
+    let attr = find_attr(attrs, key)?;
+    match &attr.datatype {
+        Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i8>().ok().map(i64::from),
+        Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u8>().ok().map(i64::from),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i16>().ok().map(i64::from),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u16>().ok().map(i64::from),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i32>().ok().map(i64::from),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u32>().ok().map(i64::from),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: true,
+            ..
+        } => attr.read_scalar::<i64>().ok(),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: false,
+            ..
+        } => attr.read_scalar::<u64>().ok().and_then(|u| i64::try_from(u).ok()),
+        _ => None,
+    }
+}
+
+pub(crate) fn attr_i64_pair(attrs: &[H5Attribute], key: &str) -> Option<(i64, i64)> {
+    let attr = find_attr(attrs, key)?;
+    macro_rules! read_pair {
+        ($ty:ty, $conv:expr) => {{
+            let vals = attr.read_1d::<$ty>().ok()?;
+            if vals.len() == 2 {
+                Some(($conv(vals[0])?, $conv(vals[1])?))
+            } else {
+                None
+            }
+        }};
+    }
+    match &attr.datatype {
+        Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            ..
+        } => read_pair!(i8, |v: i8| Some(i64::from(v))),
+        Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            ..
+        } => read_pair!(u8, |v: u8| Some(i64::from(v))),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            ..
+        } => read_pair!(i16, |v: i16| Some(i64::from(v))),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            ..
+        } => read_pair!(u16, |v: u16| Some(i64::from(v))),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        } => read_pair!(i32, |v: i32| Some(i64::from(v))),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: false,
+            ..
+        } => read_pair!(u32, |v: u32| Some(i64::from(v))),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: true,
+            ..
+        } => read_pair!(i64, Some),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: false,
+            ..
+        } => read_pair!(u64, |v: u64| i64::try_from(v).ok()),
+        _ => None,
+    }
+}
+
+pub(crate) fn attr_string(attrs: &[H5Attribute], key: &str) -> Option<String> {
+    find_attr(attrs, key)?.read_string().ok()
+}
+
+/// Read a numeric HDF5 dataset and widen every element to `f64`.
+pub(crate) fn read_dataset_f64(ds: &H5Dataset, path: &Path) -> Result<Vec<f64>> {
+    macro_rules! read_as_f64 {
+        ($ty:ty) => {{
+            let arr = ds.read_array::<$ty>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().map(|v| v as f64).collect())
+        }};
+    }
+    match ds.dtype() {
+        Datatype::FloatingPoint { size: 4, .. } => read_as_f64!(f32),
+        Datatype::FloatingPoint { size: 8, .. } => {
+            let arr = ds.read_array::<f64>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().collect())
+        }
+        Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            ..
+        } => read_as_f64!(i8),
+        Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            ..
+        } => read_as_f64!(u8),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            ..
+        } => read_as_f64!(i16),
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            ..
+        } => read_as_f64!(u16),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        } => read_as_f64!(i32),
+        Datatype::FixedPoint {
+            size: 4,
+            signed: false,
+            ..
+        } => read_as_f64!(u32),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: true,
+            ..
+        } => read_as_f64!(i64),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: false,
+            ..
+        } => read_as_f64!(u64),
+        other => Err(h5_err(
+            path,
+            format!("unsupported numeric datatype {other:?} for dataset '{}'", ds.name()),
+        )),
+    }
+}
+
+/// Read an integer HDF5 dataset and convert every element to `i32` (checked for wider types).
+pub(crate) fn read_dataset_i32(ds: &H5Dataset, path: &Path) -> Result<Vec<i32>> {
+    macro_rules! read_checked_i32 {
+        ($ty:ty) => {{
+            let arr = ds.read_array::<$ty>().map_err(|e| h5_err(path, e))?;
+            arr.into_iter()
+                .map(|v| {
+                    i32::try_from(v).map_err(|_| {
+                        h5_err(
+                            path,
+                            format!(
+                                "value {v} in dataset '{}' exceeds i32 range",
+                                ds.name()
+                            ),
+                        )
+                    })
+                })
+                .collect()
+        }};
+    }
+    match ds.dtype() {
+        Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            ..
+        } => {
+            let arr = ds.read_array::<i8>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().map(i32::from).collect())
+        }
+        Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            ..
+        } => {
+            let arr = ds.read_array::<u8>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().map(i32::from).collect())
+        }
+        Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            ..
+        } => {
+            let arr = ds.read_array::<i16>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().map(i32::from).collect())
+        }
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            ..
+        } => {
+            let arr = ds.read_array::<u16>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().map(i32::from).collect())
+        }
+        Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        } => {
+            let arr = ds.read_array::<i32>().map_err(|e| h5_err(path, e))?;
+            Ok(arr.into_iter().collect())
+        }
+        Datatype::FixedPoint {
+            size: 4,
+            signed: false,
+            ..
+        } => read_checked_i32!(u32),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: true,
+            ..
+        } => read_checked_i32!(i64),
+        Datatype::FixedPoint {
+            size: 8,
+            signed: false,
+            ..
+        } => read_checked_i32!(u64),
+        other => Err(h5_err(
+            path,
+            format!("unsupported integer datatype {other:?} for dataset '{}'", ds.name()),
+        )),
+    }
 }
 
 /// Read an optional scalar dataset widened to `f64`, returning `Ok(None)` if missing or empty.
 pub(crate) fn read_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<Option<f64>> {
     match file.dataset(name) {
         Ok(ds) => {
-            let vals = ds.read_f64().map_err(|e| h5_err(path, e))?;
+            let vals = read_dataset_f64(&ds, path)?;
             Ok(vals.first().copied())
         }
-        Err(H5Error::Format(H5FormatError::PathNotFound(_))) => Ok(None),
+        Err(e) if is_h5_not_found(&e) => Ok(None),
         Err(e) => Err(h5_err(path, e)),
     }
 }
@@ -85,22 +369,21 @@ pub(crate) fn read_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<
 pub(crate) fn read_valid_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<Option<f64>> {
     let ds = match file.dataset(name) {
         Ok(ds) => ds,
-        Err(H5Error::Format(H5FormatError::PathNotFound(_))) => return Ok(None),
+        Err(e) if is_h5_not_found(&e) => return Ok(None),
         Err(e) => return Err(h5_err(path, e)),
     };
-    let vals = ds.read_f64().map_err(|e| h5_err(path, e))?;
+    let vals = read_dataset_f64(&ds, path)?;
     let Some(&val) = vals.first() else {
         return Ok(None);
     };
     if !val.is_finite() || val.abs() >= NC_FLOAT_FILL_THRESHOLD {
         return Ok(None);
     }
-    if let Ok(attrs) = ds.attrs() {
-        if let Some(fill) = attr_f64(&attrs, "_FillValue") {
-            if fill.is_finite() && (val == fill || (fill != 0.0 && ((val - fill) / fill).abs() < 1e-6))
-            {
-                return Ok(None);
-            }
+    let attrs = ds.attributes();
+    if let Some(fill) = attr_f64(&attrs, "_FillValue") {
+        if fill.is_finite() && (val == fill || (fill != 0.0 && ((val - fill) / fill).abs() < 1e-6))
+        {
+            return Ok(None);
         }
     }
     Ok(Some(val))
@@ -124,7 +407,7 @@ pub(crate) fn parse_cf_geos_projection(
     default_sweep: SweepAxis,
 ) -> Result<Hdf5GeosProjAttrs> {
     let proj_ds = file.dataset(dataset_path).map_err(|e| h5_err(path, e))?;
-    let proj_attrs = proj_ds.attrs().map_err(|e| h5_err(path, e))?;
+    let proj_attrs = proj_ds.attributes();
     let sub_lon_deg = attr_f64(&proj_attrs, "longitude_of_projection_origin")
         .ok_or_else(|| h5_err(path, "missing longitude_of_projection_origin"))?;
     let h_m = attr_f64(&proj_attrs, "perspective_point_height")
@@ -133,7 +416,7 @@ pub(crate) fn parse_cf_geos_projection(
         .ok_or_else(|| h5_err(path, "missing semi_major_axis"))?;
     let b_m = attr_f64(&proj_attrs, "semi_minor_axis")
         .ok_or_else(|| h5_err(path, "missing semi_minor_axis"))?;
-    let sweep = match attr_str(&proj_attrs, "sweep_angle_axis")
+    let sweep = match attr_string(&proj_attrs, "sweep_angle_axis")
         .and_then(|s| s.trim().chars().next())
     {
         Some(c) => SweepAxis::from_char(c).ok_or_else(|| {
@@ -168,18 +451,18 @@ pub(crate) fn nominal_resolution_from_step_m(step_m: f64) -> u32 {
 }
 
 /// Extract positive 2D `(chunk_h, chunk_w)` from an HDF5 dataset's chunked layout, if present.
-pub(crate) fn chunk_shape_2d(dataset: &H5Dataset, path: &Path) -> Result<Option<(usize, usize)>> {
-    match dataset.layout().map_err(|e| h5_err(path, e))? {
-        Layout::Chunked { chunk_shape, .. } if chunk_shape.len() == 2 => {
-            let ch = chunk_shape[0] as usize;
-            let cw = chunk_shape[1] as usize;
+pub(crate) fn chunk_shape_2d(dataset: &H5Dataset) -> Option<(usize, usize)> {
+    match dataset.chunks() {
+        Some(dims) if dims.len() == 2 => {
+            let ch = dims[0] as usize;
+            let cw = dims[1] as usize;
             if ch > 0 && cw > 0 {
-                Ok(Some((ch, cw)))
+                Some((ch, cw))
             } else {
-                Ok(None)
+                None
             }
         }
-        _ => Ok(None),
+        _ => None,
     }
 }
 
@@ -188,23 +471,25 @@ pub(crate) fn chunk_shape_2d(dataset: &H5Dataset, path: &Path) -> Result<Option<
 pub(crate) fn parse_u16_encoding(
     path: &Path,
     dt: &Datatype,
-    attrs: &HashMap<String, AttrValue>,
+    attrs: &[H5Attribute],
     var_name: &str,
 ) -> Result<(ByteOrder, bool)> {
     let (bo, dt_signed) = match dt {
-        Datatype::FixedPoint(fp) => {
-            if fp.size().get() != 2 {
+        Datatype::FixedPoint {
+            size,
+            signed,
+            byte_order,
+        } => {
+            if *size != 2 {
                 return Err(h5_err(
                     path,
-                    format!(
-                        "expected 16-bit integer {var_name} datatype, got {} bytes",
-                        fp.size()
-                    ),
+                    format!("expected 16-bit integer {var_name} datatype, got {size} bytes"),
                 ));
             }
-            let bo = match fp.byte_order() {
-                DatatypeByteOrder::LittleEndian => ByteOrder::LittleEndian,
-                DatatypeByteOrder::BigEndian => ByteOrder::BigEndian,
+            let bo = match *byte_order {
+                H5ByteOrder::LittleEndian => ByteOrder::LittleEndian,
+                H5ByteOrder::BigEndian => ByteOrder::BigEndian,
+                #[allow(unreachable_patterns)]
                 other => {
                     return Err(h5_err(
                         path,
@@ -212,7 +497,7 @@ pub(crate) fn parse_u16_encoding(
                     ));
                 }
             };
-            (bo, fp.layout().signed())
+            (bo, *signed)
         }
         other => {
             return Err(h5_err(
@@ -221,10 +506,106 @@ pub(crate) fn parse_u16_encoding(
             ));
         }
     };
-    let unsigned_attr = attr_str(attrs, "_Unsigned")
+    let unsigned_attr = attr_string(attrs, "_Unsigned")
         .map(|s| s.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     Ok((bo, dt_signed && !unsigned_attr))
+}
+
+/// Zero-unsafe raw 16-bit fixed-point element that accepts both signed (`i16` + `_Unsigned="true"`
+/// in GOES-R ABI) and unsigned (`u16` in MTG FCI) 2-byte HDF5 datasets in either endianness.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct RawU16(u16);
+
+impl H5Type for RawU16 {
+    fn hdf5_type() -> Datatype {
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            byte_order: if cfg!(target_endian = "little") {
+                H5ByteOrder::LittleEndian
+            } else {
+                H5ByteOrder::BigEndian
+            },
+        }
+    }
+
+    fn from_bytes(bytes: &[u8], dtype: &Datatype) -> std::result::Result<Self, H5Error> {
+        match dtype {
+            Datatype::FixedPoint {
+                size: 2,
+                byte_order,
+                ..
+            } => {
+                if bytes.len() < 2 {
+                    return Err(H5Error::InvalidData(format!(
+                        "expected 2 bytes for RawU16, got {}",
+                        bytes.len()
+                    )));
+                }
+                let pair = [bytes[0], bytes[1]];
+                match *byte_order {
+                    H5ByteOrder::LittleEndian => Ok(RawU16(u16::from_le_bytes(pair))),
+                    H5ByteOrder::BigEndian => Ok(RawU16(u16::from_be_bytes(pair))),
+                    #[allow(unreachable_patterns)]
+                    other => Err(H5Error::UnsupportedEncoding(format!(
+                        "unsupported 16-bit integer byte order {other:?}"
+                    ))),
+                }
+            }
+            other => Err(H5Error::TypeMismatch {
+                expected: "16-bit FixedPoint".to_string(),
+                actual: format!("{other:?}"),
+            }),
+        }
+    }
+
+    fn element_size(_dtype: &Datatype) -> usize {
+        2
+    }
+
+    fn decode_vec(
+        raw: &[u8],
+        dtype: &Datatype,
+        count: usize,
+    ) -> Option<std::result::Result<Vec<Self>, H5Error>> {
+        match dtype {
+            Datatype::FixedPoint {
+                size: 2,
+                byte_order,
+                ..
+            } => {
+                let total_bytes = count.checked_mul(2)?;
+                if raw.len() < total_bytes {
+                    return None;
+                }
+                let bytes = &raw[..total_bytes];
+                let values = match *byte_order {
+                    H5ByteOrder::LittleEndian => bytes
+                        .chunks_exact(2)
+                        .map(|c| RawU16(u16::from_le_bytes([c[0], c[1]])))
+                        .collect(),
+                    H5ByteOrder::BigEndian => bytes
+                        .chunks_exact(2)
+                        .map(|c| RawU16(u16::from_be_bytes([c[0], c[1]])))
+                        .collect(),
+                    #[allow(unreachable_patterns)]
+                    other => {
+                        return Some(Err(H5Error::UnsupportedEncoding(format!(
+                            "unsupported 16-bit integer byte order {other:?}"
+                        ))));
+                    }
+                };
+                Some(Ok(values))
+            }
+            _ => None,
+        }
+    }
+
+    fn native_copy_compatible(_dtype: &Datatype) -> bool {
+        false
+    }
 }
 
 /// Read a 2D `[y..y+h, x..x+w]` window from an HDF5 16-bit dataset and decode into native `u16`.
@@ -233,27 +614,51 @@ pub(crate) fn read_h5_u16_region(
     dataset: &H5Dataset,
     path: &Path,
     var_name: &str,
-    byte_order: ByteOrder,
     y: usize,
     x: usize,
     h: usize,
     w: usize,
     dst: &mut [u16],
 ) -> Result<()> {
-    let expected_bytes = h * w * 2;
-    let raw = dataset
-        .read_raw_region(&[y as u64, x as u64], &[h as u64, w as u64])
-        .map_err(|e| h5_err(path, e))?;
-    if raw.len() != expected_bytes {
+    let expected = h * w;
+    if dst.len() != expected {
         return Err(h5_err(
             path,
             format!(
-                "{var_name} read_raw_region({y},{x},{h},{w}) returned {} bytes, expected {expected_bytes}",
-                raw.len()
+                "{var_name} destination length {} does not match requested {h}x{w} ({expected})",
+                dst.len()
             ),
         ));
     }
-    byte_order.decode_u16_slice(&raw, dst);
+    let selection = SliceInfo {
+        selections: vec![
+            SliceInfoElem::Slice {
+                start: y as u64,
+                end: (y + h) as u64,
+                step: 1,
+            },
+            SliceInfoElem::Slice {
+                start: x as u64,
+                end: (x + w) as u64,
+                step: 1,
+            },
+        ],
+    };
+    let arr = dataset
+        .read_slice::<RawU16>(&selection)
+        .map_err(|e| h5_err(path, e))?;
+    if arr.len() != expected {
+        return Err(h5_err(
+            path,
+            format!(
+                "{var_name} read_slice({y},{x},{h},{w}) returned {} elements, expected {expected}",
+                arr.len()
+            ),
+        ));
+    }
+    for (d, s) in dst.iter_mut().zip(arr.iter()) {
+        *d = s.0;
+    }
     Ok(())
 }
 

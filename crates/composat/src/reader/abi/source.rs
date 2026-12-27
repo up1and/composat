@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hdf5_pure::Dataset as H5Dataset;
+use hdf5_reader::Dataset as H5Dataset;
 
-use crate::band::{BandMeta, ByteOrder, CalibMode, CalibrationLut, CalibrationTarget};
+use crate::band::{BandMeta, CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::Result;
 use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::discovery::AbiBandFile;
@@ -14,11 +14,10 @@ use crate::reader::hdf5_util::{
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
 
-/// Streaming GOES-R ABI `BandSource` backed by `hdf5-pure` and `composat`'s global `SharedBlockCache`.
+/// Streaming GOES-R ABI `BandSource` backed by `hdf5-reader` and `composat`'s global `SharedBlockCache`.
 pub struct AbiBandSource {
     meta: BandMeta,
     calib: AbiCalibParams,
-    byte_order: ByteOrder,
     chunk_shape: Option<(usize, usize)>,
     rad_dataset: H5Dataset,
     path: PathBuf,
@@ -35,7 +34,6 @@ impl AbiBandSource {
         Ok(Self {
             meta: entry.meta.clone(),
             calib: entry.calib.clone(),
-            byte_order: entry.byte_order,
             chunk_shape: entry.chunk_shape,
             rad_dataset,
             path: entry.path.clone(),
@@ -54,17 +52,7 @@ impl AbiBandSource {
         w: usize,
         dst: &mut [u16],
     ) -> Result<()> {
-        read_h5_u16_region(
-            &self.rad_dataset,
-            &self.path,
-            "Rad",
-            self.byte_order,
-            y,
-            x,
-            h,
-            w,
-            dst,
-        )
+        read_h5_u16_region(&self.rad_dataset, &self.path, "Rad", y, x, h, w, dst)
     }
 }
 

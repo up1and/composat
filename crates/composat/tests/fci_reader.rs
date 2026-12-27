@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use hdf5_pure::{AttrValue, DeflateLevel, FileBuilder};
+use hdf5_writer::{
+    AttributeBuilder, DatasetBuilder, FilterDescription, Hdf5Builder, WriteOptions, FILTER_DEFLATE,
+};
 use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::geo::SweepAxis;
 use composat::reader::fci::FciDataset;
@@ -41,178 +43,246 @@ fn build_synthetic_fci_chunk(
     let half_w = 0.5 * ((width + 1) as f64) * step_rad;
     let half_h = 0.5 * ((full_height + 1) as f64) * step_rad;
 
-    let mut fb = FileBuilder::new();
-    fb.set_attr("platform", AttrValue::String("MTI1".to_string()));
-    fb.set_attr("product_id", AttrValue::String("FCI-1C-RRAD-FDHSI-FD".to_string()));
-    fb.set_attr("time_coverage_start", AttrValue::String("20251215090400".to_string()));
-    fb.set_attr("time_coverage_end", AttrValue::String("20251215090400".to_string()));
+    let mut fb = Hdf5Builder::new()
+        .attribute(AttributeBuilder::fixed_string("platform", "MTI1"))
+        .attribute(AttributeBuilder::fixed_string(
+            "product_id",
+            "FCI-1C-RRAD-FDHSI-FD",
+        ))
+        .attribute(AttributeBuilder::fixed_string(
+            "time_coverage_start",
+            "20251215090400",
+        ))
+        .attribute(AttributeBuilder::fixed_string(
+            "time_coverage_end",
+            "20251215090400",
+        ))
+        .dataset(DatasetBuilder::typed_data("time", vec![1], &[time_sec]).unwrap())
+        .dataset(
+            DatasetBuilder::typed_data("state/celestial/earth_sun_distance", vec![1], &[esd_km])
+                .unwrap()
+                .attribute(AttributeBuilder::fixed_string("units", "km")),
+        )
+        .dataset(
+            DatasetBuilder::typed_data("data/mtg_geos_projection", vec![1], &[0_i32])
+                .unwrap()
+                .attribute(
+                    AttributeBuilder::scalar("longitude_of_projection_origin", 0.0_f64).unwrap(),
+                )
+                .attribute(
+                    AttributeBuilder::scalar("perspective_point_height", 35_786_400.0_f64)
+                        .unwrap(),
+                )
+                .attribute(AttributeBuilder::scalar("semi_major_axis", 6_378_137.0_f64).unwrap())
+                .attribute(
+                    AttributeBuilder::scalar("semi_minor_axis", 6_356_752.31424518_f64).unwrap(),
+                )
+                .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", "y")),
+        );
 
-    fb.create_dataset("time")
-        .with_f64_data(&[time_sec])
-        .with_shape(&[1]);
-
-    fb.create_group_with("state", |state| {
-        state.create_group_with("celestial", |cel| {
-            cel.create_dataset("earth_sun_distance")
-                .with_f64_data(&[esd_km])
-                .with_shape(&[1])
-                .set_attr("units", AttrValue::String("km".to_string()));
-            Ok(())
-        })
-    })
-    .expect("create /state group");
-
-    fb.create_group_with("data", |data| {
-        data.create_dataset("mtg_geos_projection")
-            .with_i32_data(&[0])
-            .set_attr("longitude_of_projection_origin", AttrValue::F64(0.0))
-            .set_attr("perspective_point_height", AttrValue::F64(35_786_400.0))
-            .set_attr("semi_major_axis", AttrValue::F64(6_378_137.0))
-            .set_attr("semi_minor_axis", AttrValue::F64(6_356_752.31424518))
-            .set_attr("sweep_angle_axis", AttrValue::String("y".to_string()));
-
-        let write_channel = |parent: &mut hdf5_pure::GroupBuilder,
-                             name: &str,
-                             dn: &[u16],
-                             scale: f64,
-                             offset: f64,
-                             warm_scale: f64,
-                             warm_offset: f64,
-                             valid_max: i64,
-                             cold_max: i64,
-                             irrad: f64,
-                             vc: f64,
-                             a: f64,
-                             b: f64,
-                             c1: f64,
-                             c2: f64,
-                             uconv: f64| {
-            parent.create_group_with(name, |ch| {
-                ch.create_group_with("measured", |m| {
-                    m.create_dataset("start_position_row")
-                        .with_u16_data(&[start_row_1 as u16])
-                        .with_shape(&[1]);
-                    m.create_dataset("end_position_row")
-                        .with_u16_data(&[end_row_1 as u16])
-                        .with_shape(&[1]);
-                    m.create_dataset("x")
-                        .with_i16_data(&x_raw)
-                        .with_shape(&[width as u64])
-                        .set_attr("scale_factor", AttrValue::F64(-step_rad))
-                        .set_attr("add_offset", AttrValue::F64(half_w))
-                        .set_attr("valid_range", AttrValue::I64Array(vec![1, width as i64]));
-                    m.create_dataset("y")
-                        .with_i16_data(&y_raw)
-                        .with_shape(&[chunk_h as u64])
-                        .set_attr("scale_factor", AttrValue::F64(step_rad))
-                        .set_attr("add_offset", AttrValue::F64(-half_h))
-                        .set_attr("valid_range", AttrValue::I64Array(vec![1, full_height as i64]));
-
-                    m.create_dataset("effective_radiance")
-                        .with_u16_data(dn)
-                        .with_shape(&[chunk_h as u64, width as u64])
-                        .with_chunks(&[chunk_h.min(4) as u64, width.min(8) as u64])
-                        .with_deflate(DeflateLevel::One)
-                        .set_attr("scale_factor", AttrValue::F64(scale))
-                        .set_attr("add_offset", AttrValue::F64(offset))
-                        .set_attr("warm_scale_factor", AttrValue::F64(warm_scale))
-                        .set_attr("warm_add_offset", AttrValue::F64(warm_offset))
-                        .set_attr("_FillValue", AttrValue::I64(65_535))
-                        .set_attr("valid_range", AttrValue::I64Array(vec![0, valid_max]))
-                        .set_attr("valid_cold_range", AttrValue::I64Array(vec![0, cold_max]));
-
-                    m.create_dataset("channel_effective_solar_irradiance")
-                        .with_f64_data(&[irrad])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    m.create_dataset("radiance_to_bt_conversion_coefficient_wavenumber")
-                        .with_f64_data(&[vc])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    m.create_dataset("radiance_to_bt_conversion_coefficient_a")
-                        .with_f64_data(&[a])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    m.create_dataset("radiance_to_bt_conversion_coefficient_b")
-                        .with_f64_data(&[b])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    m.create_dataset("radiance_to_bt_conversion_constant_c1")
-                        .with_f64_data(&[c1])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    m.create_dataset("radiance_to_bt_conversion_constant_c2")
-                        .with_f64_data(&[c2])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    m.create_dataset("radiance_unit_conversion_coefficient")
-                        .with_f64_data(&[uconv])
-                        .with_shape(&[1])
-                        .set_attr("_FillValue", AttrValue::F64(NC_FILL_F32));
-                    Ok(())
+    let add_channel = |mut fb: Hdf5Builder,
+                       name: &str,
+                       dn: &[u16],
+                       scale: f64,
+                       offset: f64,
+                       warm_scale: f64,
+                       warm_offset: f64,
+                       valid_max: i64,
+                       cold_max: i64,
+                       irrad: f64,
+                       vc: f64,
+                       a: f64,
+                       b: f64,
+                       c1: f64,
+                       c2: f64,
+                       uconv: f64| {
+        let p = format!("data/{name}/measured");
+        fb = fb
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/start_position_row"),
+                    vec![1],
+                    &[start_row_1 as u16],
+                )
+                .unwrap(),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/end_position_row"),
+                    vec![1],
+                    &[end_row_1 as u16],
+                )
+                .unwrap(),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(format!("{p}/x"), vec![width as u64], &x_raw)
+                    .unwrap()
+                    .attribute(AttributeBuilder::scalar("scale_factor", -step_rad).unwrap())
+                    .attribute(AttributeBuilder::scalar("add_offset", half_w).unwrap())
+                    .attribute(
+                        AttributeBuilder::vector("valid_range", &[1_i64, width as i64]).unwrap(),
+                    ),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(format!("{p}/y"), vec![chunk_h as u64], &y_raw)
+                    .unwrap()
+                    .attribute(AttributeBuilder::scalar("scale_factor", step_rad).unwrap())
+                    .attribute(AttributeBuilder::scalar("add_offset", -half_h).unwrap())
+                    .attribute(
+                        AttributeBuilder::vector("valid_range", &[1_i64, full_height as i64])
+                            .unwrap(),
+                    ),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/effective_radiance"),
+                    vec![chunk_h as u64, width as u64],
+                    dn,
+                )
+                .unwrap()
+                .chunked(vec![chunk_h.min(4) as u64, width.min(8) as u64])
+                .filter(FilterDescription {
+                    id: FILTER_DEFLATE,
+                    name: None,
+                    client_data: vec![1],
                 })
-            })
-        };
+                .attribute(AttributeBuilder::scalar("scale_factor", scale).unwrap())
+                .attribute(AttributeBuilder::scalar("add_offset", offset).unwrap())
+                .attribute(AttributeBuilder::scalar("warm_scale_factor", warm_scale).unwrap())
+                .attribute(AttributeBuilder::scalar("warm_add_offset", warm_offset).unwrap())
+                .attribute(AttributeBuilder::scalar("_FillValue", 65_535_i64).unwrap())
+                .attribute(AttributeBuilder::vector("valid_range", &[0_i64, valid_max]).unwrap())
+                .attribute(
+                    AttributeBuilder::vector("valid_cold_range", &[0_i64, cold_max]).unwrap(),
+                ),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/channel_effective_solar_irradiance"),
+                    vec![1],
+                    &[irrad],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/radiance_to_bt_conversion_coefficient_wavenumber"),
+                    vec![1],
+                    &[vc],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/radiance_to_bt_conversion_coefficient_a"),
+                    vec![1],
+                    &[a],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/radiance_to_bt_conversion_coefficient_b"),
+                    vec![1],
+                    &[b],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/radiance_to_bt_conversion_constant_c1"),
+                    vec![1],
+                    &[c1],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/radiance_to_bt_conversion_constant_c2"),
+                    vec![1],
+                    &[c2],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            )
+            .dataset(
+                DatasetBuilder::typed_data(
+                    format!("{p}/radiance_unit_conversion_coefficient"),
+                    vec![1],
+                    &[uconv],
+                )
+                .unwrap()
+                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
+            );
+        fb
+    };
 
-        write_channel(
-            data,
-            "vis_06",
-            vis06_dn,
-            0.007,
-            -1.4,
-            0.0,
-            0.0,
-            4095,
-            4095,
-            65.7,
-            NC_FILL_F32,
-            NC_FILL_F32,
-            NC_FILL_F32,
-            NC_FILL_F32,
-            NC_FILL_F32,
-            24.666,
-        )?;
-        write_channel(
-            data,
-            "ir_38",
-            ir38_dn,
-            0.0012,
-            -0.25,
-            0.024,
-            -94.0,
-            8191,
-            4095,
-            15.37,
-            2644.33,
-            0.9967,
-            2.2584,
-            1.191_042_97e-5,
-            1.438_774_94,
-            0.6972,
-        )?;
-        write_channel(
-            data,
-            "ir_105",
-            ir105_dn,
-            0.0528,
-            -10.77,
-            1.0,
-            0.0,
-            4095,
-            4095,
-            NC_FILL_F32,
-            949.97,
-            0.9990,
-            0.3644,
-            1.191_042_97e-5,
-            1.438_774_94,
-            0.08997,
-        )?;
-        Ok(())
-    })
-    .expect("create /data group");
+    fb = add_channel(
+        fb,
+        "vis_06",
+        vis06_dn,
+        0.007,
+        -1.4,
+        0.0,
+        0.0,
+        4095,
+        4095,
+        65.7,
+        NC_FILL_F32,
+        NC_FILL_F32,
+        NC_FILL_F32,
+        NC_FILL_F32,
+        NC_FILL_F32,
+        24.666,
+    );
+    fb = add_channel(
+        fb,
+        "ir_38",
+        ir38_dn,
+        0.0012,
+        -0.25,
+        0.024,
+        -94.0,
+        8191,
+        4095,
+        15.37,
+        2644.33,
+        0.9967,
+        2.2584,
+        1.191_042_97e-5,
+        1.438_774_94,
+        0.6972,
+    );
+    fb = add_channel(
+        fb,
+        "ir_105",
+        ir105_dn,
+        0.0528,
+        -10.77,
+        1.0,
+        0.0,
+        4095,
+        4095,
+        NC_FILL_F32,
+        949.97,
+        0.9990,
+        0.3644,
+        1.191_042_97e-5,
+        1.438_774_94,
+        0.08997,
+    );
 
-    fb.write(path).expect("write synthetic FCI HDF5 file");
+    let bytes = fb
+        .into_plan()
+        .expect("plan synthetic FCI HDF5 file")
+        .encode(WriteOptions::default())
+        .expect("encode synthetic FCI HDF5 file");
+    std::fs::write(path, bytes).expect("write synthetic FCI HDF5 file");
 }
 
 #[test]

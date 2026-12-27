@@ -10,7 +10,7 @@ use crate::reader::hdf5_util::{
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
 
-/// Streaming Meteosat-12 FCI `BandSource` backed by `hdf5-pure`, a bounded shared file-handle pool,
+/// Streaming Meteosat-12 FCI `BandSource` backed by `hdf5-reader`, a bounded shared file-handle pool,
 /// and `composat`'s global `SharedBlockCache`. Performs South-to-North row flipping transparently so
 /// callers always observe standard North-up grids.
 pub struct FciBandSource {
@@ -55,7 +55,6 @@ impl FciBandSource {
             &ds,
             path,
             &self.entry.dataset_path,
-            self.entry.byte_order,
             local_y,
             x,
             h,

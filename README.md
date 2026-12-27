@@ -6,8 +6,8 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 
 - **Multi-sensor, zero C dependencies**:
   - **Himawari-8/9 AHI**: Native `.DAT` and multi-member `.DAT.bz2` HSD decoding and calibration.
-  - **GOES-16/17/18/19 ABI**: NetCDF-4/HDF5 L1b reader via `hdf5-pure` (`sweep=x` fixed-grid GEOS).
-  - **Meteosat-12 FCI**: Multi-chunk NetCDF-4/HDF5 L1c reader via `hdf5-pure` (row-sorted chunk assembly, automatic South-to-North flip, dual-gain `ir_38`, FDHSI/HRFI coexistence).
+  - **GOES-16/17/18/19 ABI**: NetCDF-4/HDF5 L1b reader via `hdf5-reader` (`sweep=x` fixed-grid GEOS).
+  - **Meteosat-12 FCI**: Multi-chunk NetCDF-4/HDF5 L1c reader via `hdf5-reader` (row-sorted chunk assembly, automatic South-to-North flip, dual-gain `ir_38`, FDHSI/HRFI coexistence).
 - **Adaptive low-overhead I/O**: Streaming / spill-backed `BandStore` for HSD (~`275 MB` peak RAM on 500 m AHI full disk) and chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4 so concurrent tiles decompress each chunk once.
 - **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, and streaming GeoTIFF / BigTIFF output (`deflate` / `zstd` / `lzw` / `none`).
 - **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (real green on AHI/FCI, 3-band synthetic green on ABI), with SunZ, Rayleigh correction, sharpening, and CIRA stretch.
