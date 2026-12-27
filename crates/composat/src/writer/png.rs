@@ -31,8 +31,10 @@ impl Default for PngOptions {
 
 /// Streaming pure-Rust PNG writer backed by `AtomicFile`.
 ///
-/// Uses a bounded reorder buffer (`BTreeMap<usize, Vec<u8>>`) so strips arriving out of order
+/// Uses a reorder buffer (`BTreeMap<usize, Vec<u8>>`) so strips arriving out of order
 /// from parallel `TileScheduler` workers are written sequentially in `ty = 0, 1, 2, ...` order.
+/// `PngWriter` does not enforce an internal cap; under `TileScheduler`, `pending` is naturally
+/// bounded by per-batch concurrency (at most `n_threads - 1` strips in flight, or `0` in `NativeStreaming`).
 pub struct PngWriter {
     atomic: SharedAtomicWriter,
     stream: ::png::StreamWriter<'static, SharedAtomicWriter>,

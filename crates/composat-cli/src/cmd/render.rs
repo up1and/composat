@@ -96,6 +96,15 @@ pub fn run(args: RenderArgs) -> CliResult {
     if names.is_empty() {
         return Err("no composite names provided via --composites".into());
     }
+    if args.output.is_some() && args.out_dir.is_some() {
+        return Err("--output and --out-dir cannot be used together".into());
+    }
+    if names.len() > 1 && args.output.is_some() {
+        return Err(
+            "--output can only be used with a single composite; use --out-dir (and optionally --output-format) for multiple composites"
+                .into(),
+        );
+    }
     let enhancement_overrides = match args.enhancement.as_deref() {
         Some(spec) => parse_enhancement_overrides(spec, &names)?,
         None => vec![None; names.len()],
@@ -143,7 +152,7 @@ pub fn run(args: RenderArgs) -> CliResult {
         scene = scene.with_recipes_from_file(path)?;
     }
 
-    let single_output = if names.len() == 1 { args.output } else { None };
+    let single_output = args.output;
     let out_dir_path = if single_output.is_none() {
         let dir = args.out_dir.unwrap_or_else(|| PathBuf::from("."));
         std::fs::create_dir_all(&dir)?;
@@ -298,4 +307,30 @@ fn parse_enhancement_overrides(
         out[idx] = Some(preset.to_string());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: RenderArgs,
+    }
+
+    #[test]
+    fn rejects_output_with_multiple_composites() {
+        let w = Wrapper::parse_from(["test", "-i", "in", "-c", "B13,B07", "-o", "out.png"]);
+        let err = run(w.args).unwrap_err().to_string();
+        assert!(err.contains("--output") && err.contains("--out-dir"), "{err}");
+    }
+
+    #[test]
+    fn rejects_output_with_out_dir() {
+        let w = Wrapper::parse_from(["test", "-i", "in", "-c", "B13", "-o", "out.png", "--out-dir", "out"]);
+        let err = run(w.args).unwrap_err().to_string();
+        assert!(err.contains("--output") && err.contains("--out-dir"), "{err}");
+    }
 }

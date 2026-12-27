@@ -466,27 +466,26 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
     assert_eq!(exp_dims, (20, 16));
     assert!(!exp_alpha);
 
-    // 3. NativeStreaming + WebP (stripped layout).
+    // 3. Reject NativeStreaming + WebP in both validate() and render().
     let stream_scene = Scene::from_hsd_dir(dir.path())
         .unwrap()
         .with_band_store(BandStoreMode::NativeStreaming);
     let stream_out = out_dir.join("b13_stream.webp");
-    let r_stream = stream_scene
-        .render(
-            "B13",
-            &stream_out,
-            &RenderOptions {
-                layout: TiffLayout::Stripped { rows_per_strip: 16 },
-                format: PixelFormat::Rgba8,
-                ..RenderOptions::default()
-            },
-        )
-        .unwrap();
-    assert!(r_stream.used_native_streaming);
-    assert_eq!(r_stream.output_format, OutputFormat::Webp);
-    let (stream_dims, stream_alpha, _) = decode_webp(&stream_out);
-    assert_eq!(stream_dims, (w as u32, h as u32));
-    assert!(stream_alpha);
+    let stream_val_opts = RenderOptions {
+        output_format: Some(OutputFormat::Webp),
+        layout: TiffLayout::Stripped { rows_per_strip: 16 },
+        format: PixelFormat::Rgba8,
+        ..RenderOptions::default()
+    };
+    let stream_render_opts = RenderOptions {
+        output_format: None,
+        ..stream_val_opts.clone()
+    };
+    assert!(stream_scene.validate("B13", &stream_val_opts).is_err());
+    assert!(stream_scene
+        .render("B13", &stream_out, &stream_render_opts)
+        .is_err());
+    assert!(!stream_out.exists());
 
     // 4. Reject invalid combinations in both validate() and render().
     let gray_opts = RenderOptions {

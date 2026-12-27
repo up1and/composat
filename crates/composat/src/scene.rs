@@ -504,6 +504,11 @@ impl Scene {
         }
 
         if matches!(self.store_mode, BandStoreMode::NativeStreaming) {
+            if matches!(output_format, OutputFormat::Webp | OutputFormat::NetCdf) {
+                return Err(ComposatError::Store(format!(
+                    "NativeStreaming mode is not supported with {output_format} output (requires full-frame in-memory buffering; use geotiff or png for streaming)"
+                )));
+            }
             if self.dataset.access_pattern() != BandAccessPattern::SequentialSegments {
                 return Err(ComposatError::Store(
                     "NativeStreaming mode requires a sequential-segment dataset (e.g. HSD)"

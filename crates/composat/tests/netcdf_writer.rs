@@ -881,26 +881,26 @@ fn test_scene_netcdf_render_parity_streaming_and_validation() {
     let nc_exp = open_nc_strict(&custom_out);
     assert_eq!(nc_exp.variable("B13").unwrap().shape(), &[16, 20]);
 
-    // 3. NativeStreaming + NetCDF (stripped layout).
+    // 3. Reject NativeStreaming + NetCDF in both validate() and render().
     let stream_scene = Scene::from_hsd_dir(dir.path())
         .unwrap()
         .with_band_store(BandStoreMode::NativeStreaming);
     let stream_out = out_dir.join("b13_stream.nc");
-    let r_stream = stream_scene
-        .render(
-            "B13",
-            &stream_out,
-            &RenderOptions {
-                layout: TiffLayout::Stripped { rows_per_strip: 16 },
-                format: PixelFormat::Float32,
-                ..RenderOptions::default()
-            },
-        )
-        .unwrap();
-    assert!(r_stream.used_native_streaming);
-    assert_eq!(r_stream.output_format, OutputFormat::NetCdf);
-    let nc_stream = open_nc_strict(&stream_out);
-    assert_eq!(nc_stream.variable("B13").unwrap().shape(), &[h as u64, w as u64]);
+    let stream_val_opts = RenderOptions {
+        output_format: Some(OutputFormat::NetCdf),
+        layout: TiffLayout::Stripped { rows_per_strip: 16 },
+        format: PixelFormat::Float32,
+        ..RenderOptions::default()
+    };
+    let stream_render_opts = RenderOptions {
+        output_format: None,
+        ..stream_val_opts.clone()
+    };
+    assert!(stream_scene.validate("B13", &stream_val_opts).is_err());
+    assert!(stream_scene
+        .render("B13", &stream_out, &stream_render_opts)
+        .is_err());
+    assert!(!stream_out.exists());
 
     // 4. Reject invalid combinations in both validate() and render().
     for bad_opts in [
