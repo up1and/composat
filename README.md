@@ -13,6 +13,13 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 - **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (real green on AHI/FCI, 3-band synthetic green on ABI), with SunZ, Rayleigh correction, sharpening, and CIRA stretch.
 - **Extensible recipe engine**: Add or override composite recipes via external TOML or YAML files.
 
+## Documentation
+
+- [Architecture & Pipeline](docs/architecture.md) — Crate layout, tiled/streaming execution, memory modes, projections, and GeoTIFF/COG output.
+- [Sensors, Calibration & Rayleigh LUTs](docs/sensors-and-luts.md) — Supported sensors (AHI, ABI, FCI), band alias table, calibration modes, and `.rlut` setup.
+- [Recipes & Enhancements](docs/recipes.md) — Built-in composites, custom TOML/YAML recipe syntax, modifiers, and enhancement presets.
+- [CLI, Rust & Python Reference](docs/cli-and-python.md) — Command-line subcommands, Rust crate facade, and Python (`composat-py`) API.
+
 ## Project Layout
 
 ```text
@@ -21,6 +28,7 @@ composat/
 │   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF/COG writer
 │   ├── composat-cli/   # Command-line interface (binary name: composat)
 │   └── composat-py/    # Optional PyO3 Python bindings
+├── docs/               # Reference docs: architecture, sensors/LUTs, recipes, CLI & API
 ├── recipes/
 │   ├── sensors.toml      # Standard spectral band aliases & minimal per-sensor overrides
 │   ├── enhancements.toml # Shared named curve & colormap enhancement presets
@@ -225,10 +233,10 @@ maturin develop --release
 ```
 
 ```python
-import composat
+from composat import Scene, AreaDefinition
 
-scene = composat.Scene.open("data/hsd/HS_H09_20261225_0220_FLDK", lut_dir="./luts")
-area = composat.AreaDefinition.from_lonlat_bbox_resolution(
+scene = Scene.open("data/hsd/HS_H09_20261225_0220_FLDK", lut_dir="./luts")
+area = AreaDefinition.from_lonlat_bbox_resolution(
     "east_asia", "EPSG:4326", [75, 0, 160, 55], 2000.0
 )
 for name in ("true_color", "dust"):

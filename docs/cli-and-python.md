@@ -1,0 +1,130 @@
+# CLI, Rust & Python Reference
+
+## CLI (`composat`)
+
+### Subcommands
+
+| Command | Purpose |
+| --- | --- |
+| `composat inspect -i <path>` | Inspect a dataset directory or single `.DAT`/`.DAT.bz2`/`.nc` file without decompressing pixel payloads. |
+| `composat list-composites --sensor <ahi\|abi\|fci> [--recipe <file>]` | List available composites and their resolved bands for a sensor. |
+| `composat list-enhancements [--recipe <file>]` | List built-in and custom enhancement presets. |
+| `composat render -i <dir> -c <list> ...` | Render one or more composites/bands to GeoTIFF or COG. |
+| `composat verify-read -i <dir> -b <band> [...]` | Benchmark single-band read/calibration throughput and cache stats across store modes. |
+| `composat verify-geo -i <dir> [...]` | Verify GEOS projection round-trip accuracy, viewing angles, and tiled resampling. |
+
+### Common `render` Examples
+
+```bash
+# Single composite (native GEOS)
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ -c dust -o output/dust.tif
+
+# Batch render with shared BandStore
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c airmass,dust,ash,night_microphysics --out-dir output/
+
+# Reproject to EPSG:4326 and export Cloud Optimized GeoTIFF
+composat render -i data/goes/GOES19_2026d100_0400/ \
+  -c true_color --rayleigh lut-or-analytic \
+  --proj EPSG:4326 --bbox -130,10,-60,55 --resolution 2000 \
+  --cog --compression zstd -o output/goes_tc_cog.tif
+
+# Single-band Float32 physical values (Kelvin / %)
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c B13 --format float32 -o output/b13_bt.tif
+```
+
+Key flags: `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--streaming`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--cache-dir`, `--recipe`, `--threads`.
+
+---
+
+## Rust Library (`composat`)
+
+The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `BandStoreMode`, `StoreStats`, `PixelFormat`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
+
+```rust
+use composat::{AreaDefinition, RayleighMode, RenderOptions, Scene};
+
+fn main() -> composat::Result<()> {
+    let scene = Scene::open("data/hsd/HS_H09_20261225_0220_FLDK")?
+        .with_lut_dir("./luts");
+
+    let area = AreaDefinition::from_lonlat_bbox_resolution(
+        "east_asia",
+        "EPSG:4326",
+        [100.0, 15.0, 145.0, 48.0],
+        2000.0,
+    )?;
+
+    let opts = RenderOptions {
+        target_area: Some(area),
+        cog: true,
+        rayleigh_mode: RayleighMode::LutOrAnalytic,
+        ..RenderOptions::default()
+    };
+
+    let report = scene.render("true_color", "output/east_asia_tc.tif", &opts)?;
+    println!("{}x{} in {:.2?}", report.width, report.height, report.elapsed);
+    Ok(())
+}
+```
+
+---
+
+## Python API (`composat-py`)
+
+Install with `pip install .` or `maturin develop --release` (Python >= 3.9). Heavy I/O and rendering in `Scene.open` and `Scene.render` release the Python GIL.
+
+### Top-Level Functions
+
+- `composat.required_bands(composites, *, sensor="ahi", recipes=None) -> list[str]` — Return native band codes needed for the given composite(s).
+- `composat.ahi_segments_for_bbox(bbox) -> list[int]` — Return 1-based Himawari HSD segment numbers (`1..=10`) intersecting `[lon_min, lat_min, lon_max, lat_max]`.
+
+### `AreaDefinition`
+
+- `AreaDefinition.from_proj4(name, proj, width, height, extent)`
+- `AreaDefinition.from_lonlat_bbox(name, proj, bbox, width, height)`
+- `AreaDefinition.from_lonlat_bbox_resolution(name, proj, bbox, resolution_m)`
+- Properties: `.name`, `.width`, `.height`, `.extent`, `.pixel_size`
+
+### `Scene`
+
+```python
+from composat import Scene
+
+scene = Scene.open(
+    "data/hsd/HS_H09_20261225_0220_FLDK",
+    lut_dir="./luts",          # optional
+    recipes=None,              # optional custom TOML/YAML path
+    night_background=None,     # optional geographic RGB8/RGBA8 TIFF
+    store_mode="auto",         # auto | streaming | spill | memory | chunk_cached
+    memory_mb=None,            # optional cache budget in MiB
+    cache_dir=None,            # optional spill directory
+)
+
+report = scene.render(
+    "true_color",
+    "output/tc.tif",
+    target_area=None,          # AreaDefinition or None (native GEOS)
+    enhancement=None,          # optional preset override
+    native_resolution_m=None,  # override native resolution in meters
+    cog=True,
+    tile_size=512,
+    stripped_rows=None,        # set to write stripped layout instead of tiled
+    compression="deflate",     # deflate | zstd | lzw | none
+    format="rgba8",            # rgba8 | rgb8 | gray8 | float32
+    nodata=0,
+    bigtiff="auto",            # auto | always | never
+    resample="bilinear",       # bilinear | nearest
+    calib="nominal",           # nominal | radiance
+    rayleigh="lut_or_analytic",# lut_required | lut_or_analytic | analytic_only
+    allow_sharpen=True,
+    threads=0,                 # 0 = auto
+)
+print(report.to_dict())
+```
+
+- `Scene` properties: `.sensor`, `.platform`, `.available_bands`, `.composites`, `.enhancements`
+- `Scene` methods: `.clear_cache()`, `.store_stats() -> StoreStats`
+- `RenderReport` / `StoreStats`: expose timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
+- Errors raise `composat.ComposatError` (subclass of `RuntimeError`).
