@@ -5,9 +5,9 @@ use std::str::FromStr;
 use composat::store::mib_to_bytes;
 use composat::{
     segments_for_bbox as core_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
-    BandStoreMode, BigTiffMode, CalibMode, Compression, PixelFormat, RayleighMode, RecipeRegistry,
-    RenderOptions, RenderReport as CoreRenderReport, ResampleMethod, Scene as CoreScene,
-    SensorKind, StoreStats as CoreStoreStats, TiffLayout,
+    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormat, RayleighMode,
+    RecipeRegistry, RenderOptions, RenderReport as CoreRenderReport, ResampleMethod,
+    Scene as CoreScene, SensorKind, StoreStats as CoreStoreStats, TiffLayout,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -25,6 +25,7 @@ fn build_render_options(
     target_area: Option<AreaDefinition>,
     enhancement: Option<String>,
     native_resolution_m: Option<u32>,
+    output_format: Option<&str>,
     cog: bool,
     tile_size: usize,
     stripped_rows: Option<usize>,
@@ -38,10 +39,15 @@ fn build_render_options(
     allow_sharpen: bool,
     threads: usize,
 ) -> PyResult<RenderOptions> {
+    let output_format = output_format
+        .map(OutputFormat::from_str)
+        .transpose()
+        .map_err(PyValueError::new_err)?;
     Ok(RenderOptions {
         target_area: target_area.map(|a| a.inner),
         enhancement,
         native_resolution_m,
+        output_format,
         layout: TiffLayout::from_options(tile_size, stripped_rows).map_err(PyValueError::new_err)?,
         compression: Compression::from_str(compression).map_err(PyValueError::new_err)?,
         format: PixelFormat::parse_with_nodata(format, nodata).map_err(PyValueError::new_err)?,
@@ -287,6 +293,11 @@ impl RenderReport {
     }
 
     #[getter]
+    fn output_format(&self) -> &'static str {
+        self.inner.output_format.name()
+    }
+
+    #[getter]
     fn width(&self) -> usize {
         self.inner.width
     }
@@ -363,6 +374,7 @@ impl RenderReport {
             "output_path",
             self.inner.output_path.to_string_lossy().into_owned(),
         )?;
+        d.set_item("output_format", self.inner.output_format.name())?;
         d.set_item("width", self.inner.width)?;
         d.set_item("height", self.inner.height)?;
         d.set_item("file_bytes", self.inner.file_bytes)?;
@@ -490,6 +502,7 @@ impl Scene {
         target_area = None,
         enhancement = None,
         native_resolution_m = None,
+        output_format = None,
         cog = false,
         tile_size = 512,
         stripped_rows = None,
@@ -512,6 +525,7 @@ impl Scene {
         target_area: Option<AreaDefinition>,
         enhancement: Option<String>,
         native_resolution_m: Option<u32>,
+        output_format: Option<&str>,
         cog: bool,
         tile_size: usize,
         stripped_rows: Option<usize>,
@@ -529,6 +543,7 @@ impl Scene {
             target_area,
             enhancement,
             native_resolution_m,
+            output_format,
             cog,
             tile_size,
             stripped_rows,

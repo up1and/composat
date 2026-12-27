@@ -2,12 +2,15 @@ pub(crate) mod atomic;
 pub mod cog;
 pub mod geokeys;
 pub mod geotiff_encoder;
+pub mod png;
 pub(crate) mod tiff_ifd;
 
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::enhancer::PixelFormat;
-use crate::error::{Result, ComposatError};
+use crate::error::{ComposatError, Result};
 use crate::geo::AreaDefinition;
 pub use crate::writer::cog::{compute_overview_dimensions, CogOptions, CogWriter};
 use crate::writer::geokeys::build_geotiff_metadata;
@@ -19,8 +22,71 @@ use crate::writer::geotiff_encoder::GeoTiffEncoder;
 pub use crate::writer::geotiff_encoder::{
     BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
+pub use crate::writer::png::{PngOptions, PngWriter, DEFAULT_PNG_STRIP_ROWS};
 
-/// Abstract streaming image writer trait (extensible to PNG/Zarr later).
+/// Output container format for rendered composites.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutputFormat {
+    #[default]
+    GeoTiff,
+    Png,
+}
+
+impl OutputFormat {
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GeoTiff => "geotiff",
+            Self::Png => "png",
+        }
+    }
+
+    #[inline]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::GeoTiff => "tif",
+            Self::Png => "png",
+        }
+    }
+
+    /// Infer the output container format from the file extension of `path`.
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("tif" | "tiff") => Ok(Self::GeoTiff),
+            Some("png") => Ok(Self::Png),
+            _ => Err(ComposatError::Writer(format!(
+                "cannot infer output format from path '{}' (expected .tif, .tiff, or .png, or specify output_format explicitly)",
+                path.display()
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for OutputFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for OutputFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "geotiff" | "tif" | "tiff" => Ok(Self::GeoTiff),
+            "png" => Ok(Self::Png),
+            other => Err(format!(
+                "unsupported output format '{other}' (expected geotiff, tif, tiff, or png)"
+            )),
+        }
+    }
+}
+
+/// Abstract streaming image writer trait (extensible to WebP/NetCDF/Zarr later).
 pub trait ImageWriter: Send {
     /// Write one tiled or stripped RGBA8 / RGB8 block at tile index `(tx, ty)`.
     fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()>;

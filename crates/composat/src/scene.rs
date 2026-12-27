@@ -20,7 +20,8 @@ use crate::scheduler::{resolve_thread_count, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
-    TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
+    OutputFormat, PngOptions, PngWriter, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
+    DEFAULT_PNG_STRIP_ROWS,
 };
 
 /// Rendering options for `Scene::render` and `Scene::validate`.
@@ -33,6 +34,8 @@ pub struct RenderOptions {
     /// Optional native GEOS output resolution override in meters (e.g. `500`, `1000`, `2000`).
     /// Ignored when `target_area` is `Some`.
     pub native_resolution_m: Option<u32>,
+    /// Optional output container format override. `None` infers from the output path extension in `Scene::render`.
+    pub output_format: Option<OutputFormat>,
     pub layout: TiffLayout,
     pub compression: Compression,
     pub format: PixelFormat,
@@ -54,6 +57,7 @@ impl Default for RenderOptions {
             target_area: None,
             enhancement: None,
             native_resolution_m: None,
+            output_format: None,
             layout: TiffLayout::default(),
             compression: Compression::Deflate,
             format: PixelFormat::Rgba8,
@@ -83,6 +87,7 @@ pub struct RenderTimings {
 pub struct RenderReport {
     pub composite: String,
     pub output_path: PathBuf,
+    pub output_format: OutputFormat,
     pub width: usize,
     pub height: usize,
     pub file_bytes: u64,
@@ -137,6 +142,8 @@ struct PreparedRender {
     recipe: CompositeRecipe,
     target_area: AreaDefinition,
     rayleigh_set: Option<Arc<RayleighBandSet>>,
+    effective_layout: TiffLayout,
+    output_format: OutputFormat,
 }
 
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
@@ -375,13 +382,40 @@ impl Scene {
         &self,
         composite: &str,
         options: &RenderOptions,
+        output_format: OutputFormat,
     ) -> Result<PreparedRender> {
-        if options.cog && !matches!(options.layout, TiffLayout::Tiled { .. }) {
-            return Err(ComposatError::Writer(
-                "COG output requires tiled layout (cannot combine cog with stripped layout)"
-                    .to_string(),
-            ));
-        }
+        let effective_layout = match output_format {
+            OutputFormat::GeoTiff => {
+                if options.cog && !matches!(options.layout, TiffLayout::Tiled { .. }) {
+                    return Err(ComposatError::Writer(
+                        "COG output requires tiled layout (cannot combine cog with stripped layout)"
+                            .to_string(),
+                    ));
+                }
+                options.layout
+            }
+            OutputFormat::Png => {
+                if options.cog {
+                    return Err(ComposatError::Writer(
+                        "COG output is only supported for GeoTIFF".to_string(),
+                    ));
+                }
+                if options.format == PixelFormat::Float32 {
+                    return Err(ComposatError::Writer(
+                        "PNG output does not support Float32 pixel format (use rgba8, rgb8, or gray8)"
+                            .to_string(),
+                    ));
+                }
+                match options.layout {
+                    TiffLayout::Stripped { rows_per_strip } => {
+                        TiffLayout::Stripped { rows_per_strip }
+                    }
+                    TiffLayout::Tiled { tile_height, .. } => TiffLayout::Stripped {
+                        rows_per_strip: tile_height.min(DEFAULT_PNG_STRIP_ROWS).max(1),
+                    },
+                }
+            }
+        };
 
         let mut recipe = self
             .registry
@@ -417,6 +451,19 @@ impl Scene {
             None => self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
         };
 
+        if output_format == OutputFormat::Png
+            && (target_area.width() > i32::MAX as usize
+                || target_area.height() > i32::MAX as usize)
+        {
+            return Err(ComposatError::Writer(format!(
+                "PNG dimensions {}x{} exceed maximum supported size {}x{}",
+                target_area.width(),
+                target_area.height(),
+                i32::MAX,
+                i32::MAX
+            )));
+        }
+
         if matches!(self.store_mode, BandStoreMode::NativeStreaming) {
             if self.dataset.access_pattern() != BandAccessPattern::SequentialSegments {
                 return Err(ComposatError::Store(
@@ -424,7 +471,7 @@ impl Scene {
                         .to_string(),
                 ));
             }
-            if !matches!(options.layout, TiffLayout::Stripped { .. }) {
+            if !matches!(effective_layout, TiffLayout::Stripped { .. }) {
                 return Err(ComposatError::Store(
                     "NativeStreaming mode requires stripped layout".to_string(),
                 ));
@@ -448,6 +495,8 @@ impl Scene {
             recipe,
             target_area,
             rayleigh_set,
+            effective_layout,
+            output_format,
         })
     }
 
@@ -456,7 +505,8 @@ impl Scene {
     /// Also warms the `Scene`-level Rayleigh LUT cache so a subsequent [`render`](Self::render)
     /// call does not reload `.rlut` files from disk.
     pub fn validate(&self, composite: &str, options: &RenderOptions) -> Result<()> {
-        self.prepare_render(composite, options)?;
+        let output_format = options.output_format.unwrap_or(OutputFormat::GeoTiff);
+        self.prepare_render(composite, options, output_format)?;
         Ok(())
     }
 
@@ -469,8 +519,12 @@ impl Scene {
         options: &RenderOptions,
     ) -> Result<RenderReport> {
         let t_total = Instant::now();
-        let prepared = self.prepare_render(composite, options)?;
         let out_path = output_path.as_ref();
+        let output_format = match options.output_format {
+            Some(fmt) => fmt,
+            None => OutputFormat::from_path(out_path)?,
+        };
+        let prepared = self.prepare_render(composite, options, output_format)?;
 
         // Resolve adaptive BandStoreMode based on dataset access pattern.
         let effective_mode = match &self.store_mode {
@@ -503,7 +557,7 @@ impl Scene {
             Some(self.thread_pool.get_or_init(options.threads)?)
         };
         let sched_opts = ScheduleOptions {
-            layout: options.layout,
+            layout: prepared.effective_layout,
             resample_method: options.resample_method,
             format: options.format,
             threads: options.threads,
@@ -517,38 +571,61 @@ impl Scene {
             night_background: self.night_background.clone(),
         };
 
-        let cog_spool_dir: Option<&Path> = match &self.store_mode {
-            BandStoreMode::Auto { cache_dir, .. }
-            | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
-            BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
-            _ => None,
-        };
-
-        let gt_opts = GeoTiffOptions {
-            layout: options.layout,
-            compression: options.compression,
-            format: options.format,
-            bigtiff: options.bigtiff,
-            bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
-        };
         let (writer, bigtiff_flag, overview_count): (
             Box<dyn ImageWriter>,
             Arc<std::sync::atomic::AtomicBool>,
             usize,
-        ) = if options.cog {
-            let cog_opts = CogOptions::try_from(gt_opts)?;
-            let w = CogWriter::create_in(out_path, &prepared.target_area, cog_opts, cog_spool_dir)?;
-            let flag = w.bigtiff_flag();
-            let ovs = w.overview_dimensions().len();
-            (Box::new(w), flag, ovs)
-        } else {
-            let w = GeoTiffWriter::create(out_path, &prepared.target_area, gt_opts)?;
-            let is_big = w.is_bigtiff();
-            (
-                Box::new(w),
-                Arc::new(std::sync::atomic::AtomicBool::new(is_big)),
-                0,
-            )
+        ) = match prepared.output_format {
+            OutputFormat::GeoTiff => {
+                let cog_spool_dir: Option<&Path> = match &self.store_mode {
+                    BandStoreMode::Auto { cache_dir, .. }
+                    | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
+                    BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
+                    _ => None,
+                };
+                let gt_opts = GeoTiffOptions {
+                    layout: prepared.effective_layout,
+                    compression: options.compression,
+                    format: options.format,
+                    bigtiff: options.bigtiff,
+                    bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
+                };
+                if options.cog {
+                    let cog_opts = CogOptions::try_from(gt_opts)?;
+                    let w =
+                        CogWriter::create_in(out_path, &prepared.target_area, cog_opts, cog_spool_dir)?;
+                    let flag = w.bigtiff_flag();
+                    let ovs = w.overview_dimensions().len();
+                    (Box::new(w), flag, ovs)
+                } else {
+                    let w = GeoTiffWriter::create(out_path, &prepared.target_area, gt_opts)?;
+                    let is_big = w.is_bigtiff();
+                    (
+                        Box::new(w),
+                        Arc::new(std::sync::atomic::AtomicBool::new(is_big)),
+                        0,
+                    )
+                }
+            }
+            OutputFormat::Png => {
+                let TiffLayout::Stripped { rows_per_strip } = prepared.effective_layout else {
+                    unreachable!("prepare_render normalizes PNG layout to Stripped");
+                };
+                let w = PngWriter::create(
+                    out_path,
+                    prepared.target_area.width(),
+                    prepared.target_area.height(),
+                    PngOptions {
+                        format: options.format,
+                        rows_per_strip,
+                    },
+                )?;
+                (
+                    Box::new(w),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    0,
+                )
+            }
         };
         let scene_prepare = t_total.elapsed();
         let store_before = store.stats();
@@ -571,6 +648,7 @@ impl Scene {
         Ok(RenderReport {
             composite: composite.to_string(),
             output_path: out_path.to_path_buf(),
+            output_format: prepared.output_format,
             width: prepared.target_area.width(),
             height: prepared.target_area.height(),
             file_bytes,

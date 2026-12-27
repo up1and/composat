@@ -34,4 +34,4 @@ pub use recipe::RecipeRegistry;
 pub use resample::ResampleMethod;
 pub use scene::{RenderOptions, RenderReport, RenderTimings, Scene};
 pub use store::{BandStoreMode, StoreStats};
-pub use writer::{BigTiffMode, Compression, TiffLayout};
+pub use writer::{BigTiffMode, Compression, OutputFormat, TiffLayout};

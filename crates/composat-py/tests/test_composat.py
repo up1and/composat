@@ -306,6 +306,28 @@ class ComposatBindingTest(unittest.TestCase):
             sr = stream_scene.render("B13", root / "explicit_stream.tif", stripped_rows=16, format="float32")
             self.assertTrue(sr.used_native_streaming)
             self.assertEqual(sr.store_stats.bytes_spilled, 0)
+            self.assertEqual(sr.output_format, "geotiff")
+
+            # PNG output inferred from extension and explicit override.
+            png_out = root / "b13.png"
+            pr = scene.render("B13", png_out, target_area=area, format="gray8")
+            self.assertTrue(png_out.exists() and png_out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(pr.output_format, "png")
+            self.assertEqual(pr.to_dict()["output_format"], "png")
+            self.assertFalse(pr.is_bigtiff)
+            self.assertEqual(pr.overview_count, 0)
+
+            png_explicit = root / "b13.out"
+            pr2 = scene.render("B13", png_explicit, target_area=area, output_format="png", format="rgba8")
+            self.assertTrue(png_explicit.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(pr2.output_format, "png")
+
+            with self.assertRaises(ValueError):
+                scene.render("B13", root / "bad.png", target_area=area, output_format="bmp")
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_f32.png", target_area=area, format="float32")
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_cog.png", target_area=area, format="rgba8", cog=True)
 
 
 if __name__ == "__main__":

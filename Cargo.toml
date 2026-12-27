@@ -19,6 +19,7 @@ crossbeam-channel = "0.5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hdf5-pure = "0.48"
 mzstd = "0.2"
+png = "0.18"
 proj4rs = "0.1"
 quick_cache = "0.6"
 rayon = "1"

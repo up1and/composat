@@ -2184,6 +2184,24 @@ fn test_core_enum_from_str() {
     assert!(parse_memory_limit_bytes("").is_err());
     assert!(parse_memory_limit_bytes("abc").is_err());
     assert!(parse_memory_limit_bytes(&format!("{}G", usize::MAX)).is_err());
+
+    // OutputFormat FromStr + Display + from_path
+    use composat::OutputFormat;
+    assert_eq!(OutputFormat::from_str("geotiff").unwrap(), OutputFormat::GeoTiff);
+    assert_eq!(OutputFormat::from_str(" TIF ").unwrap(), OutputFormat::GeoTiff);
+    assert_eq!(OutputFormat::from_str("tiff").unwrap(), OutputFormat::GeoTiff);
+    assert_eq!(OutputFormat::from_str(" PNG ").unwrap(), OutputFormat::Png);
+    assert!(OutputFormat::from_str("webp").is_err());
+    assert_eq!(OutputFormat::GeoTiff.to_string(), "geotiff");
+    assert_eq!(OutputFormat::Png.to_string(), "png");
+    assert_eq!(OutputFormat::GeoTiff.extension(), "tif");
+    assert_eq!(OutputFormat::Png.extension(), "png");
+    assert_eq!(OutputFormat::from_path(Path::new("out.tif")).unwrap(), OutputFormat::GeoTiff);
+    assert_eq!(OutputFormat::from_path(Path::new("out.TIFF")).unwrap(), OutputFormat::GeoTiff);
+    assert_eq!(OutputFormat::from_path(Path::new("out.png")).unwrap(), OutputFormat::Png);
+    assert_eq!(OutputFormat::from_path(Path::new("out.PNG")).unwrap(), OutputFormat::Png);
+    assert!(OutputFormat::from_path(Path::new("out.bmp")).is_err());
+    assert!(OutputFormat::from_path(Path::new("out_no_ext")).is_err());
 }
 
 #[test]

@@ -73,6 +73,8 @@ class RenderReport:
     @property
     def output_path(self) -> str: ...
     @property
+    def output_format(self) -> str: ...
+    @property
     def width(self) -> int: ...
     @property
     def height(self) -> int: ...
@@ -132,6 +134,7 @@ class Scene:
         target_area: AreaDefinition | None = None,
         enhancement: str | None = None,
         native_resolution_m: int | None = None,
+        output_format: str | None = None,
         cog: bool = False,
         tile_size: int = 512,
         stripped_rows: int | None = None,

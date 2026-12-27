@@ -1,5 +1,6 @@
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
@@ -75,5 +76,61 @@ impl Seek for AtomicFile {
     #[inline]
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.writer.seek(pos)
+    }
+}
+
+/// Cloneable wrapper around [`AtomicFile`] for encoders (like `png::StreamWriter`)
+/// that consume their writer without exposing `into_inner()`.
+///
+/// The caller keeps a clone, calls the encoder's `finish()` (dropping its clone),
+/// and then calls [`persist`](Self::persist). Dropping unfinished handles drops the
+/// inner `AtomicFile` and deletes the temporary file automatically.
+#[derive(Clone)]
+pub(crate) struct SharedAtomicWriter(Arc<Mutex<AtomicFile>>);
+
+impl SharedAtomicWriter {
+    pub(crate) fn new(file: AtomicFile) -> Self {
+        Self(Arc::new(Mutex::new(file)))
+    }
+
+    pub(crate) fn persist(self) -> Result<()> {
+        let mutex = Arc::into_inner(self.0).ok_or_else(|| {
+            ComposatError::Writer(
+                "cannot persist atomic writer while shared handles remain".to_string(),
+            )
+        })?;
+        let file = mutex
+            .into_inner()
+            .map_err(|_| ComposatError::Writer("atomic writer lock poisoned".to_string()))?;
+        file.persist()
+    }
+}
+
+impl Write for SharedAtomicWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("atomic writer lock poisoned"))?;
+        guard.write(buf)
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("atomic writer lock poisoned"))?;
+        guard.write_all(buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("atomic writer lock poisoned"))?;
+        guard.flush()
     }
 }

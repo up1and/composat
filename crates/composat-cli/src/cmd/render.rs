@@ -5,8 +5,8 @@ use clap::Args;
 use composat::store::parse_memory_limit_bytes;
 use composat::writer::BIGTIFF_AUTO_THRESHOLD_BYTES;
 use composat::{
-    BandStoreMode, BigTiffMode, CalibMode, Compression, PixelFormat, RayleighMode, RenderOptions,
-    ResampleMethod, Scene, TiffLayout,
+    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormat, RayleighMode,
+    RenderOptions, ResampleMethod, Scene, TiffLayout,
 };
 
 use super::{AreaArgs, CliResult};
@@ -19,12 +19,15 @@ pub struct RenderArgs {
     /// Comma-separated composite names or AHI band codes (e.g. dust or B07,B13).
     #[arg(short, long)]
     pub composites: String,
-    /// Output GeoTIFF path (valid when rendering a single composite).
+    /// Output file path (valid when rendering a single composite; extension selects format unless `--output-format` is set).
     #[arg(short, long)]
     pub output: Option<PathBuf>,
-    /// Output directory (names files `<out_dir>/<composite>.tif`).
+    /// Output directory (names files `<out_dir>/<composite>.<ext>`).
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
+    /// Output container format (`geotiff` or `png`; defaults to inferring from `--output`, or `geotiff` with `--out-dir`).
+    #[arg(long)]
+    pub output_format: Option<OutputFormat>,
     #[command(flatten)]
     pub area: AreaArgs,
     /// Output GeoTIFF block layout (`tiled` or `stripped`; defaults to `tiled`, or `stripped` when `--streaming` is set).
@@ -149,10 +152,19 @@ pub fn run(args: RenderArgs) -> CliResult {
         None
     };
 
+    let job_format = match args.output_format {
+        Some(fmt) => fmt,
+        None => match single_output.as_deref() {
+            Some(p) => OutputFormat::from_path(p)?,
+            None => OutputFormat::GeoTiff,
+        },
+    };
+
     let base_options = RenderOptions {
         target_area: None,
         enhancement: None,
         native_resolution_m: args.resolution,
+        output_format: Some(job_format),
         layout,
         compression: args.compression,
         format: args.format.with_nodata(args.nodata),
@@ -177,10 +189,16 @@ pub fn run(args: RenderArgs) -> CliResult {
             if let Some(ref p) = single_output {
                 p.clone()
             } else {
-                out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
+                out_dir_path
+                    .as_ref()
+                    .unwrap()
+                    .join(format!("{name}.{}", job_format.extension()))
             }
         } else {
-            out_dir_path.as_ref().unwrap().join(format!("{name}.tif"))
+            out_dir_path
+                .as_ref()
+                .unwrap()
+                .join(format!("{name}.{}", job_format.extension()))
         };
         let mut opts = base_options.clone();
         opts.target_area = req_area;
@@ -209,9 +227,10 @@ pub fn run(args: RenderArgs) -> CliResult {
             "none"
         };
         println!(
-            "Rendered {:<26} -> {} | {}x{} | bigtiff={} | cog={} | overviews={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            "Rendered {:<26} -> {} | fmt={} | {}x{} | bigtiff={} | cog={} | overviews={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
             r.composite,
             r.output_path.display(),
+            r.output_format,
             r.width,
             r.height,
             r.is_bigtiff,
