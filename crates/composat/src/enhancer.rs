@@ -97,6 +97,59 @@ pub fn quantize_unit_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// Pack per-pixel normalized `[0.0, 1.0]` RGB values (or `None` for invalid/NaN pixels)
+/// into interleaved `Rgba8` or `Rgb8 { nodata }` bytes.
+#[inline]
+fn pack_rgb_tile<F: Fn(usize) -> Option<[f32; 3]>>(
+    n: usize,
+    format: PixelFormat,
+    out: &mut [u8],
+    pixel_rgb: F,
+) {
+    debug_assert_eq!(out.len(), n * format.samples_per_pixel());
+    match format {
+        PixelFormat::Rgba8 => {
+            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+                match pixel_rgb(i) {
+                    Some([r, g, b]) => {
+                        dst[0] = quantize_unit_to_u8(r);
+                        dst[1] = quantize_unit_to_u8(g);
+                        dst[2] = quantize_unit_to_u8(b);
+                        dst[3] = 255;
+                    }
+                    None => {
+                        dst[0] = 0;
+                        dst[1] = 0;
+                        dst[2] = 0;
+                        dst[3] = 0;
+                    }
+                }
+            }
+        }
+        PixelFormat::Rgb8 { nodata } => {
+            for (i, dst) in out.chunks_exact_mut(3).enumerate() {
+                match pixel_rgb(i) {
+                    Some([r, g, b]) => {
+                        dst[0] = quantize_unit_to_u8(r);
+                        dst[1] = quantize_unit_to_u8(g);
+                        dst[2] = quantize_unit_to_u8(b);
+                    }
+                    None => {
+                        dst[0] = nodata;
+                        dst[1] = nodata;
+                        dst[2] = nodata;
+                    }
+                }
+            }
+        }
+        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+            unreachable!(
+                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
+            )
+        }
+    }
+}
+
 /// Fused stretch, gamma, NaN-masking, and RGBA8/RGB8 interleaving pass over one tile.
 #[allow(clippy::too_many_arguments)]
 fn encode_per_channel_rgb_tile(
@@ -112,8 +165,6 @@ fn encode_per_channel_rgb_tile(
     let n = r.len();
     debug_assert_eq!(g.len(), n);
     debug_assert_eq!(b.len(), n);
-    let spp = format.samples_per_pixel();
-    debug_assert_eq!(out.len(), n * spp);
 
     let inv_span_r = 1.0 / (stretch_r.max - stretch_r.min);
     let inv_span_g = 1.0 / (stretch_g.max - stretch_g.min);
@@ -125,71 +176,27 @@ fn encode_per_channel_rgb_tile(
     let inv_gamma_g = 1.0 / stretch_g.gamma;
     let inv_gamma_b = 1.0 / stretch_b.gamma;
 
-    match format {
-        PixelFormat::Rgba8 => {
-            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                let rv = r[i];
-                let gv = g[i];
-                let bv = b[i];
-                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                    dst[0] = 0;
-                    dst[1] = 0;
-                    dst[2] = 0;
-                    dst[3] = 0;
-                } else {
-                    let mut tr = ((rv - stretch_r.min) * inv_span_r).clamp(0.0, 1.0);
-                    let mut tg = ((gv - stretch_g.min) * inv_span_g).clamp(0.0, 1.0);
-                    let mut tb = ((bv - stretch_b.min) * inv_span_b).clamp(0.0, 1.0);
-                    if use_gamma_r {
-                        tr = tr.powf(inv_gamma_r);
-                    }
-                    if use_gamma_g {
-                        tg = tg.powf(inv_gamma_g);
-                    }
-                    if use_gamma_b {
-                        tb = tb.powf(inv_gamma_b);
-                    }
-                    dst[0] = quantize_unit_to_u8(tr);
-                    dst[1] = quantize_unit_to_u8(tg);
-                    dst[2] = quantize_unit_to_u8(tb);
-                    dst[3] = 255;
-                }
-            }
+    pack_rgb_tile(n, format, out, |i| {
+        let rv = r[i];
+        let gv = g[i];
+        let bv = b[i];
+        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+            return None;
         }
-        PixelFormat::Rgb8 { nodata } => {
-            for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                let rv = r[i];
-                let gv = g[i];
-                let bv = b[i];
-                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                    dst[0] = nodata;
-                    dst[1] = nodata;
-                    dst[2] = nodata;
-                } else {
-                    let mut tr = ((rv - stretch_r.min) * inv_span_r).clamp(0.0, 1.0);
-                    let mut tg = ((gv - stretch_g.min) * inv_span_g).clamp(0.0, 1.0);
-                    let mut tb = ((bv - stretch_b.min) * inv_span_b).clamp(0.0, 1.0);
-                    if use_gamma_r {
-                        tr = tr.powf(inv_gamma_r);
-                    }
-                    if use_gamma_g {
-                        tg = tg.powf(inv_gamma_g);
-                    }
-                    if use_gamma_b {
-                        tb = tb.powf(inv_gamma_b);
-                    }
-                    dst[0] = quantize_unit_to_u8(tr);
-                    dst[1] = quantize_unit_to_u8(tg);
-                    dst[2] = quantize_unit_to_u8(tb);
-                }
-            }
+        let mut tr = ((rv - stretch_r.min) * inv_span_r).clamp(0.0, 1.0);
+        let mut tg = ((gv - stretch_g.min) * inv_span_g).clamp(0.0, 1.0);
+        let mut tb = ((bv - stretch_b.min) * inv_span_b).clamp(0.0, 1.0);
+        if use_gamma_r {
+            tr = tr.powf(inv_gamma_r);
         }
-        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
-            unreachable!(
-                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
-            )
+        if use_gamma_g {
+            tg = tg.powf(inv_gamma_g);
         }
-    }
+        if use_gamma_b {
+            tb = tb.powf(inv_gamma_b);
+        }
+        Some([tr, tg, tb])
+    });
 }
 
 /// Visual enhancement applied to a single scalar physical channel.
@@ -231,110 +238,69 @@ pub fn encode_scalar_tile(
     }
 
     match enhancement {
-        ScalarEnhancement::Linear(stretch) => match format {
-            PixelFormat::Gray8 { nodata } => {
-                let inv_span = 1.0 / (stretch.max - stretch.min);
-                let use_gamma = (stretch.gamma - 1.0).abs() > 1e-6;
-                let inv_gamma = 1.0 / stretch.gamma;
-                for (i, dst) in out.iter_mut().enumerate() {
-                    let v = values[i];
-                    if v.is_nan() {
-                        *dst = nodata;
-                    } else {
-                        let mut t = ((v - stretch.min) * inv_span).clamp(0.0, 1.0);
-                        if use_gamma {
-                            t = t.powf(inv_gamma);
-                        }
-                        *dst = quantize_unit_to_u8(t);
+        ScalarEnhancement::Linear(stretch) => {
+            let inv_span = 1.0 / (stretch.max - stretch.min);
+            let use_gamma = (stretch.gamma - 1.0).abs() > 1e-6;
+            let inv_gamma = 1.0 / stretch.gamma;
+            let eval = |v: f32| {
+                let mut t = ((v - stretch.min) * inv_span).clamp(0.0, 1.0);
+                if use_gamma {
+                    t = t.powf(inv_gamma);
+                }
+                t
+            };
+            match format {
+                PixelFormat::Gray8 { nodata } => {
+                    for (i, dst) in out.iter_mut().enumerate() {
+                        let v = values[i];
+                        *dst = if v.is_nan() {
+                            nodata
+                        } else {
+                            quantize_unit_to_u8(eval(v))
+                        };
                     }
                 }
+                PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                    pack_rgb_tile(n, format, out, |i| {
+                        let v = values[i];
+                        if v.is_nan() {
+                            None
+                        } else {
+                            let t = eval(v);
+                            Some([t, t, t])
+                        }
+                    });
+                }
+                PixelFormat::Float32 => unreachable!(),
             }
-            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
-                encode_per_channel_rgb_tile(
-                    values, values, values, *stretch, *stretch, *stretch, format, out,
-                );
-            }
-            PixelFormat::Float32 => unreachable!(),
-        },
+        }
         ScalarEnhancement::PiecewiseLinear(pw) => match format {
             PixelFormat::Gray8 { nodata } => {
                 for (i, dst) in out.iter_mut().enumerate() {
                     let v = values[i];
-                    if v.is_nan() {
-                        *dst = nodata;
+                    *dst = if v.is_nan() {
+                        nodata
                     } else {
-                        *dst = quantize_unit_to_u8(pw.apply_pixel(v));
-                    }
+                        quantize_unit_to_u8(pw.apply_pixel(v))
+                    };
                 }
             }
-            PixelFormat::Rgba8 => {
-                for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                pack_rgb_tile(n, format, out, |i| {
                     let v = values[i];
                     if v.is_nan() {
-                        dst[0] = 0;
-                        dst[1] = 0;
-                        dst[2] = 0;
-                        dst[3] = 0;
+                        None
                     } else {
-                        let q = quantize_unit_to_u8(pw.apply_pixel(v));
-                        dst[0] = q;
-                        dst[1] = q;
-                        dst[2] = q;
-                        dst[3] = 255;
+                        let t = pw.apply_pixel(v);
+                        Some([t, t, t])
                     }
-                }
-            }
-            PixelFormat::Rgb8 { nodata } => {
-                for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                    let v = values[i];
-                    if v.is_nan() {
-                        dst[0] = nodata;
-                        dst[1] = nodata;
-                        dst[2] = nodata;
-                    } else {
-                        let q = quantize_unit_to_u8(pw.apply_pixel(v));
-                        dst[0] = q;
-                        dst[1] = q;
-                        dst[2] = q;
-                    }
-                }
+                });
             }
             PixelFormat::Float32 => unreachable!(),
         },
         ScalarEnhancement::Colormap(colormap) => match format {
-            PixelFormat::Rgba8 => {
-                for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                    match colormap.map_pixel(values[i]) {
-                        Some(rgb) => {
-                            dst[0] = quantize_unit_to_u8(rgb[0]);
-                            dst[1] = quantize_unit_to_u8(rgb[1]);
-                            dst[2] = quantize_unit_to_u8(rgb[2]);
-                            dst[3] = 255;
-                        }
-                        None => {
-                            dst[0] = 0;
-                            dst[1] = 0;
-                            dst[2] = 0;
-                            dst[3] = 0;
-                        }
-                    }
-                }
-            }
-            PixelFormat::Rgb8 { nodata } => {
-                for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                    match colormap.map_pixel(values[i]) {
-                        Some(rgb) => {
-                            dst[0] = quantize_unit_to_u8(rgb[0]);
-                            dst[1] = quantize_unit_to_u8(rgb[1]);
-                            dst[2] = quantize_unit_to_u8(rgb[2]);
-                        }
-                        None => {
-                            dst[0] = nodata;
-                            dst[1] = nodata;
-                            dst[2] = nodata;
-                        }
-                    }
-                }
+            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                pack_rgb_tile(n, format, out, |i| colormap.map_pixel(values[i]));
             }
             PixelFormat::Gray8 { .. } => {
                 unreachable!(
@@ -593,48 +559,14 @@ pub fn encode_unit_rgb_tile(
     let n = r.len();
     debug_assert_eq!(g.len(), n);
     debug_assert_eq!(b.len(), n);
-    debug_assert_eq!(out.len(), n * format.samples_per_pixel());
-    match format {
-        PixelFormat::Rgba8 => {
-            for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                let rv = r[i];
-                let gv = g[i];
-                let bv = b[i];
-                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                    dst[0] = 0;
-                    dst[1] = 0;
-                    dst[2] = 0;
-                    dst[3] = 0;
-                } else {
-                    dst[0] = quantize_unit_to_u8(rv);
-                    dst[1] = quantize_unit_to_u8(gv);
-                    dst[2] = quantize_unit_to_u8(bv);
-                    dst[3] = 255;
-                }
-            }
+    pack_rgb_tile(n, format, out, |i| {
+        let (rv, gv, bv) = (r[i], g[i], b[i]);
+        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+            None
+        } else {
+            Some([rv, gv, bv])
         }
-        PixelFormat::Rgb8 { nodata } => {
-            for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                let rv = r[i];
-                let gv = g[i];
-                let bv = b[i];
-                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                    dst[0] = nodata;
-                    dst[1] = nodata;
-                    dst[2] = nodata;
-                } else {
-                    dst[0] = quantize_unit_to_u8(rv);
-                    dst[1] = quantize_unit_to_u8(gv);
-                    dst[2] = quantize_unit_to_u8(bv);
-                }
-            }
-        }
-        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
-            unreachable!(
-                "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
-            )
-        }
-    }
+    });
 }
 
 /// Single RGB control point along a piecewise-linear colormap.
@@ -809,103 +741,36 @@ pub fn encode_rgb_tile(
     format: PixelFormat,
     out: &mut [u8],
 ) {
+    let n = r.len();
+    debug_assert_eq!(g.len(), n);
+    debug_assert_eq!(b.len(), n);
     match enhancement {
         RgbEnhancement::PerChannel { red, green, blue } => {
             encode_per_channel_rgb_tile(r, g, b, *red, *green, *blue, format, out);
         }
         RgbEnhancement::CiraStretch => {
-            let n = r.len();
-            debug_assert_eq!(g.len(), n);
-            debug_assert_eq!(b.len(), n);
-            debug_assert_eq!(out.len(), n * format.samples_per_pixel());
-            match format {
-                PixelFormat::Rgba8 => {
-                    for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                        let rv = r[i];
-                        let gv = g[i];
-                        let bv = b[i];
-                        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                            dst[0] = 0;
-                            dst[1] = 0;
-                            dst[2] = 0;
-                            dst[3] = 0;
-                        } else {
-                            dst[0] = quantize_unit_to_u8(cira_stretch_pixel(rv));
-                            dst[1] = quantize_unit_to_u8(cira_stretch_pixel(gv));
-                            dst[2] = quantize_unit_to_u8(cira_stretch_pixel(bv));
-                            dst[3] = 255;
-                        }
-                    }
+            pack_rgb_tile(n, format, out, |i| {
+                let (rv, gv, bv) = (r[i], g[i], b[i]);
+                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+                    None
+                } else {
+                    Some([
+                        cira_stretch_pixel(rv),
+                        cira_stretch_pixel(gv),
+                        cira_stretch_pixel(bv),
+                    ])
                 }
-                PixelFormat::Rgb8 { nodata } => {
-                    for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                        let rv = r[i];
-                        let gv = g[i];
-                        let bv = b[i];
-                        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                            dst[0] = nodata;
-                            dst[1] = nodata;
-                            dst[2] = nodata;
-                        } else {
-                            dst[0] = quantize_unit_to_u8(cira_stretch_pixel(rv));
-                            dst[1] = quantize_unit_to_u8(cira_stretch_pixel(gv));
-                            dst[2] = quantize_unit_to_u8(cira_stretch_pixel(bv));
-                        }
-                    }
-                }
-                PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
-                    unreachable!(
-                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
-                    )
-                }
-            }
+            });
         }
         RgbEnhancement::PiecewiseLinear(pw) => {
-            let n = r.len();
-            debug_assert_eq!(g.len(), n);
-            debug_assert_eq!(b.len(), n);
-            debug_assert_eq!(out.len(), n * format.samples_per_pixel());
-            match format {
-                PixelFormat::Rgba8 => {
-                    for (i, dst) in out.chunks_exact_mut(4).enumerate() {
-                        let rv = r[i];
-                        let gv = g[i];
-                        let bv = b[i];
-                        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                            dst[0] = 0;
-                            dst[1] = 0;
-                            dst[2] = 0;
-                            dst[3] = 0;
-                        } else {
-                            dst[0] = quantize_unit_to_u8(pw.apply_pixel(rv));
-                            dst[1] = quantize_unit_to_u8(pw.apply_pixel(gv));
-                            dst[2] = quantize_unit_to_u8(pw.apply_pixel(bv));
-                            dst[3] = 255;
-                        }
-                    }
+            pack_rgb_tile(n, format, out, |i| {
+                let (rv, gv, bv) = (r[i], g[i], b[i]);
+                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+                    None
+                } else {
+                    Some([pw.apply_pixel(rv), pw.apply_pixel(gv), pw.apply_pixel(bv)])
                 }
-                PixelFormat::Rgb8 { nodata } => {
-                    for (i, dst) in out.chunks_exact_mut(3).enumerate() {
-                        let rv = r[i];
-                        let gv = g[i];
-                        let bv = b[i];
-                        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
-                            dst[0] = nodata;
-                            dst[1] = nodata;
-                            dst[2] = nodata;
-                        } else {
-                            dst[0] = quantize_unit_to_u8(pw.apply_pixel(rv));
-                            dst[1] = quantize_unit_to_u8(pw.apply_pixel(gv));
-                            dst[2] = quantize_unit_to_u8(pw.apply_pixel(bv));
-                        }
-                    }
-                }
-                PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
-                    unreachable!(
-                        "RGB tile encoder called with single-band PixelFormat; check CompositeRecipe::validate_format first"
-                    )
-                }
-            }
+            });
         }
     }
 }
