@@ -195,9 +195,11 @@ pub struct CompositeScratch {
     pub r: Vec<f32>,
     pub g: Vec<f32>,
     pub b: Vec<f32>,
+    pub tmp: Vec<f32>,
     pub aux_red_sunz: Vec<f32>,
     pub aux_nir: Vec<f32>,
     pub aux_ndvi_red: Vec<f32>,
+    pub aux_syn_blue: Vec<f32>,
     pub guide_low: Vec<f32>,
     pub night_r: Vec<f32>,
     pub night_g: Vec<f32>,
@@ -218,8 +220,8 @@ impl CompositeScratch {
 
     fn resize_true_color(&mut self, pixel_count: usize) {
         self.resize(pixel_count);
+        self.tmp.resize(pixel_count, 0.0);
         self.aux_red_sunz.resize(pixel_count, 0.0);
-        self.aux_nir.resize(pixel_count, 0.0);
     }
 
     fn resize_day_night(&mut self, pixel_count: usize) {
@@ -358,6 +360,12 @@ fn require_band_plane<'a>(bands: &BandTileMap<'a>, band: &BandKey, n: usize) -> 
     Ok(src)
 }
 
+#[derive(Copy, Clone, Debug)]
+enum RayleighAttenuationRef<'a> {
+    SelfSunz,
+    External(&'a [f32]),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_solar_modifiers(
     raw: &[f32],
@@ -366,7 +374,7 @@ fn apply_solar_modifiers(
     spec: &TrueColorSpec,
     angles: Option<&TileAngles>,
     rayleigh: Option<&RayleighBandSet>,
-    red_sunz_ref: Option<&[f32]>,
+    red_sunz_ref: RayleighAttenuationRef<'_>,
     tmp: &mut [f32],
     out: &mut [f32],
 ) -> Result<()> {
@@ -386,7 +394,11 @@ fn apply_solar_modifiers(
         let ray_src = ray_set.get(band).ok_or_else(|| {
             ComposatError::Modifier(format!("missing Rayleigh LUT/source for band {band}"))
         })?;
-        rayleigh_correct_slice(tmp, red_sunz_ref, ang, ray_src, spec.rayleigh, out);
+        let att_ref = match red_sunz_ref {
+            RayleighAttenuationRef::SelfSunz => Some(&*tmp),
+            RayleighAttenuationRef::External(slice) => Some(slice),
+        };
+        rayleigh_correct_slice(tmp, att_ref, ang, ray_src, spec.rayleigh, out);
     } else {
         out.copy_from_slice(tmp);
     }
@@ -502,50 +514,17 @@ fn eval_true_color_planes(
 
     // 1. Red channel: SunZ -> aux_red_sunz (kept un-reduced for Rayleigh cloud attenuation).
     let raw_r = require_band_plane(bands, &spec.red.band, pixel_count)?;
-    if has_mod(&spec.red.modifiers, ModifierKind::SunzCorrected) {
-        let ang = angles.expect("validated above");
-        sunz_correct_slice(
-            raw_r,
-            &ang.sun_zenith[..pixel_count],
-            spec.sunz,
-            &mut scratch.aux_red_sunz[..pixel_count],
-        );
-    } else {
-        scratch.aux_red_sunz[..pixel_count].copy_from_slice(raw_r);
-    }
-    if has_mod(&spec.red.modifiers, ModifierKind::RayleighCorrected) {
-        let ang = angles.expect("validated above");
-        let ray_set = ctx.rayleigh.ok_or_else(|| {
-            ComposatError::Modifier(format!(
-                "missing RayleighBandSet for red band {}",
-                spec.red.band
-            ))
-        })?;
-        let ray_src = ray_set.get(&spec.red.band).ok_or_else(|| {
-            ComposatError::Modifier(format!(
-                "missing Rayleigh LUT/source for red band {}",
-                spec.red.band
-            ))
-        })?;
-        rayleigh_correct_slice(
-            &scratch.aux_red_sunz[..pixel_count],
-            Some(&scratch.aux_red_sunz[..pixel_count]),
-            ang,
-            ray_src,
-            spec.rayleigh,
-            &mut scratch.r[..pixel_count],
-        );
-    } else {
-        scratch.r[..pixel_count].copy_from_slice(&scratch.aux_red_sunz[..pixel_count]);
-    }
-    if has_mod(&spec.red.modifiers, ModifierKind::SunzReduced) {
-        let ang = angles.expect("validated above");
-        sunz_reduce_in_place(
-            &mut scratch.r[..pixel_count],
-            &ang.sun_zenith[..pixel_count],
-            spec.sunz_reducer,
-        );
-    }
+    apply_solar_modifiers(
+        raw_r,
+        &spec.red.band,
+        &spec.red.modifiers,
+        spec,
+        angles,
+        ctx.rayleigh,
+        RayleighAttenuationRef::SelfSunz,
+        &mut scratch.aux_red_sunz[..pixel_count],
+        &mut scratch.r[..pixel_count],
+    )?;
 
     // 2. Blue channel: SunZ -> Rayleigh (attenuated by aux_red_sunz) -> optional SunZ reduce.
     let raw_b = require_band_plane(bands, &spec.blue.band, pixel_count)?;
@@ -556,8 +535,8 @@ fn eval_true_color_planes(
         spec,
         angles,
         ctx.rayleigh,
-        Some(&scratch.aux_red_sunz[..pixel_count]),
-        &mut scratch.aux_nir[..pixel_count],
+        RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+        &mut scratch.tmp[..pixel_count],
         &mut scratch.b[..pixel_count],
     )?;
 
@@ -572,8 +551,8 @@ fn eval_true_color_planes(
                 spec,
                 angles,
                 ctx.rayleigh,
-                Some(&scratch.aux_red_sunz[..pixel_count]),
-                &mut scratch.aux_nir[..pixel_count],
+                RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+                &mut scratch.tmp[..pixel_count],
                 &mut scratch.g[..pixel_count],
             )?;
         }
@@ -591,13 +570,14 @@ fn eval_true_color_planes(
                 spec,
                 angles,
                 ctx.rayleigh,
-                Some(&scratch.aux_red_sunz[..pixel_count]),
-                &mut scratch.aux_nir[..pixel_count],
+                RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+                &mut scratch.tmp[..pixel_count],
                 &mut scratch.g[..pixel_count],
             )?;
 
             // NIR receives SunZ correction (and optional SunZ reduction), no Rayleigh scattering.
             let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+            scratch.aux_nir.resize(pixel_count, 0.0);
             apply_nir_modifiers(
                 raw_nir,
                 modifiers,
@@ -630,12 +610,13 @@ fn eval_true_color_planes(
                 spec,
                 angles,
                 ctx.rayleigh,
-                Some(&scratch.aux_red_sunz[..pixel_count]),
-                &mut scratch.aux_nir[..pixel_count],
+                RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+                &mut scratch.tmp[..pixel_count],
                 &mut scratch.g[..pixel_count],
             )?;
 
             let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+            scratch.aux_nir.resize(pixel_count, 0.0);
             apply_nir_modifiers(
                 raw_nir,
                 modifiers,
@@ -650,8 +631,6 @@ fn eval_true_color_planes(
             } else {
                 let raw_ndvi_red = require_band_plane(bands, red, pixel_count)?;
                 scratch.aux_ndvi_red.resize(pixel_count, 0.0);
-                // Reuse `guide_low` temporarily as staging buffer.
-                scratch.guide_low.resize(pixel_count, 0.0);
                 apply_solar_modifiers(
                     raw_ndvi_red,
                     red,
@@ -659,8 +638,8 @@ fn eval_true_color_planes(
                     spec,
                     angles,
                     ctx.rayleigh,
-                    Some(&scratch.aux_red_sunz[..pixel_count]),
-                    &mut scratch.guide_low[..pixel_count],
+                    RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+                    &mut scratch.tmp[..pixel_count],
                     &mut scratch.aux_ndvi_red[..pixel_count],
                 )?;
                 &scratch.aux_ndvi_red[..pixel_count]
@@ -710,7 +689,6 @@ fn eval_true_color_planes(
             } else {
                 let raw_syn_red = require_band_plane(bands, red, pixel_count)?;
                 scratch.aux_ndvi_red.resize(pixel_count, 0.0);
-                scratch.guide_low.resize(pixel_count, 0.0);
                 apply_solar_modifiers(
                     raw_syn_red,
                     red,
@@ -718,8 +696,8 @@ fn eval_true_color_planes(
                     spec,
                     angles,
                     ctx.rayleigh,
-                    Some(&scratch.aux_red_sunz[..pixel_count]),
-                    &mut scratch.guide_low[..pixel_count],
+                    RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+                    &mut scratch.tmp[..pixel_count],
                     &mut scratch.aux_ndvi_red[..pixel_count],
                 )?;
                 &scratch.aux_ndvi_red[..pixel_count]
@@ -729,8 +707,7 @@ fn eval_true_color_planes(
                 &scratch.b[..pixel_count]
             } else {
                 let raw_syn_blue = require_band_plane(bands, blue, pixel_count)?;
-                scratch.night_r.resize(pixel_count, 0.0);
-                scratch.guide_low.resize(pixel_count, 0.0);
+                scratch.aux_syn_blue.resize(pixel_count, 0.0);
                 apply_solar_modifiers(
                     raw_syn_blue,
                     blue,
@@ -738,15 +715,16 @@ fn eval_true_color_planes(
                     spec,
                     angles,
                     ctx.rayleigh,
-                    Some(&scratch.aux_red_sunz[..pixel_count]),
-                    &mut scratch.guide_low[..pixel_count],
-                    &mut scratch.night_r[..pixel_count],
+                    RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+                    &mut scratch.tmp[..pixel_count],
+                    &mut scratch.aux_syn_blue[..pixel_count],
                 )?;
-                &scratch.night_r[..pixel_count]
+                &scratch.aux_syn_blue[..pixel_count]
             };
 
             // NIR receives SunZ correction (and optional SunZ reduction), NO Rayleigh scattering.
             let raw_nir = require_band_plane(bands, nir, pixel_count)?;
+            scratch.aux_nir.resize(pixel_count, 0.0);
             apply_nir_modifiers(
                 raw_nir,
                 modifiers,

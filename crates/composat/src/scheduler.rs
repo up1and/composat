@@ -14,7 +14,7 @@ use crate::enhancer::PixelFormat;
 use crate::error::{Result, ComposatError};
 use crate::geo::{
     fill_tile_angles, solar_position_from_mjd, AreaDefinition, CrsDescriptor, SatellitePosition,
-    TileAngles, DEFAULT_ANGLE_COARSE_STEP,
+    SolarPosition, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
 use crate::modifier::{RayleighBandSet, RayleighMode};
 use crate::reader::BandAccessPattern;
@@ -116,6 +116,73 @@ struct RenderedTile {
     bytes: Vec<u8>,
 }
 
+/// Shared immutable inputs for evaluating one tile/strip across tiled and streaming modes.
+#[derive(Copy, Clone)]
+struct TileEvalEnv<'a> {
+    recipe: &'a CompositeRecipe,
+    required_bands: &'a [BandKey],
+    target_area: &'a AreaDefinition,
+    sun_sat: Option<(SolarPosition, SatellitePosition)>,
+    angle_coarse_step: usize,
+    rayleigh: Option<&'a RayleighBandSet>,
+    enable_sharpen: bool,
+    night_background: Option<&'a NightBackground>,
+    nir_wavelength_um: f64,
+    format: PixelFormat,
+}
+
+impl TileEvalEnv<'_> {
+    fn eval_rect(
+        &self,
+        rect: TileRect,
+        band_planes: &[Vec<f32>],
+        angles_buf: &mut TileAngles,
+        comp_scratch: &mut CompositeScratch,
+        out_bytes: &mut [u8],
+    ) -> Result<()> {
+        let px_count = rect.pixel_count();
+        let angles_opt = if let Some((sun, sat)) = self.sun_sat {
+            fill_tile_angles(
+                self.target_area,
+                rect,
+                sun,
+                sat,
+                self.angle_coarse_step,
+                angles_buf,
+            );
+            Some(&*angles_buf)
+        } else {
+            None
+        };
+
+        let mut tile_map = BandTileMap::new();
+        for (bi, band) in self.required_bands.iter().enumerate() {
+            tile_map.insert(band.clone(), &band_planes[bi][..px_count]);
+        }
+
+        let ctx = CompositeContext {
+            tile_width: rect.width,
+            tile_height: rect.height,
+            angles: angles_opt,
+            rayleigh: self.rayleigh,
+            enable_sharpen: self.enable_sharpen,
+            target_area: Some(self.target_area),
+            tile_origin: (rect.x, rect.y),
+            night_background: self.night_background,
+            nir_wavelength_um: self.nir_wavelength_um,
+        };
+
+        evaluate_composite_tile_with_context(
+            self.recipe,
+            &tile_map,
+            ctx,
+            self.format,
+            comp_scratch,
+            out_bytes,
+        )
+    }
+}
+
 /// Pull-based fused tile/strip execution engine with bounded backpressure.
 pub struct TileScheduler;
 
@@ -189,6 +256,19 @@ impl TileScheduler {
             && recipe.sharpen_enabled()
             && target_pixel_size_m(target_area) <= 750.0;
 
+        let eval_env = TileEvalEnv {
+            recipe,
+            required_bands: &required_bands,
+            target_area,
+            sun_sat,
+            angle_coarse_step: options.angle_coarse_step,
+            rayleigh: rayleigh_set.as_deref(),
+            enable_sharpen,
+            night_background: options.night_background.as_deref(),
+            nir_wavelength_um,
+            format: options.format,
+        };
+
         // Zero-temp-file fast path for stripped native GEOS same-resolution streaming.
         let all_native_direct = band_resamplers
             .iter()
@@ -202,16 +282,10 @@ impl TileScheduler {
                 let t_render = Instant::now();
                 let mut stats = Self::render_native_streaming(
                     store,
-                    recipe,
-                    &required_bands,
-                    target_area,
                     rows_per_strip,
-                    &options,
-                    sun_sat,
-                    rayleigh_set.as_deref(),
+                    options.calib_mode,
+                    &eval_env,
                     used_analytic_rayleigh,
-                    enable_sharpen,
-                    nir_wavelength_um,
                     writer.as_mut(),
                 )?;
                 let t_fin = Instant::now();
@@ -269,11 +343,7 @@ impl TileScheduler {
         let max_tile_bytes = max_tile_pixels.saturating_mul(bpp).max(1);
         let channel_cap = ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2));
         let (tx, rx) = bounded::<RenderedTile>(channel_cap);
-        let rayleigh_ref = rayleigh_set.as_deref();
-        let night_bg_ref = options.night_background.as_deref();
-        let angle_step = options.angle_coarse_step;
         let resample_method = options.resample_method;
-        let format = options.format;
 
         let owned_pool;
         let pool: &rayon::ThreadPool = match options.thread_pool.as_ref() {
@@ -364,43 +434,11 @@ impl TileScheduler {
                                 }
                             }
 
-                            let angles_opt = if let Some((sun, sat)) = sun_sat {
-                                fill_tile_angles(
-                                    target_area,
-                                    job.rect,
-                                    sun,
-                                    sat,
-                                    angle_step,
-                                    angles_buf,
-                                );
-                                Some(&*angles_buf)
-                            } else {
-                                None
-                            };
-
-                            let mut tile_map = BandTileMap::new();
-                            for (bi, band) in required_bands.iter().enumerate() {
-                                tile_map.insert(band.clone(), &band_planes[bi][..px_count]);
-                            }
-
-                            let ctx = CompositeContext {
-                                tile_width: job.rect.width,
-                                tile_height: job.rect.height,
-                                angles: angles_opt,
-                                rayleigh: rayleigh_ref,
-                                enable_sharpen,
-                                target_area: Some(target_area),
-                                tile_origin: (job.rect.x, job.rect.y),
-                                night_background: night_bg_ref,
-                                nir_wavelength_um,
-                            };
-
                             let mut out_bytes = vec![0u8; px_count * bpp];
-                            evaluate_composite_tile_with_context(
-                                recipe,
-                                &tile_map,
-                                ctx,
-                                format,
+                            eval_env.eval_rect(
+                                job.rect,
+                                band_planes,
+                                angles_buf,
                                 comp_scratch,
                                 &mut out_bytes,
                             )?;
@@ -448,35 +486,28 @@ impl TileScheduler {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_native_streaming(
         store: &BandStore,
-        recipe: &CompositeRecipe,
-        required_bands: &[BandKey],
-        target_area: &AreaDefinition,
         rows_per_strip: usize,
-        options: &ScheduleOptions,
-        sun_sat: Option<(crate::geo::SolarPosition, SatellitePosition)>,
-        rayleigh_set: Option<&RayleighBandSet>,
+        calib_mode: CalibMode,
+        eval_env: &TileEvalEnv<'_>,
         used_analytic_rayleigh: bool,
-        enable_sharpen: bool,
-        nir_wavelength_um: f64,
         writer: &mut dyn ImageWriter,
     ) -> Result<RenderStats> {
-        let width = target_area.width();
-        let height = target_area.height();
-        let bpp = options.format.bytes_per_pixel();
-        let calib_target = recipe.calibration_target();
+        let width = eval_env.target_area.width();
+        let height = eval_env.target_area.height();
+        let bpp = eval_env.format.bytes_per_pixel();
+        let calib_target = eval_env.recipe.calibration_target();
 
-        let mut streams = Vec::with_capacity(required_bands.len());
-        let mut luts = Vec::with_capacity(required_bands.len());
-        for band in required_bands {
+        let mut streams = Vec::with_capacity(eval_env.required_bands.len());
+        let mut luts = Vec::with_capacity(eval_env.required_bands.len());
+        for band in eval_env.required_bands {
             let source = store.open_band(band)?;
-            luts.push(source.build_calibrator(options.calib_mode, calib_target)?);
+            luts.push(source.build_calibrator(calib_mode, calib_target)?);
             streams.push(store.stream_rows(band, rows_per_strip)?);
         }
 
-        let mut band_planes = vec![Vec::<f32>::new(); required_bands.len()];
+        let mut band_planes = vec![Vec::<f32>::new(); eval_env.required_bands.len()];
         let mut comp_scratch = CompositeScratch::new();
         let mut angles_buf = TileAngles::new();
         let mut out_bytes = Vec::new();
@@ -506,7 +537,7 @@ impl TileScheduler {
                         if active_rows.is_some() {
                             return Err(ComposatError::Store(format!(
                                 "band {} ended early at strip {strip_idx}",
-                                required_bands[bi]
+                                eval_env.required_bands[bi]
                             )));
                         }
                     }
@@ -518,44 +549,12 @@ impl TileScheduler {
             };
 
             let px_count = width * rows;
-            let angles_opt = if let Some((sun, sat)) = sun_sat {
-                let rect = TileRect::new(0, cur_y, width, rows);
-                fill_tile_angles(
-                    target_area,
-                    rect,
-                    sun,
-                    sat,
-                    options.angle_coarse_step,
-                    &mut angles_buf,
-                );
-                Some(&angles_buf)
-            } else {
-                None
-            };
-
-            let mut tile_map = BandTileMap::new();
-            for (bi, band) in required_bands.iter().enumerate() {
-                tile_map.insert(band.clone(), &band_planes[bi][..px_count]);
-            }
-
-            let ctx = CompositeContext {
-                tile_width: width,
-                tile_height: rows,
-                angles: angles_opt,
-                rayleigh: rayleigh_set,
-                enable_sharpen,
-                target_area: Some(target_area),
-                tile_origin: (0, cur_y),
-                night_background: options.night_background.as_deref(),
-                nir_wavelength_um,
-            };
-
             out_bytes.resize(px_count * bpp, 0);
-            evaluate_composite_tile_with_context(
-                recipe,
-                &tile_map,
-                ctx,
-                options.format,
+            let rect = TileRect::new(0, cur_y, width, rows);
+            eval_env.eval_rect(
+                rect,
+                &band_planes,
+                &mut angles_buf,
                 &mut comp_scratch,
                 &mut out_bytes,
             )?;
@@ -570,7 +569,7 @@ impl TileScheduler {
             height,
             used_native_streaming: true,
             used_analytic_rayleigh,
-            sharpened: enable_sharpen,
+            sharpened: eval_env.enable_sharpen,
             prepare_elapsed: Duration::ZERO,
             render_elapsed: Duration::ZERO,
             finalize_elapsed: Duration::ZERO,
