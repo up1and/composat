@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::{Args, ValueEnum};
-use composat::store::DEFAULT_LRU_BUDGET_BYTES;
+use clap::Args;
+use composat::store::parse_memory_limit_bytes;
 use composat::writer::BIGTIFF_AUTO_THRESHOLD_BYTES;
 use composat::{
     BandStoreMode, BigTiffMode, CalibMode, Compression, PixelFormat, RayleighMode, RenderOptions,
@@ -10,20 +10,6 @@ use composat::{
 };
 
 use super::{AreaArgs, CliResult};
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-pub enum CliTiffLayout {
-    Tiled,
-    Stripped,
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-pub enum CliPixelFormat {
-    Rgba8,
-    Rgb8,
-    Gray8,
-    Float32,
-}
 
 #[derive(Args)]
 pub struct RenderArgs {
@@ -41,9 +27,9 @@ pub struct RenderArgs {
     pub out_dir: Option<PathBuf>,
     #[command(flatten)]
     pub area: AreaArgs,
-    /// Output GeoTIFF block layout (defaults to `tiled`, or `stripped` when `--streaming` is set).
-    #[arg(long, value_enum)]
-    pub layout: Option<CliTiffLayout>,
+    /// Output GeoTIFF block layout (`tiled` or `stripped`; defaults to `tiled`, or `stripped` when `--streaming` is set).
+    #[arg(long)]
+    pub layout: Option<TiffLayout>,
     /// Use zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`).
     #[arg(long, default_value_t = false)]
     pub streaming: bool,
@@ -53,9 +39,9 @@ pub struct RenderArgs {
     /// GeoTIFF compression codec (`deflate`, `zstd`, `lzw`, or `none`; pure Rust).
     #[arg(long, default_value = "deflate")]
     pub compression: Compression,
-    /// Output pixel format (`gray8` and `float32` require single-band recipes or band codes like `B13`).
-    #[arg(long, value_enum, default_value_t = CliPixelFormat::Rgba8)]
-    pub format: CliPixelFormat,
+    /// Output pixel format (`rgba8`, `rgb8`, `gray8`, or `float32`; `gray8`/`float32` require single-band recipes or band codes like `B13`).
+    #[arg(long, default_value = "rgba8")]
+    pub format: PixelFormat,
     /// NoData value written in `rgb8` and `gray8` modes (`GDAL_NODATA`).
     #[arg(long, default_value_t = 0)]
     pub nodata: u8,
@@ -119,31 +105,29 @@ pub fn run(args: RenderArgs) -> CliResult {
         if args.memory_limit.is_some() || args.cache_dir.is_some() {
             return Err("--streaming cannot be combined with --memory-limit or --cache-dir".into());
         }
-        if matches!(args.layout, Some(CliTiffLayout::Tiled)) {
+        if args.layout.is_some_and(TiffLayout::is_tiled) {
             return Err("--streaming requires stripped layout (cannot combine with --layout tiled)".into());
         }
     }
-    let effective_layout = args.layout.unwrap_or(if args.streaming {
-        CliTiffLayout::Stripped
-    } else {
-        CliTiffLayout::Tiled
-    });
-
-    let store_mode = if args.streaming {
-        BandStoreMode::NativeStreaming
-    } else {
-        match (args.memory_limit, args.cache_dir) {
-            (Some(spec), spill_dir) => BandStoreMode::MemoryBounded {
-                max_memory_bytes: parse_memory_limit_bytes(&spec)?,
-                spill_dir,
-            },
-            (None, Some(dir)) => BandStoreMode::Auto {
-                cache_dir: Some(dir),
-                lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
-            },
-            (None, None) => BandStoreMode::auto(),
-        }
+    let layout = match args.layout {
+        Some(l) => l.with_block_size(args.tile_size)?,
+        None if args.streaming => TiffLayout::stripped(args.tile_size)?,
+        None => TiffLayout::tiled(args.tile_size)?,
     };
+
+    let memory_bytes = args
+        .memory_limit
+        .as_deref()
+        .map(parse_memory_limit_bytes)
+        .transpose()?;
+    let mode_name = if args.streaming {
+        "streaming"
+    } else if memory_bytes.is_some() {
+        "memory"
+    } else {
+        "auto"
+    };
+    let store_mode = BandStoreMode::parse_with_options(mode_name, memory_bytes, args.cache_dir)?;
 
     let mut scene = Scene::open(&args.input)?.with_band_store(store_mode);
     if let Some(dir) = args.lut_dir {
@@ -169,22 +153,9 @@ pub fn run(args: RenderArgs) -> CliResult {
         target_area: None,
         enhancement: None,
         native_resolution_m: args.resolution,
-        layout: match effective_layout {
-            CliTiffLayout::Tiled => TiffLayout::Tiled {
-                tile_width: args.tile_size,
-                tile_height: args.tile_size,
-            },
-            CliTiffLayout::Stripped => TiffLayout::Stripped {
-                rows_per_strip: args.tile_size,
-            },
-        },
+        layout,
         compression: args.compression,
-        format: match args.format {
-            CliPixelFormat::Rgba8 => PixelFormat::Rgba8,
-            CliPixelFormat::Rgb8 => PixelFormat::Rgb8 { nodata: args.nodata },
-            CliPixelFormat::Gray8 => PixelFormat::Gray8 { nodata: args.nodata },
-            CliPixelFormat::Float32 => PixelFormat::Float32,
-        },
+        format: args.format.with_nodata(args.nodata),
         bigtiff: BigTiffMode::Auto,
         bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
         cog: args.cog,
@@ -308,27 +279,4 @@ fn parse_enhancement_overrides(
         out[idx] = Some(preset.to_string());
     }
     Ok(out)
-}
-
-fn parse_memory_limit_bytes(s: &str) -> Result<usize, Box<dyn std::error::Error>> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Err("empty --memory-limit value".into());
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    let (num_str, mult): (&str, usize) =
-        if let Some(n) = upper.strip_suffix("GIB").or_else(|| upper.strip_suffix('G')) {
-            (n, 1024 * 1024 * 1024)
-        } else if let Some(n) = upper.strip_suffix("MIB").or_else(|| upper.strip_suffix('M')) {
-            (n, 1024 * 1024)
-        } else if let Some(n) = upper.strip_suffix("KIB").or_else(|| upper.strip_suffix('K')) {
-            (n, 1024)
-        } else if let Some(n) = upper.strip_suffix('B') {
-            (n, 1)
-        } else {
-            // Bare integer interpreted as MiB for backwards compatibility.
-            (upper.as_str(), 1024 * 1024)
-        };
-    let value: usize = num_str.trim().parse()?;
-    Ok(value.saturating_mul(mult))
 }

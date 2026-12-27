@@ -87,8 +87,12 @@ impl RecipeRegistry {
             if let Some(base) = file.composites.get_mut(&name) {
                 base.apply_patch(patch);
             } else {
-                let created = RawCompositeSpec::from_patch(&name, patch)?;
-                file.composites.insert(name, created);
+                if patch.kind.is_none() {
+                    return Err(ComposatError::Recipe(format!(
+                        "sensor override '{name}': new composite requires a 'type' field"
+                    )));
+                }
+                file.composites.insert(name, patch);
             }
         }
 
@@ -174,7 +178,7 @@ impl RecipeRegistry {
         let mut pass1: Vec<(String, RawCompositeSpec)> = Vec::new();
         let mut pass2: Vec<(String, RawCompositeSpec)> = Vec::new();
         for (name, raw) in file.composites {
-            if raw.kind == "day_night" && raw.day.is_some() {
+            if raw.kind.as_deref() == Some("day_night") && raw.day.is_some() {
                 pass2.push((name, raw));
             } else {
                 pass1.push((name, raw));

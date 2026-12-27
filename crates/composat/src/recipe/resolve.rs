@@ -30,6 +30,35 @@ impl From<ComposatError> for ResolveError {
     }
 }
 
+fn parse_modifiers(
+    label: &str,
+    list: Option<&[String]>,
+    allow_rayleigh: bool,
+) -> Result<Vec<ModifierKind>> {
+    let Some(items) = list else {
+        return Ok(Vec::new());
+    };
+    let mut mods = Vec::with_capacity(items.len());
+    for item in items {
+        match item.trim() {
+            "sunz_corrected" => mods.push(ModifierKind::SunzCorrected),
+            "sunz_reduced" => mods.push(ModifierKind::SunzReduced),
+            "rayleigh_corrected" if allow_rayleigh => mods.push(ModifierKind::RayleighCorrected),
+            other => {
+                let expected = if allow_rayleigh {
+                    "'sunz_corrected', 'rayleigh_corrected', or 'sunz_reduced'"
+                } else {
+                    "'sunz_corrected' or 'sunz_reduced'"
+                };
+                return Err(ComposatError::Recipe(format!(
+                    "{label}: unsupported modifier '{other}' (expected {expected})"
+                )));
+            }
+        }
+    }
+    Ok(mods)
+}
+
 impl RecipeRegistry {
     fn resolve_band_ident(
         &self,
@@ -83,7 +112,12 @@ impl RecipeRegistry {
                 ))));
             }
         };
-        let kind = match raw.kind.as_str() {
+        let kind_str = raw.kind.as_deref().ok_or_else(|| {
+            ResolveError::Fatal(ComposatError::Recipe(format!(
+                "composite '{name}': missing required 'type' field"
+            )))
+        })?;
+        let kind = match kind_str {
             "rgb_diff" => {
                 let raw_r = raw.red.as_ref().ok_or_else(|| {
                     ComposatError::Recipe(format!("composite '{name}': missing required channel 'red'"))
@@ -151,7 +185,7 @@ impl RecipeRegistry {
         };
         Ok(CompositeRecipe {
             name: name.to_string(),
-            description: raw.description.clone(),
+            description: raw.description.clone().unwrap_or_default(),
             native_resolution_m: raw.native_resolution_m,
             calibration,
             kind,
@@ -163,36 +197,17 @@ impl RecipeRegistry {
         comp_name: &str,
         raw: &RawCompositeSpec,
     ) -> std::result::Result<TrueColorSpec, ResolveError> {
-        let parse_mods = |label: &str, list: Option<&[String]>| -> Result<Vec<ModifierKind>> {
-            let Some(items) = list else {
-                return Ok(Vec::new());
-            };
-            let mut mods = Vec::with_capacity(items.len());
-            for item in items {
-                match item.trim() {
-                    "sunz_corrected" => mods.push(ModifierKind::SunzCorrected),
-                    "rayleigh_corrected" => mods.push(ModifierKind::RayleighCorrected),
-                    "sunz_reduced" => mods.push(ModifierKind::SunzReduced),
-                    other => {
-                        return Err(ComposatError::Recipe(format!(
-                            "{label}: unknown modifier '{other}' (expected 'sunz_corrected', 'rayleigh_corrected', or 'sunz_reduced')"
-                        )));
-                    }
-                }
-            }
-            Ok(mods)
-        };
-        let default_mods = parse_mods(
+        let default_mods = parse_modifiers(
             &format!("composite '{comp_name}'"),
             raw.modifiers.as_deref(),
+            true,
         )?;
-        let resolve_mods =
-            |label: &str, list: Option<&[String]>| -> Result<Vec<ModifierKind>> {
-                match list {
-                    Some(items) => parse_mods(label, Some(items)),
-                    None => Ok(default_mods.clone()),
-                }
-            };
+        let resolve_mods = |label: &str, list: Option<&[String]>| -> Result<Vec<ModifierKind>> {
+            match list {
+                Some(items) => parse_modifiers(label, Some(items), true),
+                None => Ok(default_mods.clone()),
+            }
+        };
         let parse_single_tc = |ch_name: &str,
                                raw_ch: Option<&RawChannelSpec>|
          -> std::result::Result<TrueColorBandSpec, ResolveError> {
@@ -718,21 +733,7 @@ impl RecipeRegistry {
     ) -> std::result::Result<ChannelSpec, ResolveError> {
         let label = format!("composite '{comp_name}.{ch_name}'");
         let expr = self.resolve_channel_expr(&label, raw)?;
-
-        let mut modifiers = Vec::new();
-        if let Some(items) = &raw.modifiers {
-            for item in items {
-                match item.trim() {
-                    "sunz_corrected" => modifiers.push(ModifierKind::SunzCorrected),
-                    "sunz_reduced" => modifiers.push(ModifierKind::SunzReduced),
-                    other => {
-                        return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                            "{label}: unsupported channel modifier '{other}' (expected 'sunz_corrected' or 'sunz_reduced')"
-                        ))));
-                    }
-                }
-            }
-        }
+        let modifiers = parse_modifiers(&label, raw.modifiers.as_deref(), false)?;
 
         Ok(ChannelSpec { expr, modifiers })
     }

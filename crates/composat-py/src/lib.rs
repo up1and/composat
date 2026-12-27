@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use composat::store::DEFAULT_LRU_BUDGET_BYTES;
+use composat::store::mib_to_bytes;
 use composat::{
     segments_for_bbox as core_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
     BandStoreMode, BigTiffMode, CalibMode, Compression, PixelFormat, RayleighMode, RecipeRegistry,
@@ -18,91 +18,6 @@ create_exception!(_composat, ComposatError, PyRuntimeError);
 
 fn to_py_err(err: composat::ComposatError) -> PyErr {
     ComposatError::new_err(err.to_string())
-}
-
-fn normalize_opt(s: &str) -> String {
-    s.trim().to_ascii_lowercase().replace('-', "_")
-}
-
-fn parse_pixel_format(s: &str, nodata: u8) -> PyResult<PixelFormat> {
-    match normalize_opt(s).as_str() {
-        "rgba8" => Ok(PixelFormat::Rgba8),
-        "rgb8" => Ok(PixelFormat::Rgb8 { nodata }),
-        "gray8" => Ok(PixelFormat::Gray8 { nodata }),
-        "float32" => Ok(PixelFormat::Float32),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported format '{other}' (expected rgba8, rgb8, gray8, or float32)"
-        ))),
-    }
-}
-
-fn parse_store_mode(
-    mode: &str,
-    memory_mb: Option<usize>,
-    cache_dir: Option<PathBuf>,
-) -> PyResult<BandStoreMode> {
-    let resolve_budget = |mb: Option<usize>| -> PyResult<usize> {
-        match mb {
-            Some(mb) => mb
-                .checked_mul(1024 * 1024)
-                .ok_or_else(|| PyValueError::new_err(format!("memory_mb overflow: {mb}"))),
-            None => Ok(DEFAULT_LRU_BUDGET_BYTES),
-        }
-    };
-
-    match normalize_opt(mode).as_str() {
-        "auto" => Ok(BandStoreMode::Auto {
-            cache_dir,
-            lru_budget_bytes: resolve_budget(memory_mb)?,
-        }),
-        "streaming" | "native_streaming" => {
-            if memory_mb.is_some() || cache_dir.is_some() {
-                return Err(PyValueError::new_err(
-                    "store_mode='streaming' cannot be combined with memory_mb or cache_dir",
-                ));
-            }
-            Ok(BandStoreMode::NativeStreaming)
-        }
-        "spill" | "spill_backed" => Ok(BandStoreMode::SpillBacked {
-            cache_dir,
-            lru_budget_bytes: resolve_budget(memory_mb)?,
-        }),
-        "memory" | "memory_bounded" => Ok(BandStoreMode::MemoryBounded {
-            max_memory_bytes: resolve_budget(memory_mb)?,
-            spill_dir: cache_dir,
-        }),
-        "chunk_cached" => {
-            if cache_dir.is_some() {
-                return Err(PyValueError::new_err(
-                    "store_mode='chunk_cached' cannot be combined with cache_dir",
-                ));
-            }
-            Ok(BandStoreMode::ChunkCached {
-                lru_budget_bytes: resolve_budget(memory_mb)?,
-            })
-        }
-        other => Err(PyValueError::new_err(format!(
-            "unsupported store_mode '{other}' (expected auto, streaming, spill, memory, or chunk_cached)"
-        ))),
-    }
-}
-
-fn build_layout(tile_size: usize, stripped_rows: Option<usize>) -> PyResult<TiffLayout> {
-    if let Some(rows) = stripped_rows {
-        if rows == 0 {
-            return Err(PyValueError::new_err("stripped_rows must be > 0"));
-        }
-        return Ok(TiffLayout::Stripped {
-            rows_per_strip: rows,
-        });
-    }
-    if tile_size == 0 {
-        return Err(PyValueError::new_err("tile_size must be > 0"));
-    }
-    Ok(TiffLayout::Tiled {
-        tile_width: tile_size,
-        tile_height: tile_size,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,9 +42,9 @@ fn build_render_options(
         target_area: target_area.map(|a| a.inner),
         enhancement,
         native_resolution_m,
-        layout: build_layout(tile_size, stripped_rows)?,
+        layout: TiffLayout::from_options(tile_size, stripped_rows).map_err(PyValueError::new_err)?,
         compression: Compression::from_str(compression).map_err(PyValueError::new_err)?,
-        format: parse_pixel_format(format, nodata)?,
+        format: PixelFormat::parse_with_nodata(format, nodata).map_err(PyValueError::new_err)?,
         bigtiff: BigTiffMode::from_str(bigtiff).map_err(PyValueError::new_err)?,
         cog,
         resample_method: ResampleMethod::from_str(resample).map_err(PyValueError::new_err)?,
@@ -502,7 +417,12 @@ impl Scene {
         memory_mb: Option<usize>,
         cache_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
-        let band_store_mode = parse_store_mode(store_mode, memory_mb, cache_dir)?;
+        let memory_bytes = memory_mb
+            .map(mib_to_bytes)
+            .transpose()
+            .map_err(PyValueError::new_err)?;
+        let band_store_mode = BandStoreMode::parse_with_options(store_mode, memory_bytes, cache_dir)
+            .map_err(PyValueError::new_err)?;
         let inner = py.detach(move || {
             let mut scene = match path_or_paths {
                 PathOrPaths::Single(path) => CoreScene::open(&path).map_err(to_py_err)?,

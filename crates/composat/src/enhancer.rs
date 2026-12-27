@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use crate::error::{Result, ComposatError};
 
 /// Lower reflectance floor used by `cira_stretch` (dimensionless reflectance, 2.23%).
@@ -88,6 +90,37 @@ impl PixelFormat {
     #[inline]
     pub const fn is_single_band(self) -> bool {
         matches!(self, Self::Gray8 { .. } | Self::Float32)
+    }
+
+    /// Return a copy of this format with `nodata` applied to `Rgb8`/`Gray8` variants.
+    #[inline]
+    pub const fn with_nodata(self, nodata: u8) -> Self {
+        match self {
+            Self::Rgb8 { .. } => Self::Rgb8 { nodata },
+            Self::Gray8 { .. } => Self::Gray8 { nodata },
+            other => other,
+        }
+    }
+
+    /// Parse a pixel format name and apply `nodata` to `Rgb8`/`Gray8` variants.
+    pub fn parse_with_nodata(s: &str, nodata: u8) -> std::result::Result<Self, String> {
+        s.parse::<Self>().map(|fmt| fmt.with_nodata(nodata))
+    }
+}
+
+impl FromStr for PixelFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "rgba8" => Ok(Self::Rgba8),
+            "rgb8" => Ok(Self::Rgb8 { nodata: 0 }),
+            "gray8" => Ok(Self::Gray8 { nodata: 0 }),
+            "float32" => Ok(Self::Float32),
+            other => Err(format!(
+                "unsupported pixel format '{other}' (expected rgba8, rgb8, gray8, or float32)"
+            )),
+        }
     }
 }
 

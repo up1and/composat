@@ -18,7 +18,7 @@ pub(super) struct RawSensorConfig {
     #[serde(default)]
     pub(super) bands: BTreeMap<String, String>,
     #[serde(default)]
-    pub(super) overrides: BTreeMap<String, RawCompositePatch>,
+    pub(super) overrides: BTreeMap<String, RawCompositeSpec>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -104,157 +104,52 @@ pub(super) struct RawPaletteSegment {
     pub(super) max_value: f32,
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct RawCompositeSpec {
+macro_rules! define_raw_composite_spec {
+    ( $( $(#[$meta:meta])* $field:ident : $ty:ty ),* $(,)? ) => {
+        #[derive(Debug, Default, Deserialize)]
+        pub(super) struct RawCompositeSpec {
+            $(
+                $(#[$meta])*
+                pub(super) $field: Option<$ty>,
+            )*
+        }
+
+        impl RawCompositeSpec {
+            pub(super) fn apply_patch(&mut self, patch: Self) {
+                $(
+                    if patch.$field.is_some() {
+                        self.$field = patch.$field;
+                    }
+                )*
+            }
+        }
+    };
+}
+
+define_raw_composite_spec! {
     #[serde(rename = "type")]
-    pub(super) kind: String,
-    #[serde(default)]
-    pub(super) description: String,
-    pub(super) native_resolution_m: Option<u32>,
-    pub(super) calibration: Option<String>,
-    pub(super) modifiers: Option<Vec<String>>,
-    pub(super) day: Option<String>,
-    pub(super) red: Option<RawChannelSpec>,
-    pub(super) green: Option<RawChannelSpec>,
-    pub(super) blue: Option<RawChannelSpec>,
-    pub(super) channel: Option<RawChannelSpec>,
-    pub(super) atmosphere: Option<String>,
-    pub(super) sharpen: Option<RawSharpenSpec>,
-    pub(super) enhancement: Option<RawEnhancementRef>,
-    pub(super) sunz_correction_limit: Option<f32>,
-    pub(super) sunz_max_sza: Option<f32>,
-    pub(super) sunz_reduce_limit: Option<f32>,
-    pub(super) sunz_reduce_max_sza: Option<f32>,
-    pub(super) sunz_reduce_strength: Option<f32>,
+    kind: String,
+    description: String,
+    native_resolution_m: u32,
+    calibration: String,
+    modifiers: Vec<String>,
+    day: String,
+    red: RawChannelSpec,
+    green: RawChannelSpec,
+    blue: RawChannelSpec,
+    channel: RawChannelSpec,
+    atmosphere: String,
+    sharpen: RawSharpenSpec,
+    enhancement: RawEnhancementRef,
+    sunz_correction_limit: f32,
+    sunz_max_sza: f32,
+    sunz_reduce_limit: f32,
+    sunz_reduce_max_sza: f32,
+    sunz_reduce_strength: f32,
     // day_night fields
-    pub(super) lim_low: Option<f32>,
-    pub(super) lim_high: Option<f32>,
-    pub(super) night: Option<RawNightLayerSpec>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct RawCompositePatch {
-    #[serde(rename = "type")]
-    pub(super) kind: Option<String>,
-    pub(super) description: Option<String>,
-    pub(super) native_resolution_m: Option<u32>,
-    pub(super) calibration: Option<String>,
-    pub(super) modifiers: Option<Vec<String>>,
-    pub(super) day: Option<String>,
-    pub(super) red: Option<RawChannelSpec>,
-    pub(super) green: Option<RawChannelSpec>,
-    pub(super) blue: Option<RawChannelSpec>,
-    pub(super) channel: Option<RawChannelSpec>,
-    pub(super) atmosphere: Option<String>,
-    pub(super) sharpen: Option<RawSharpenSpec>,
-    pub(super) enhancement: Option<RawEnhancementRef>,
-    pub(super) sunz_correction_limit: Option<f32>,
-    pub(super) sunz_max_sza: Option<f32>,
-    pub(super) sunz_reduce_limit: Option<f32>,
-    pub(super) sunz_reduce_max_sza: Option<f32>,
-    pub(super) sunz_reduce_strength: Option<f32>,
-    pub(super) lim_low: Option<f32>,
-    pub(super) lim_high: Option<f32>,
-    pub(super) night: Option<RawNightLayerSpec>,
-}
-
-impl RawCompositeSpec {
-    pub(super) fn apply_patch(&mut self, patch: RawCompositePatch) {
-        if let Some(v) = patch.kind {
-            self.kind = v;
-        }
-        if let Some(v) = patch.description {
-            self.description = v;
-        }
-        if let Some(v) = patch.native_resolution_m {
-            self.native_resolution_m = Some(v);
-        }
-        if let Some(v) = patch.calibration {
-            self.calibration = Some(v);
-        }
-        if let Some(v) = patch.modifiers {
-            self.modifiers = Some(v);
-        }
-        if let Some(v) = patch.day {
-            self.day = Some(v);
-        }
-        if let Some(v) = patch.red {
-            self.red = Some(v);
-        }
-        if let Some(v) = patch.green {
-            self.green = Some(v);
-        }
-        if let Some(v) = patch.blue {
-            self.blue = Some(v);
-        }
-        if let Some(v) = patch.channel {
-            self.channel = Some(v);
-        }
-        if let Some(v) = patch.atmosphere {
-            self.atmosphere = Some(v);
-        }
-        if let Some(v) = patch.sharpen {
-            self.sharpen = Some(v);
-        }
-        if let Some(v) = patch.enhancement {
-            self.enhancement = Some(v);
-        }
-        if let Some(v) = patch.sunz_correction_limit {
-            self.sunz_correction_limit = Some(v);
-        }
-        if let Some(v) = patch.sunz_max_sza {
-            self.sunz_max_sza = Some(v);
-        }
-        if let Some(v) = patch.sunz_reduce_limit {
-            self.sunz_reduce_limit = Some(v);
-        }
-        if let Some(v) = patch.sunz_reduce_max_sza {
-            self.sunz_reduce_max_sza = Some(v);
-        }
-        if let Some(v) = patch.sunz_reduce_strength {
-            self.sunz_reduce_strength = Some(v);
-        }
-        if let Some(v) = patch.lim_low {
-            self.lim_low = Some(v);
-        }
-        if let Some(v) = patch.lim_high {
-            self.lim_high = Some(v);
-        }
-        if let Some(v) = patch.night {
-            self.night = Some(v);
-        }
-    }
-
-    pub(super) fn from_patch(name: &str, patch: RawCompositePatch) -> Result<Self> {
-        let kind = patch.kind.ok_or_else(|| {
-            ComposatError::Recipe(format!(
-                "sensor override '{name}': new composite requires a 'type' field"
-            ))
-        })?;
-        Ok(Self {
-            kind,
-            description: patch.description.unwrap_or_default(),
-            native_resolution_m: patch.native_resolution_m,
-            calibration: patch.calibration,
-            modifiers: patch.modifiers,
-            day: patch.day,
-            red: patch.red,
-            green: patch.green,
-            blue: patch.blue,
-            channel: patch.channel,
-            atmosphere: patch.atmosphere,
-            sharpen: patch.sharpen,
-            enhancement: patch.enhancement,
-            sunz_correction_limit: patch.sunz_correction_limit,
-            sunz_max_sza: patch.sunz_max_sza,
-            sunz_reduce_limit: patch.sunz_reduce_limit,
-            sunz_reduce_max_sza: patch.sunz_reduce_max_sza,
-            sunz_reduce_strength: patch.sunz_reduce_strength,
-            lim_low: patch.lim_low,
-            lim_high: patch.lim_high,
-            night: patch.night,
-        })
-    }
+    lim_low: f32,
+    lim_high: f32,
+    night: RawNightLayerSpec,
 }
 
 #[derive(Clone, Debug, Deserialize)]

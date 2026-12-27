@@ -2,26 +2,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use clap::{Args, ValueEnum};
+use clap::Args;
 use composat::band::CalibrationTarget;
 use composat::geo::{
     compute_tile_angles, pixel_angles, solar_position_from_mjd, DEFAULT_ANGLE_COARSE_STEP,
 };
 use composat::reader::{mjd_to_utc_string, BandAccessPattern};
 use composat::resample::{BandResampler, ResampleScratch, TileRect};
-use composat::store::{BandStore, DEFAULT_LRU_BUDGET_BYTES};
+use composat::store::{mib_to_bytes, BandStore, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{BandKey, BandStoreMode, CalibMode, ResampleMethod, SatelliteDataset, Scene};
 
 use super::{AreaArgs, CliResult};
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-pub enum ReadMode {
-    Auto,
-    Streaming,
-    Spill,
-    Memory,
-    ChunkCached,
-}
 
 #[derive(Args)]
 pub struct VerifyReadArgs {
@@ -31,9 +22,9 @@ pub struct VerifyReadArgs {
     /// Band identifier (e.g. B01, B03, B13, C02, C13, vis_06, ir_105).
     #[arg(short, long)]
     pub band: BandKey,
-    /// BandStore access mode.
-    #[arg(long, value_enum, default_value_t = ReadMode::Auto)]
-    pub mode: ReadMode,
+    /// BandStore access mode (`auto`, `streaming`, `spill`, `memory`, or `chunk_cached`).
+    #[arg(long, default_value = "auto")]
+    pub mode: BandStoreMode,
     /// Rows per strip/window.
     #[arg(long, default_value_t = 256)]
     pub strip_rows: usize,
@@ -70,102 +61,91 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
     let width = meta.area.width();
     let height = meta.area.height();
 
-    let budget_bytes = args.memory_limit_mb.saturating_mul(1024 * 1024);
+    let budget_bytes = mib_to_bytes(args.memory_limit_mb)?;
     let effective_budget = if budget_bytes == 0 {
         DEFAULT_LRU_BUDGET_BYTES
     } else {
         budget_bytes
     };
-    let effective_mode = match args.mode {
-        ReadMode::Auto => match ds.access_pattern() {
-            BandAccessPattern::SequentialSegments => ReadMode::Streaming,
-            BandAccessPattern::RandomChunks => ReadMode::ChunkCached,
+    let store_mode = match args.mode {
+        BandStoreMode::Auto { .. } => match ds.access_pattern() {
+            BandAccessPattern::SequentialSegments => BandStoreMode::NativeStreaming,
+            BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
+                lru_budget_bytes: effective_budget,
+            },
         },
-        other => other,
-    };
-    let store_mode = match effective_mode {
-        ReadMode::Auto => unreachable!(),
-        ReadMode::Streaming => BandStoreMode::NativeStreaming,
-        ReadMode::Spill => BandStoreMode::SpillBacked {
+        BandStoreMode::NativeStreaming => BandStoreMode::NativeStreaming,
+        BandStoreMode::SpillBacked { .. } => BandStoreMode::SpillBacked {
             cache_dir: args.cache_dir,
             lru_budget_bytes: effective_budget,
         },
-        ReadMode::Memory => BandStoreMode::MemoryBounded {
+        BandStoreMode::MemoryBounded { .. } => BandStoreMode::MemoryBounded {
             max_memory_bytes: budget_bytes,
             spill_dir: args.cache_dir,
         },
-        ReadMode::ChunkCached => BandStoreMode::ChunkCached {
+        BandStoreMode::ChunkCached { .. } => BandStoreMode::ChunkCached {
             lru_budget_bytes: effective_budget,
         },
     };
+    let is_streaming = matches!(store_mode, BandStoreMode::NativeStreaming);
+    let mode_label = format!("{store_mode:?}");
 
     let store = BandStore::new(ds, store_mode);
     let band_src = store.open_band(&args.band)?;
     let lut = band_src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)?;
-    let passes = if args.repeat && !matches!(effective_mode, ReadMode::Streaming) {
+    let passes = if args.repeat && !is_streaming {
         2
     } else {
         1
     };
 
-    let mut total_pixels = 0u64;
-    let mut valid_pixels = 0u64;
-    let mut nan_pixels = 0u64;
-    let mut min_val = f64::INFINITY;
-    let mut max_val = f64::NEG_INFINITY;
-    let mut sum_val = 0.0f64;
-
     let mut phys_buf = vec![0.0f32; width * args.strip_rows];
     let mut raw_buf = Vec::new();
 
     for pass in 0..passes {
-        total_pixels = 0;
-        valid_pixels = 0;
-        nan_pixels = 0;
-        min_val = f64::INFINITY;
-        max_val = f64::NEG_INFINITY;
-        sum_val = 0.0f64;
+        let mut total_pixels = 0u64;
+        let mut valid_pixels = 0u64;
+        let mut nan_pixels = 0u64;
+        let mut min_val = f64::INFINITY;
+        let mut max_val = f64::NEG_INFINITY;
+        let mut sum_val = 0.0f64;
 
         let tp = Instant::now();
-        match effective_mode {
-            ReadMode::Auto => unreachable!(),
-            ReadMode::Streaming => {
-                let mut stream = store.stream_rows(&args.band, args.strip_rows)?;
-                while let Some(strip) = stream.next_strip()? {
-                    let n = strip.counts.len();
-                    phys_buf.resize(n, 0.0);
-                    lut.calibrate_slice(strip.counts, &mut phys_buf[..n]);
-                    accumulate_stats(
-                        &phys_buf[..n],
-                        &mut total_pixels,
-                        &mut valid_pixels,
-                        &mut nan_pixels,
-                        &mut min_val,
-                        &mut max_val,
-                        &mut sum_val,
-                    );
-                }
+        if is_streaming {
+            let mut stream = store.stream_rows(&args.band, args.strip_rows)?;
+            while let Some(strip) = stream.next_strip()? {
+                let n = strip.counts.len();
+                phys_buf.resize(n, 0.0);
+                lut.calibrate_slice(strip.counts, &mut phys_buf[..n]);
+                accumulate_stats(
+                    &phys_buf[..n],
+                    &mut total_pixels,
+                    &mut valid_pixels,
+                    &mut nan_pixels,
+                    &mut min_val,
+                    &mut max_val,
+                    &mut sum_val,
+                );
             }
-            ReadMode::Spill | ReadMode::Memory | ReadMode::ChunkCached => {
-                let mut y = 0usize;
-                while y < height {
-                    let rows = (height - y).min(args.strip_rows);
-                    let n = width * rows;
-                    raw_buf.resize(n, 0);
-                    store.read_row_range(&args.band, y, rows, &mut raw_buf[..n])?;
-                    phys_buf.resize(n, 0.0);
-                    lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
-                    accumulate_stats(
-                        &phys_buf[..n],
-                        &mut total_pixels,
-                        &mut valid_pixels,
-                        &mut nan_pixels,
-                        &mut min_val,
-                        &mut max_val,
-                        &mut sum_val,
-                    );
-                    y += rows;
-                }
+        } else {
+            let mut y = 0usize;
+            while y < height {
+                let rows = (height - y).min(args.strip_rows);
+                let n = width * rows;
+                raw_buf.resize(n, 0);
+                store.read_row_range(&args.band, y, rows, &mut raw_buf[..n])?;
+                phys_buf.resize(n, 0.0);
+                lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
+                accumulate_stats(
+                    &phys_buf[..n],
+                    &mut total_pixels,
+                    &mut valid_pixels,
+                    &mut nan_pixels,
+                    &mut min_val,
+                    &mut max_val,
+                    &mut sum_val,
+                );
+                y += rows;
             }
         }
         let stats = store.stats();
@@ -175,9 +155,8 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
             f64::NAN
         };
         println!(
-            "Pass {} ({:?}): band={} dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
+            "Pass {} ({mode_label}): band={} dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
             pass + 1,
-            effective_mode,
             args.band,
             width,
             height,
@@ -193,7 +172,6 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
         );
     }
 
-    let _ = (total_pixels, valid_pixels, nan_pixels, min_val, max_val, sum_val);
     println!("Total elapsed: {:.2?}", t0.elapsed());
     Ok(())
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -16,8 +17,44 @@ pub const CACHE_BLOCK_ROWS: usize = 64;
 /// Default LRU budget (512 MiB) for `SpillBacked`, `ChunkCached`, and `Auto` random reads.
 pub const DEFAULT_LRU_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
+/// Convert a memory limit in MiB to bytes, rejecting `usize` overflow.
+pub fn mib_to_bytes(mib: usize) -> std::result::Result<usize, String> {
+    mib.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("memory limit overflow: {mib} MiB"))
+}
+
+/// Parse a memory limit string such as `512` (MiB), `512M`, `1GiB`, `2048K`, or `4096B`
+/// into bytes, rejecting invalid syntax and `usize` overflow.
+pub fn parse_memory_limit_bytes(s: &str) -> std::result::Result<usize, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("empty memory limit value".to_string());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (num_str, mult): (&str, usize) =
+        if let Some(n) = upper.strip_suffix("GIB").or_else(|| upper.strip_suffix('G')) {
+            (n, 1024 * 1024 * 1024)
+        } else if let Some(n) = upper.strip_suffix("MIB").or_else(|| upper.strip_suffix('M')) {
+            (n, 1024 * 1024)
+        } else if let Some(n) = upper.strip_suffix("KIB").or_else(|| upper.strip_suffix('K')) {
+            (n, 1024)
+        } else if let Some(n) = upper.strip_suffix('B') {
+            (n, 1)
+        } else {
+            // Bare integer interpreted as MiB for backwards compatibility.
+            (upper.as_str(), 1024 * 1024)
+        };
+    let value: usize = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid memory limit '{trimmed}'"))?;
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("memory limit overflow: '{trimmed}'"))
+}
+
 /// Adaptive storage strategy for `BandStore`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BandStoreMode {
     /// Use `SpillBacked` for sequential-segment datasets (HSD) and `ChunkCached` for random-chunk
     /// datasets (HDF5/NetCDF-4). `NativeStreaming` is explicit opt-in only.
@@ -48,6 +85,74 @@ impl BandStoreMode {
         Self::Auto {
             cache_dir: None,
             lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+        }
+    }
+
+    /// Parse a store mode name and attach optional memory budget and cache/spill directory,
+    /// rejecting incompatible combinations.
+    pub fn parse_with_options(
+        mode: &str,
+        memory_bytes: Option<usize>,
+        cache_dir: Option<PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let base = Self::from_str(mode)?;
+        match base {
+            Self::Auto { .. } => Ok(Self::Auto {
+                cache_dir,
+                lru_budget_bytes: memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES),
+            }),
+            Self::NativeStreaming => {
+                if memory_bytes.is_some() || cache_dir.is_some() {
+                    return Err(
+                        "store_mode='streaming' cannot be combined with memory limit or cache_dir"
+                            .to_string(),
+                    );
+                }
+                Ok(Self::NativeStreaming)
+            }
+            Self::SpillBacked { .. } => Ok(Self::SpillBacked {
+                cache_dir,
+                lru_budget_bytes: memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES),
+            }),
+            Self::MemoryBounded { .. } => Ok(Self::MemoryBounded {
+                max_memory_bytes: memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES),
+                spill_dir: cache_dir,
+            }),
+            Self::ChunkCached { .. } => {
+                if cache_dir.is_some() {
+                    return Err(
+                        "store_mode='chunk_cached' cannot be combined with cache_dir".to_string(),
+                    );
+                }
+                Ok(Self::ChunkCached {
+                    lru_budget_bytes: memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES),
+                })
+            }
+        }
+    }
+}
+
+impl FromStr for BandStoreMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "auto" => Ok(Self::auto()),
+            "streaming" | "native_streaming" => Ok(Self::NativeStreaming),
+            "spill" | "spill_backed" => Ok(Self::SpillBacked {
+                cache_dir: None,
+                lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+            }),
+            "memory" | "memory_bounded" => Ok(Self::MemoryBounded {
+                max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES,
+                spill_dir: None,
+            }),
+            "chunk_cached" => Ok(Self::ChunkCached {
+                lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
+            }),
+            other => Err(format!(
+                "unsupported store_mode '{other}' (expected auto, streaming, spill, memory, or chunk_cached)"
+            )),
         }
     }
 }

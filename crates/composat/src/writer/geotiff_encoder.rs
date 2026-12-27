@@ -82,11 +82,78 @@ pub enum TiffLayout {
     Stripped { rows_per_strip: usize },
 }
 
+impl TiffLayout {
+    pub const DEFAULT_BLOCK_SIZE: usize = 512;
+
+    pub fn tiled(tile_size: usize) -> std::result::Result<Self, String> {
+        if tile_size == 0 {
+            return Err("tile_size must be > 0".to_string());
+        }
+        Ok(Self::Tiled {
+            tile_width: tile_size,
+            tile_height: tile_size,
+        })
+    }
+
+    pub fn stripped(rows_per_strip: usize) -> std::result::Result<Self, String> {
+        if rows_per_strip == 0 {
+            return Err("stripped_rows must be > 0".to_string());
+        }
+        Ok(Self::Stripped { rows_per_strip })
+    }
+
+    pub fn from_options(
+        tile_size: usize,
+        stripped_rows: Option<usize>,
+    ) -> std::result::Result<Self, String> {
+        match stripped_rows {
+            Some(rows) => Self::stripped(rows),
+            None => Self::tiled(tile_size),
+        }
+    }
+
+    pub fn with_block_size(self, block_size: usize) -> std::result::Result<Self, String> {
+        match self {
+            Self::Tiled { .. } => Self::tiled(block_size),
+            Self::Stripped { .. } => Self::stripped(block_size),
+        }
+    }
+
+    #[inline]
+    pub const fn is_tiled(self) -> bool {
+        matches!(self, Self::Tiled { .. })
+    }
+
+    #[inline]
+    pub const fn is_stripped(self) -> bool {
+        matches!(self, Self::Stripped { .. })
+    }
+}
+
 impl Default for TiffLayout {
     fn default() -> Self {
         Self::Tiled {
-            tile_width: 512,
-            tile_height: 512,
+            tile_width: Self::DEFAULT_BLOCK_SIZE,
+            tile_height: Self::DEFAULT_BLOCK_SIZE,
+        }
+    }
+}
+
+impl FromStr for TiffLayout {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "tiled" => Ok(Self::Tiled {
+                tile_width: Self::DEFAULT_BLOCK_SIZE,
+                tile_height: Self::DEFAULT_BLOCK_SIZE,
+            }),
+            "stripped" => Ok(Self::Stripped {
+                rows_per_strip: Self::DEFAULT_BLOCK_SIZE,
+            }),
+            other => Err(format!(
+                "unsupported layout '{other}' (expected tiled or stripped)"
+            )),
         }
     }
 }
