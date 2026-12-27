@@ -698,6 +698,43 @@ blue  = { band = "vis_blue" }
     };
     assert_eq!(day_spec, night_day_spec);
 
+    // Partial patch override on `true_color` (omitting `type`) preserves channels/modifiers
+    // and propagates the updated day spec to already-registered `true_color_with_night_ir`.
+    reg.load_toml_str(
+        r#"
+[composites.true_color]
+description = "Patched True Color"
+enhancement = "crefl_true_color"
+"#,
+    )
+    .unwrap();
+    let patched_tc = reg.get("true_color").unwrap();
+    assert_eq!(patched_tc.description, "Patched True Color");
+    let patched_tc_spec = match &patched_tc.kind {
+        CompositeKind::TrueColor(s) => s,
+        _ => panic!("expected TrueColor"),
+    };
+    assert!(matches!(patched_tc_spec.enhancement, RgbEnhancement::PiecewiseLinear(_)));
+    assert_eq!(
+        patched_tc_spec.red.modifiers,
+        vec![ModifierKind::SunzCorrected, ModifierKind::RayleighCorrected]
+    );
+    match &reg.get("true_color_with_night_ir").unwrap().kind {
+        CompositeKind::DayNight(dn) => assert_eq!(&dn.day, patched_tc_spec),
+        _ => panic!("expected DayNight"),
+    }
+
+    // Patching an unknown composite without `type` must fail.
+    let err = reg
+        .load_toml_str(
+            r#"
+[composites.nonexistent_patch]
+description = "Missing type"
+"#,
+        )
+        .expect_err("must reject patch without type for new composite");
+    assert!(matches!(err, ComposatError::Recipe(_)), "unexpected err: {err:?}");
+
     // Invalid day references and mixing day with inline channels must fail.
     for bad in [
         r#"

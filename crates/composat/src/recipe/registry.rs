@@ -21,6 +21,7 @@ pub struct RecipeRegistry {
     pub(super) known_aliases: BTreeSet<String>,
     pub(super) enhancements: BTreeMap<String, NamedEnhancement>,
     pub(super) composites: BTreeMap<String, CompositeRecipe>,
+    pub(super) raw_composites: BTreeMap<String, RawCompositeSpec>,
 }
 
 impl Default for RecipeRegistry {
@@ -31,8 +32,27 @@ impl Default for RecipeRegistry {
             known_aliases: BTreeSet::new(),
             enhancements: BTreeMap::new(),
             composites: BTreeMap::new(),
+            raw_composites: BTreeMap::new(),
         }
     }
+}
+
+fn merge_raw_composite(
+    existing: Option<&RawCompositeSpec>,
+    name: &str,
+    incoming: RawCompositeSpec,
+) -> Result<RawCompositeSpec> {
+    if incoming.kind.is_some() {
+        return Ok(incoming);
+    }
+    let Some(base) = existing else {
+        return Err(ComposatError::Recipe(format!(
+            "composite '{name}': missing 'type' field"
+        )));
+    };
+    let mut merged = base.clone();
+    merged.apply_patch(incoming);
+    Ok(merged)
 }
 
 impl RecipeRegistry {
@@ -41,10 +61,7 @@ impl RecipeRegistry {
     pub fn builtin_for(sensor: SensorKind) -> Result<Self> {
         let mut reg = Self {
             sensor,
-            band_aliases: BTreeMap::new(),
-            known_aliases: BTreeSet::new(),
-            enhancements: BTreeMap::new(),
-            composites: BTreeMap::new(),
+            ..Self::default()
         };
 
         reg.load_toml_str(BUILTIN_ENHANCEMENTS_TOML)?;
@@ -84,16 +101,8 @@ impl RecipeRegistry {
         })?;
 
         for (name, patch) in sensor_cfg.overrides {
-            if let Some(base) = file.composites.get_mut(&name) {
-                base.apply_patch(patch);
-            } else {
-                if patch.kind.is_none() {
-                    return Err(ComposatError::Recipe(format!(
-                        "sensor override '{name}': new composite requires a 'type' field"
-                    )));
-                }
-                file.composites.insert(name, patch);
-            }
+            let merged = merge_raw_composite(file.composites.get(&name), &name, patch)?;
+            file.composites.insert(name, merged);
         }
 
         reg.merge_file(file, true)?;
@@ -177,36 +186,38 @@ impl RecipeRegistry {
 
         let mut pass1: Vec<(String, RawCompositeSpec)> = Vec::new();
         let mut pass2: Vec<(String, RawCompositeSpec)> = Vec::new();
+        let mut pass1_names: BTreeSet<String> = BTreeSet::new();
+        let mut incoming_names: BTreeSet<String> = BTreeSet::new();
         for (name, raw) in file.composites {
-            if raw.kind.as_deref() == Some("day_night") && raw.day.is_some() {
-                pass2.push((name, raw));
+            let merged = merge_raw_composite(self.raw_composites.get(&name), &name, raw)?;
+            incoming_names.insert(name.clone());
+            if merged.kind.as_deref() == Some("day_night") && merged.day.is_some() {
+                pass2.push((name, merged));
             } else {
-                pass1.push((name, raw));
+                pass1_names.insert(name.clone());
+                pass1.push((name, merged));
+            }
+        }
+        // Re-resolve already-registered day_night composites whose referenced `day` was updated.
+        for (dep_name, dep_raw) in &self.raw_composites {
+            if !incoming_names.contains(dep_name)
+                && self.composites.contains_key(dep_name)
+                && dep_raw.kind.as_deref() == Some("day_night")
+                && dep_raw
+                    .day
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|d| pass1_names.contains(d))
+            {
+                pass2.push((dep_name.clone(), dep_raw.clone()));
             }
         }
 
         let mut skipped: BTreeSet<String> = BTreeSet::new();
-        for (name, raw) in pass1 {
+        for (name, raw) in pass1.into_iter().chain(pass2) {
             match self.build_composite(&name, &raw, &skipped, skip_unsupported) {
                 Ok(recipe) => {
-                    self.composites.insert(name, recipe);
-                }
-                Err(ResolveError::UnmappedAlias(_)) if skip_unsupported => {
-                    skipped.insert(name);
-                }
-                Err(ResolveError::UnmappedAlias(alias)) => {
-                    return Err(ComposatError::Recipe(format!(
-                        "composite '{name}': standard band alias '{alias}' is not mapped for sensor {}",
-                        self.sensor
-                    )));
-                }
-                Err(ResolveError::Fatal(e)) => return Err(e),
-            }
-        }
-
-        for (name, raw) in pass2 {
-            match self.build_composite(&name, &raw, &skipped, skip_unsupported) {
-                Ok(recipe) => {
+                    self.raw_composites.insert(name.clone(), raw);
                     self.composites.insert(name, recipe);
                 }
                 Err(ResolveError::UnmappedAlias(_)) if skip_unsupported => {

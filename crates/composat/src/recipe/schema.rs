@@ -63,7 +63,7 @@ pub(super) enum RawEnhancementRef {
     Inline(RawEnhancementSpec),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct RawSharpenSpec {
     #[serde(default = "default_true")]
     pub(super) enabled: bool,
@@ -73,7 +73,7 @@ pub(super) struct RawSharpenSpec {
     pub(super) min_low_res_refl: Option<f32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct RawNightLayerSpec {
     pub(super) kind: String,
     // night_ir_alpha fields
@@ -106,7 +106,7 @@ pub(super) struct RawPaletteSegment {
 
 macro_rules! define_raw_composite_spec {
     ( $( $(#[$meta:meta])* $field:ident : $ty:ty ),* $(,)? ) => {
-        #[derive(Debug, Default, Deserialize)]
+        #[derive(Clone, Debug, Default, Deserialize)]
         pub(super) struct RawCompositeSpec {
             $(
                 $(#[$meta])*
