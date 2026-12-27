@@ -352,6 +352,25 @@ class ComposatBindingTest(unittest.TestCase):
             with self.assertRaises(composat.ComposatError):
                 scene.render("B13", root / "bad_cog.webp", target_area=area, format="rgba8", cog=True)
 
+            # NetCDF-4 output inferred from extension and explicit override.
+            nc_out = root / "b13.nc"
+            nr = scene.render("B13", nc_out, target_area=area, format="float32")
+            self.assertTrue(nc_out.exists() and nc_out.read_bytes().startswith(b"\x89HDF\r\n\x1a\n"))
+            self.assertEqual(nr.output_format, "netcdf")
+            self.assertEqual(nr.to_dict()["output_format"], "netcdf")
+            self.assertFalse(nr.is_bigtiff)
+            self.assertEqual(nr.overview_count, 0)
+
+            nc_explicit = root / "b13_nc.out"
+            nr2 = scene.render("B13", nc_explicit, target_area=area, output_format="netcdf", format="rgba8")
+            self.assertTrue(nc_explicit.read_bytes().startswith(b"\x89HDF\r\n\x1a\n"))
+            self.assertEqual(nr2.output_format, "netcdf")
+
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_cog.nc", target_area=area, cog=True)
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_lzw.nc", target_area=area, compression="lzw")
+
 
 if __name__ == "__main__":
     unittest.main()

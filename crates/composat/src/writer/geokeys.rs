@@ -247,7 +247,7 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
     }
 }
 
-fn parse_proj4_params(proj4: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse_proj4_params(proj4: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for tok in proj4.split_whitespace() {
         let Some(rest) = tok.strip_prefix('+') else {

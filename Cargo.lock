@@ -213,6 +213,7 @@ dependencies = [
  "hdf5-writer",
  "image-webp",
  "mzstd",
+ "netcdf-reader",
  "png",
  "proj4rs",
  "quick_cache",
@@ -471,9 +472,11 @@ dependencies = [
  "hdf5-core",
  "libc",
  "lru",
+ "lz4_flex",
  "memmap2",
  "ndarray",
  "parking_lot",
+ "rayon",
  "smallvec",
  "thiserror",
 ]
@@ -588,6 +591,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -673,6 +685,28 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "rawpointer",
+]
+
+[[package]]
+name = "netcdf-core"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35a605aec3e95a4dc8c9de3c9734a07d8176fcd1cb73c03a829de8584e187570"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "netcdf-reader"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d22ac7e58650cb7c6e9e499728b5d63b6e384d0173464e5e6ada58561907267a"
+dependencies = [
+ "hdf5-reader",
+ "memmap2",
+ "ndarray",
+ "netcdf-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -1197,6 +1231,12 @@ dependencies = [
  "tracing-core",
  "tracing-log",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "unicode-ident"

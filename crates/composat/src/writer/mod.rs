@@ -2,6 +2,7 @@ pub(crate) mod atomic;
 pub mod cog;
 pub mod geokeys;
 pub mod geotiff_encoder;
+pub mod netcdf;
 pub mod png;
 pub(crate) mod tiff_ifd;
 pub mod webp;
@@ -23,6 +24,9 @@ use crate::writer::geotiff_encoder::GeoTiffEncoder;
 pub use crate::writer::geotiff_encoder::{
     BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
+pub use crate::writer::netcdf::{
+    NetcdfMetadata, NetcdfOptions, NetcdfWriter, DEFAULT_NETCDF_DEFLATE_LEVEL,
+};
 pub use crate::writer::png::{PngOptions, PngWriter, DEFAULT_PNG_STRIP_ROWS};
 pub use crate::writer::webp::{WebpOptions, WebpWriter, MAX_WEBP_DIMENSION};
 
@@ -33,6 +37,7 @@ pub enum OutputFormat {
     GeoTiff,
     Png,
     Webp,
+    NetCdf,
 }
 
 impl OutputFormat {
@@ -42,6 +47,7 @@ impl OutputFormat {
             Self::GeoTiff => "geotiff",
             Self::Png => "png",
             Self::Webp => "webp",
+            Self::NetCdf => "netcdf",
         }
     }
 
@@ -51,6 +57,7 @@ impl OutputFormat {
             Self::GeoTiff => "tif",
             Self::Png => "png",
             Self::Webp => "webp",
+            Self::NetCdf => "nc",
         }
     }
 
@@ -64,8 +71,9 @@ impl OutputFormat {
             Some("tif" | "tiff") => Ok(Self::GeoTiff),
             Some("png") => Ok(Self::Png),
             Some("webp") => Ok(Self::Webp),
+            Some("nc" | "nc4") => Ok(Self::NetCdf),
             _ => Err(ComposatError::Writer(format!(
-                "cannot infer output format from path '{}' (expected .tif, .tiff, .png, or .webp, or specify output_format explicitly)",
+                "cannot infer output format from path '{}' (expected .tif, .tiff, .png, .webp, .nc, or .nc4, or specify output_format explicitly)",
                 path.display()
             ))),
         }
@@ -86,8 +94,9 @@ impl FromStr for OutputFormat {
             "geotiff" | "tif" | "tiff" => Ok(Self::GeoTiff),
             "png" => Ok(Self::Png),
             "webp" => Ok(Self::Webp),
+            "netcdf" | "nc" | "nc4" | "netcdf4" => Ok(Self::NetCdf),
             other => Err(format!(
-                "unsupported output format '{other}' (expected geotiff, tif, tiff, png, or webp)"
+                "unsupported output format '{other}' (expected geotiff, tif, tiff, png, webp, netcdf, nc, or nc4)"
             )),
         }
     }

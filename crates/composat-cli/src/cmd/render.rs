@@ -25,7 +25,7 @@ pub struct RenderArgs {
     /// Output directory (names files `<out_dir>/<composite>.<ext>`).
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
-    /// Output container format (`geotiff`, `png`, or `webp`; defaults to inferring from `--output`, or `geotiff` with `--out-dir`).
+    /// Output container format (`geotiff`, `png`, `webp`, or `netcdf`/`nc`; defaults to inferring from `--output`, or `geotiff` with `--out-dir`).
     #[arg(long)]
     pub output_format: Option<OutputFormat>,
     #[command(flatten)]
@@ -39,7 +39,7 @@ pub struct RenderArgs {
     /// Tile edge size (multiple of 16) or strip height in rows.
     #[arg(long, default_value_t = 512)]
     pub tile_size: usize,
-    /// GeoTIFF compression codec (`deflate`, `zstd`, `lzw`, or `none`; pure Rust).
+    /// Compression codec (`deflate`, `zstd`, `lzw`, or `none`; NetCDF supports `deflate` and `none`; pure Rust).
     #[arg(long, default_value = "deflate")]
     pub compression: Compression,
     /// Output pixel format (`rgba8`, `rgb8`, `gray8`, or `float32`; `gray8`/`float32` require single-band recipes or band codes like `B13`).

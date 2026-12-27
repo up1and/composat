@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::band::{BandKey, CalibMode, SensorKind};
+use crate::band::{BandKey, CalibMode, CalibrationTarget, PhysicalQuantity, SensorKind};
 use crate::compositor::NightBackground;
 use crate::enhancer::PixelFormat;
 use crate::error::{Result, ComposatError};
@@ -20,8 +20,9 @@ use crate::scheduler::{resolve_thread_count, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
-    OutputFormat, PngOptions, PngWriter, TiffLayout, WebpOptions, WebpWriter,
-    BIGTIFF_AUTO_THRESHOLD_BYTES, DEFAULT_PNG_STRIP_ROWS, MAX_WEBP_DIMENSION,
+    NetcdfMetadata, NetcdfOptions, NetcdfWriter, OutputFormat, PngOptions, PngWriter, TiffLayout,
+    WebpOptions, WebpWriter, BIGTIFF_AUTO_THRESHOLD_BYTES, DEFAULT_NETCDF_DEFLATE_LEVEL,
+    DEFAULT_PNG_STRIP_ROWS, MAX_WEBP_DIMENSION,
 };
 
 /// Rendering options for `Scene::render` and `Scene::validate`.
@@ -429,6 +430,20 @@ impl Scene {
                 }
                 options.layout
             }
+            OutputFormat::NetCdf => {
+                if options.cog {
+                    return Err(ComposatError::Writer(
+                        "COG output is only supported for GeoTIFF".to_string(),
+                    ));
+                }
+                if matches!(options.compression, Compression::Lzw | Compression::Zstd) {
+                    return Err(ComposatError::Writer(
+                        "NetCDF output only supports deflate and none compression (lzw and zstd are not supported)"
+                            .to_string(),
+                    ));
+                }
+                options.layout
+            }
         };
 
         let mut recipe = self
@@ -658,6 +673,66 @@ impl Scene {
                     WebpOptions {
                         layout: prepared.effective_layout,
                         format: options.format,
+                    },
+                )?;
+                (
+                    Box::new(w),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    0,
+                )
+            }
+            OutputFormat::NetCdf => {
+                let (deflate_level, shuffle) = match options.compression {
+                    Compression::Deflate => (Some(DEFAULT_NETCDF_DEFLATE_LEVEL), true),
+                    Compression::None => (None, false),
+                    Compression::Lzw | Compression::Zstd => {
+                        unreachable!("prepare_render rejects lzw/zstd for NetCDF")
+                    }
+                };
+                let long_name = if !prepared.recipe.description.is_empty() {
+                    Some(prepared.recipe.description.clone())
+                } else {
+                    Some(composite.to_string())
+                };
+                let units = if options.format == PixelFormat::Float32
+                    && prepared.recipe.is_single_band()
+                {
+                    if prepared.recipe.calibration == CalibrationTarget::Radiance {
+                        Some(PhysicalQuantity::Radiance.unit().to_string())
+                    } else {
+                        let req_bands = prepared.recipe.required_bands();
+                        if req_bands.len() == 1 {
+                            self.dataset
+                                .band_meta(&req_bands[0])
+                                .ok()
+                                .map(|m| m.quantity.unit().to_string())
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let metadata = NetcdfMetadata {
+                    variable_name: Some(composite.to_string()),
+                    long_name,
+                    units,
+                    platform: Some(self.dataset.platform().to_string()),
+                    sensor: Some(self.dataset.sensor().name().to_string()),
+                    observation_time: Some(crate::reader::mjd_to_utc_string(
+                        self.dataset.obs_time_midpoint_mjd(),
+                    )),
+                    composite: Some(composite.to_string()),
+                };
+                let w = NetcdfWriter::create(
+                    out_path,
+                    &prepared.target_area,
+                    NetcdfOptions {
+                        layout: prepared.effective_layout,
+                        format: options.format,
+                        deflate_level,
+                        shuffle,
+                        metadata,
                     },
                 )?;
                 (
