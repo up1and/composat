@@ -514,17 +514,48 @@ fn eval_true_color_planes(
 
     // 1. Red channel: SunZ -> aux_red_sunz (kept un-reduced for Rayleigh cloud attenuation).
     let raw_r = require_band_plane(bands, &spec.red.band, pixel_count)?;
-    apply_solar_modifiers(
-        raw_r,
-        &spec.red.band,
-        &spec.red.modifiers,
-        spec,
-        angles,
-        ctx.rayleigh,
-        RayleighAttenuationRef::SelfSunz,
-        &mut scratch.aux_red_sunz[..pixel_count],
-        &mut scratch.r[..pixel_count],
-    )?;
+    let any_rayleigh = has_mod(&spec.red.modifiers, ModifierKind::RayleighCorrected)
+        || has_mod(&spec.blue.modifiers, ModifierKind::RayleighCorrected)
+        || match &spec.green {
+            TrueColorGreenSpec::Single(ch) => has_mod(&ch.modifiers, ModifierKind::RayleighCorrected),
+            TrueColorGreenSpec::HybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => {
+                has_mod(modifiers, ModifierKind::RayleighCorrected)
+            }
+        };
+    if any_rayleigh && !has_mod(&spec.red.modifiers, ModifierKind::SunzCorrected) {
+        let ang = angles.expect("validated above");
+        sunz_correct_slice(
+            raw_r,
+            &ang.sun_zenith[..pixel_count],
+            spec.sunz,
+            &mut scratch.aux_red_sunz[..pixel_count],
+        );
+        apply_solar_modifiers(
+            raw_r,
+            &spec.red.band,
+            &spec.red.modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::External(&scratch.aux_red_sunz[..pixel_count]),
+            &mut scratch.tmp[..pixel_count],
+            &mut scratch.r[..pixel_count],
+        )?;
+    } else {
+        apply_solar_modifiers(
+            raw_r,
+            &spec.red.band,
+            &spec.red.modifiers,
+            spec,
+            angles,
+            ctx.rayleigh,
+            RayleighAttenuationRef::SelfSunz,
+            &mut scratch.aux_red_sunz[..pixel_count],
+            &mut scratch.r[..pixel_count],
+        )?;
+    }
 
     // 2. Blue channel: SunZ -> Rayleigh (attenuated by aux_red_sunz) -> optional SunZ reduce.
     let raw_b = require_band_plane(bands, &spec.blue.band, pixel_count)?;

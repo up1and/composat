@@ -315,6 +315,69 @@ fn test_sunz_rayleigh_cloud_attenuation_and_analytic_fallback() {
     let a_pre = fallback.get(&b01).unwrap().reflectance_pct(89.9, 20.0, 90.0);
     let a_post = fallback.get(&b01).unwrap().reflectance_pct(90.1, 20.0, 90.0);
     assert!((a_pre - a_post).abs() < 1e-4);
+
+    // Standalone rayleigh_corrected (without sunz_corrected) must still use SunZ-normalized
+    // red reflectance for cloud attenuation at high solar zenith angle.
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.rayleigh_only_tc]
+type = "true_color"
+modifiers = ["rayleigh_corrected"]
+red   = { band = "B03" }
+green = { band = "B02" }
+blue  = { band = "B01" }
+sharpen = { enabled = false }
+"#,
+    )
+    .unwrap();
+    let recipe = reg.get("rayleigh_only_tc").unwrap();
+    let angles = composat::geo::TileAngles {
+        width: 1,
+        height: 1,
+        sun_zenith: vec![75.0],
+        sat_zenith: vec![20.0],
+        relative_azimuth: vec![90.0],
+        latitude: vec![0.0],
+    };
+    let raw_r = [20.7f32]; // 20.7 / cos(75 deg) ~= 80% SunZ-normalized cloud reflectance
+    let raw_g = [40.0f32];
+    let raw_b = [40.0f32];
+    let mut bands = composat::compositor::BandTileMap::new();
+    bands.insert(b03.clone(), &raw_r);
+    bands.insert(b02.clone(), &raw_g);
+    bands.insert(b01.clone(), &raw_b);
+    let ctx = composat::compositor::CompositeContext {
+        tile_width: 1,
+        tile_height: 1,
+        angles: Some(&angles),
+        rayleigh: Some(&fallback),
+        ..Default::default()
+    };
+    let mut scratch = composat::compositor::CompositeScratch::new();
+    let mut out = [0u8; 4];
+    composat::compositor::evaluate_composite_tile_with_context(
+        recipe,
+        &bands,
+        ctx,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out,
+    )
+    .unwrap();
+    let r_sunz = sunz_correct_pixel(raw_r[0], 75.0, SunZenithConfig::default());
+    let ray_b = fallback.get(&b01).unwrap().reflectance_pct(75.0, 20.0, 90.0);
+    let expected_b = raw_b[0] - ray_b * cloud_attenuation_weight(r_sunz, 20.0);
+    let unnorm_b = raw_b[0] - ray_b * cloud_attenuation_weight(raw_r[0], 20.0);
+    assert!(
+        (scratch.b[0] - expected_b).abs() < 1e-4,
+        "got {}, expected {expected_b}",
+        scratch.b[0]
+    );
+    assert!(
+        (scratch.b[0] - unnorm_b).abs() > 1.0,
+        "standalone rayleigh_corrected should differ markedly from un-normalized cloud attenuation"
+    );
 }
 
 #[test]

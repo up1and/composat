@@ -771,11 +771,73 @@ green = { expr = "ir_105", min = 300.0, max = 210.0 }
 blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
 alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
 "#,
+        r#"
+[composites.bad_day_with_atmosphere]
+type = "day_night"
+day = "true_color"
+atmosphere = "midlatitude_summer"
+[composites.bad_day_with_atmosphere.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
+        r#"
+[composites.bad_day_with_modifiers]
+type = "day_night"
+day = "true_color"
+modifiers = ["sunz_corrected"]
+[composites.bad_day_with_modifiers.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
+        r#"
+[composites.bad_day_with_enhancement]
+type = "day_night"
+day = "true_color"
+enhancement = "crefl_true_color"
+[composites.bad_day_with_enhancement.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
+        r#"
+[composites.bad_day_with_sharpen]
+type = "day_night"
+day = "true_color"
+sharpen = { enabled = false }
+[composites.bad_day_with_sharpen.night]
+kind = "night_ir_alpha"
+red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+"#,
     ] {
         let mut r = RecipeRegistry::builtin().unwrap();
         let err = r.load_toml_str(bad).expect_err("must reject invalid day_night");
         assert!(matches!(err, ComposatError::Recipe(_)), "unexpected err: {err:?}");
     }
+
+    // Scientific-notation weights parse properly while band names ending in 'e' still split on '-'.
+    assert_eq!(
+        ChannelExpr::parse("1e-3 * B01 - 2.5E+1 * B02").unwrap(),
+        ChannelExpr::Linear(vec![(1e-3, bk("B01")), (-25.0, bk("B02"))])
+    );
+    assert_eq!(
+        ChannelExpr::parse("-1.e-2 * B03").unwrap(),
+        ChannelExpr::Linear(vec![(-1e-2, bk("B03"))])
+    );
+    assert_eq!(
+        ChannelExpr::parse("vis_blue-B01").unwrap(),
+        ChannelExpr::Difference(bk("vis_blue"), bk("B01"))
+    );
 }
 
 #[test]

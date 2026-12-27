@@ -83,9 +83,22 @@ impl ChannelExpr {
                 }
             }
 
-            // Read until next top-level '+' or '-'.
+            // Read until next top-level '+' or '-' (preserving scientific-notation exponents before '*').
             let start = pos;
-            while pos < bytes.len() && bytes[pos] != b'+' && bytes[pos] != b'-' {
+            let mut seen_mul = false;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'*' {
+                    seen_mul = true;
+                } else if (b == b'+' || b == b'-')
+                    && !(!seen_mul
+                        && pos >= start + 2
+                        && matches!(bytes[pos - 1], b'e' | b'E')
+                        && (bytes[pos - 2].is_ascii_digit() || bytes[pos - 2] == b'.')
+                        && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit))
+                {
+                    break;
+                }
                 pos += 1;
             }
             let raw_term = s[start..pos].trim();

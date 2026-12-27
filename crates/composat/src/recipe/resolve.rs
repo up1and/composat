@@ -459,9 +459,21 @@ impl RecipeRegistry {
         skip_unsupported: bool,
     ) -> std::result::Result<DayNightSpec, ResolveError> {
         let day = if let Some(day_name) = raw.day.as_deref() {
-            if raw.red.is_some() || raw.green.is_some() || raw.blue.is_some() {
+            if raw.red.is_some()
+                || raw.green.is_some()
+                || raw.blue.is_some()
+                || raw.modifiers.is_some()
+                || raw.atmosphere.is_some()
+                || raw.sharpen.is_some()
+                || raw.enhancement.is_some()
+                || raw.sunz_correction_limit.is_some()
+                || raw.sunz_max_sza.is_some()
+                || raw.sunz_reduce_limit.is_some()
+                || raw.sunz_reduce_max_sza.is_some()
+                || raw.sunz_reduce_strength.is_some()
+            {
                 return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                    "composite '{comp_name}': 'day = \"{day_name}\"' cannot be combined with inline red/green/blue channels"
+                    "composite '{comp_name}': 'day = \"{day_name}\"' cannot be combined with inline true_color fields (red/green/blue/modifiers/atmosphere/sharpen/enhancement/sunz_*)"
                 ))));
             }
             let day_name = day_name.trim();
