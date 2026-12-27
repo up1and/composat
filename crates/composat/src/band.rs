@@ -159,6 +159,7 @@ pub struct BandMeta {
     pub key: BandKey,
     pub area: crate::geo::AreaDefinition,
     pub central_wavelength_um: f64,
+    /// Nominal nadir resolution in meters.
     pub nominal_resolution_m: u32,
     pub quantity: PhysicalQuantity,
 }

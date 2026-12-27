@@ -135,6 +135,6 @@ print(report.to_dict())
 ```
 
 - `Scene` properties: `.sensor`, `.platform`, `.available_bands`, `.composites`, `.enhancements`
-- `Scene` methods: `.clear_cache()`, `.store_stats() -> StoreStats`
+- `Scene` methods: `.native_resolution(composite) -> int`, `.clear_cache()`, `.store_stats() -> StoreStats`
 - `RenderReport` / `StoreStats`: expose `output_format`, `pixel_format`, timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
 - Errors raise `composat.ComposatError` (subclass of `RuntimeError`).

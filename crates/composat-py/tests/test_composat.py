@@ -218,6 +218,12 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual(scene.platform, "Himawari-9")
             self.assertEqual(scene.available_bands, ["B13"])
             self.assertIn("dust", scene.composites)
+            self.assertEqual(scene.native_resolution("B13"), 2000)
+            self.assertEqual(scene.native_resolution("ir_105"), 2000)
+            with self.assertRaises(composat.ComposatError):
+                scene.native_resolution("no_such_comp")
+            with self.assertRaises(composat.ComposatError):
+                scene.native_resolution("true_color")
 
             # Use a tiny EPSG:4326 area inside the synthetic disk to exercise persistent BandStore caching.
             area = composat.AreaDefinition.from_lonlat_bbox("mini", "EPSG:4326", [139.0, -1.0, 142.0, 1.0], 16, 16)

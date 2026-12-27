@@ -391,3 +391,46 @@ fn test_scene_render_pixel_format_auto() {
     let dust_r = scene.render("dust", out_dir.join("dust.tif"), &default_opts).unwrap();
     assert_eq!(dust_r.pixel_format, PixelFormat::Rgba8);
 }
+
+#[test]
+fn test_scene_native_resolution() {
+    use common::hsd::write_synth_vnir_bz2;
+
+    let tmp = TempDir::new().unwrap();
+    let hsd_dir = tmp.path().join("hsd");
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+
+    let pixels_2k = vec![1000u16; 16 * 16];
+    let pixels_500 = vec![20u16; 16 * 16];
+    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, 16, 16, &pixels_2k);
+    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, 16, 16, &pixels_2k);
+    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, 16, 16, &pixels_2k);
+    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, 16, 16, &pixels_2k);
+
+    let ir_only = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    assert_eq!(ir_only.native_resolution("B13").unwrap(), 2000);
+    assert_eq!(ir_only.native_resolution("ir_105").unwrap(), 2000);
+    assert_eq!(ir_only.native_resolution("dust").unwrap(), 2000);
+    assert!(ir_only.native_resolution("no_such_comp").is_err());
+    // Missing required bands must fail instead of falling back to 2000.
+    assert!(ir_only.native_resolution("true_color").is_err());
+
+    // Add VNIR bands (including 500 m B03) and a custom explicit override recipe.
+    write_synth_vnir_bz2(&hsd_dir, "B01.DAT.bz2", 1, 0.4706, 16, 16, 40_932_550, 8.5, &pixels_500);
+    write_synth_vnir_bz2(&hsd_dir, "B02.DAT.bz2", 2, 0.5100, 16, 16, 40_932_550, 8.5, &pixels_500);
+    write_synth_vnir_bz2(&hsd_dir, "B03.DAT.bz2", 3, 0.6391, 16, 16, 81_865_100, 8.5, &pixels_500);
+    write_synth_vnir_bz2(&hsd_dir, "B04.DAT.bz2", 4, 0.8639, 16, 16, 40_932_550, 8.5, &pixels_500);
+    let custom_recipe = tmp.path().join("custom.toml");
+    std::fs::write(
+        &custom_recipe,
+        "[composites.dust_1k]\ntype = \"rgb_diff\"\nnative_resolution_m = 1000\nred = { expr = \"B15 - B13\", min = -4.0, max = 2.0 }\ngreen = { expr = \"B13 - B11\", min = 0.0, max = 15.0 }\nblue = { expr = \"B13\", min = 260.0, max = 290.0 }\n",
+    )
+    .unwrap();
+    let full = Scene::from_hsd_dir(&hsd_dir)
+        .unwrap()
+        .with_recipes_from_file(&custom_recipe)
+        .unwrap();
+    assert_eq!(full.native_resolution("B03").unwrap(), 500);
+    assert_eq!(full.native_resolution("true_color").unwrap(), 500);
+    assert_eq!(full.native_resolution("dust_1k").unwrap(), 1000);
+}

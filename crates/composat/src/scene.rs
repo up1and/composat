@@ -306,6 +306,17 @@ impl Scene {
         &self.registry
     }
 
+    /// Return the composite's native output resolution in meters for this dataset.
+    pub fn native_resolution(&self, composite: &str) -> Result<u32> {
+        let recipe = self
+            .registry
+            .resolve_for_dataset(composite, self.dataset.as_ref())?;
+        for band in recipe.required_bands() {
+            self.dataset.band_meta(&band)?;
+        }
+        Ok(recipe.default_native_resolution_m_for(self.dataset.as_ref()))
+    }
+
     /// Release the persistent `BandStore` and cached Rayleigh LUTs, dropping LRU blocks
     /// and spill tempfiles. The shared Rayon thread pool stays alive until `Scene` drop.
     pub fn clear_cache(&self) {

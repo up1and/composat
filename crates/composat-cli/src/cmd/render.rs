@@ -189,10 +189,7 @@ pub fn run(args: RenderArgs) -> CliResult {
 
     let mut jobs: Vec<(String, PathBuf, RenderOptions)> = Vec::with_capacity(names.len());
     for (idx, name) in names.iter().enumerate() {
-        let resolved_recipe = scene
-            .registry()
-            .resolve_for_dataset(name, scene.dataset())?;
-        let default_res = resolved_recipe.default_native_resolution_m_for(scene.dataset());
+        let default_res = scene.native_resolution(name)?;
         let req_area = args.area.resolve(args.resolution, default_res)?;
         let out_path = if idx == 0 {
             if let Some(ref p) = single_output {

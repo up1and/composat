@@ -501,6 +501,11 @@ impl Scene {
             .collect()
     }
 
+    /// Return the composite's native output resolution in meters for this dataset.
+    fn native_resolution(&self, composite: &str) -> PyResult<u32> {
+        self.inner.native_resolution(composite).map_err(to_py_err)
+    }
+
     #[pyo3(signature = (
         composite,
         output_path,

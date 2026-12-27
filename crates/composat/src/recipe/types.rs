@@ -203,6 +203,7 @@ pub struct NamedEnhancement {
 pub struct CompositeRecipe {
     pub name: String,
     pub description: String,
+    /// Optional native output resolution override in meters.
     pub native_resolution_m: Option<u32>,
     pub calibration: CalibrationTarget,
     pub kind: CompositeKind,
