@@ -1,10 +1,8 @@
-pub mod band;
 pub mod calibration;
 pub mod discovery;
 pub mod header;
 pub mod source;
 
-pub use band::BandId;
 pub use calibration::{CalibMode, CalibrationLut, CalibrationTarget, Calibrator};
 pub use discovery::{
     ahi_segments_for_bbox, is_hsd_dir, is_hsd_file, BandSegments, HsdDataset, HsdSegmentFile,

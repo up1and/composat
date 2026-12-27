@@ -3,10 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::band::{BandKey, BandMeta, SensorKind};
+use crate::band::{BandKey, BandMeta, PhysicalQuantity, SensorKind};
 use crate::error::{Result, ComposatError};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
-use crate::reader::hsd::band::BandId;
 use crate::reader::hsd::header::{is_bzip2_file, read_hsd_header_from_path, HsdHeader};
 use crate::reader::hsd::source::HsdBandSource;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
@@ -30,7 +29,7 @@ pub struct HsdSegmentFile {
 /// Ordered collection of segment files belonging to one AHI band.
 #[derive(Clone, Debug)]
 pub struct BandSegments {
-    band: BandId,
+    band: BandKey,
     segments: Vec<HsdSegmentFile>,
     width: usize,
     height: usize,
@@ -41,9 +40,9 @@ pub struct BandSegments {
 }
 
 impl BandSegments {
-    fn from_segments(band: BandId, mut segments: Vec<HsdSegmentFile>) -> Result<Self> {
+    fn from_segments(band: BandKey, mut segments: Vec<HsdSegmentFile>) -> Result<Self> {
         if segments.is_empty() {
-            return Err(ComposatError::BandNotFound(BandKey::from(band)));
+            return Err(ComposatError::BandNotFound(band));
         }
 
         segments.sort_by_key(|s| s.header.segment.segment_seq_no);
@@ -160,8 +159,8 @@ impl BandSegments {
     }
 
     #[inline]
-    pub fn band(&self) -> BandId {
-        self.band
+    pub fn band(&self) -> &BandKey {
+        &self.band
     }
 
     #[inline]
@@ -226,7 +225,7 @@ impl BandSegments {
 /// Discovered Himawari HSD dataset grouping all available bands and segments.
 #[derive(Clone, Debug)]
 pub struct HsdDataset {
-    bands: BTreeMap<BandId, BandSegments>,
+    bands: BTreeMap<BandKey, BandSegments>,
     metas: BTreeMap<BandKey, BandMeta>,
     platform: String,
     obs_time_midpoint_mjd: f64,
@@ -251,12 +250,12 @@ impl HsdDataset {
 
     /// Build a dataset from an explicit list of HSD file paths.
     pub fn from_paths(paths: &[PathBuf]) -> Result<Self> {
-        let mut grouped: BTreeMap<BandId, Vec<HsdSegmentFile>> = BTreeMap::new();
+        let mut grouped: BTreeMap<BandKey, Vec<HsdSegmentFile>> = BTreeMap::new();
 
         for path in paths {
             let is_bzip2 = is_bzip2_file(path)?;
             let header = read_hsd_header_from_path(path)?;
-            let band = header.band_id().ok_or_else(|| ComposatError::InvalidHsdHeader {
+            let band = header.band_key().ok_or_else(|| ComposatError::InvalidHsdHeader {
                 path: path.clone(),
                 message: format!("unsupported band number {}", header.calib.band_number),
             })?;
@@ -270,17 +269,27 @@ impl HsdDataset {
         let mut bands = BTreeMap::new();
         let mut metas = BTreeMap::new();
         for (band, segs) in grouped {
-            let bs = BandSegments::from_segments(band, segs)?;
+            let bs = BandSegments::from_segments(band.clone(), segs)?;
             let area = bs.area_definition()?;
-            let key = BandKey::from(band);
+            let band_number = bs.first_header().calib.band_number;
+            let nominal_resolution_m = match band_number {
+                3 => 500,
+                1 | 2 | 4 => 1000,
+                _ => 2000,
+            };
+            let quantity = if band_number <= 6 {
+                PhysicalQuantity::ReflectancePercent
+            } else {
+                PhysicalQuantity::BrightnessTemperatureK
+            };
             let meta = BandMeta {
-                key: key.clone(),
+                key: band.clone(),
                 area,
                 central_wavelength_um: bs.first_header().calib.central_wavelength_um,
-                nominal_resolution_m: band.nominal_resolution_m(),
-                quantity: band.quantity(),
+                nominal_resolution_m,
+                quantity,
             };
-            metas.insert(key, meta);
+            metas.insert(band.clone(), meta);
             bands.insert(band, bs);
         }
 
@@ -325,15 +334,15 @@ impl HsdDataset {
     }
 
     #[inline]
-    pub fn bands(&self) -> &BTreeMap<BandId, BandSegments> {
+    pub fn bands(&self) -> &BTreeMap<BandKey, BandSegments> {
         &self.bands
     }
 
     #[inline]
-    pub fn band(&self, band: BandId) -> Result<&BandSegments> {
+    pub fn band(&self, band: &BandKey) -> Result<&BandSegments> {
         self.bands
-            .get(&band)
-            .ok_or_else(|| ComposatError::BandNotFound(BandKey::from(band)))
+            .get(band)
+            .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
     }
 
     #[inline]
@@ -379,10 +388,7 @@ impl SatelliteDataset for HsdDataset {
     }
 
     fn band_supports_streaming(&self, band: &BandKey) -> bool {
-        let Ok(id) = band.as_str().parse::<BandId>() else {
-            return false;
-        };
-        self.band(id).map(|s| s.is_contiguous()).unwrap_or(false)
+        self.band(band).map(|s| s.is_contiguous()).unwrap_or(false)
     }
 
     #[inline]
@@ -396,11 +402,7 @@ impl SatelliteDataset for HsdDataset {
         store_ctx: &BandStoreContext,
     ) -> Result<Arc<dyn BandSource>> {
         let meta = self.band_meta(band)?.clone();
-        let id = band
-            .as_str()
-            .parse::<BandId>()
-            .map_err(|_| ComposatError::BandNotFound(band.clone()))?;
-        let segs = self.band(id)?.clone();
+        let segs = self.band(band)?.clone();
         if !segs.is_complete() {
             tracing::warn!(
                 "HSD band {} is missing segments {:?} of {}; missing rows will be filled with nodata",

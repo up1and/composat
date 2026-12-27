@@ -6,7 +6,7 @@ use composat::reader::fci::is_fci_file;
 use composat::reader::hsd::{
     is_hsd_dir, mjd_to_utc_string, read_hsd_header_from_path, BandCalibrationHeader, HsdDataset,
 };
-use composat::Scene;
+use composat::{SatelliteDataset, Scene};
 
 use super::CliResult;
 
@@ -38,9 +38,13 @@ pub fn run(args: InspectArgs) -> CliResult {
             hdr.basic.total_header_length,
             hdr.basic.total_data_length
         );
+        let band_label = hdr
+            .band_key()
+            .map(|k| k.to_string())
+            .unwrap_or_else(|| format!("band_{}", hdr.calib.band_number));
         println!(
-            "Band: {:?} ({:.4} um) | ValidBits: {} | Dims: {}x{} | Seg: {}/{} (first line {})",
-            hdr.band_id(),
+            "Band: {} ({:.4} um) | ValidBits: {} | Dims: {}x{} | Seg: {}/{} (first line {})",
+            band_label,
             hdr.calib.central_wavelength_um,
             hdr.calib.valid_bits_per_pixel,
             hdr.data.num_cols,
@@ -101,15 +105,19 @@ pub fn run(args: InspectArgs) -> CliResult {
             "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Segs", "Bits", "Gain", "Offset"
         );
         println!("{}", "-".repeat(80));
-        for (&band, segs) in ds.bands() {
+        for (band, segs) in ds.bands() {
             let h = segs.first_header();
             let seg_str = format!("{}/{}", segs.segments().len(), segs.expected_segments());
             let status = if segs.is_complete() { "" } else { "!" };
+            let res_m = ds
+                .band_meta(band)
+                .map(|m| m.nominal_resolution_m)
+                .unwrap_or(0);
             println!(
                 "{:<5} {:>8.4} {:>6} {:>12} {:>6}{} {:>6} {:>14.6e} {:>14.6e}",
-                band.code(),
+                band.as_str(),
                 h.calib.central_wavelength_um,
-                band.nominal_resolution_m(),
+                res_m,
                 format!("{}x{}", segs.width(), segs.height()),
                 seg_str,
                 status,

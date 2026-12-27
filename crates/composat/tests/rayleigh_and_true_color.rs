@@ -759,7 +759,7 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
     write_synth_vnir_bz2(tmp.path(), "B06.DAT.bz2", 6, 2.257, 4, 4, 20_466_275, 2.5, &b06);
     let ds = HsdDataset::from_dir(tmp.path()).unwrap();
     let hdr = ds
-        .band(composat::reader::hsd::BandId::B06)
+        .band(&BandKey::new("B06"))
         .unwrap()
         .first_header();
     let cal_phys = Calibrator::from_header(hdr, CalibMode::Nominal).unwrap();

@@ -1,13 +1,12 @@
 use crate::band::{BandKey, PhysicalQuantity};
 pub use crate::band::{CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::{Result, ComposatError};
-use crate::reader::hsd::band::BandId;
 use crate::reader::hsd::header::{BandCalibrationHeader, CalibrationInfo, HsdHeader};
 
 /// Radiometric calibrator converting raw `u16` counts into physical units.
 #[derive(Clone, Debug)]
 pub struct Calibrator {
-    band: BandId,
+    band: BandKey,
     quantity: PhysicalQuantity,
     target: CalibrationTarget,
     error_pixel_count: u16,
@@ -44,7 +43,7 @@ impl Calibrator {
         target: CalibrationTarget,
     ) -> Result<Self> {
         let band = header
-            .band_id()
+            .band_key()
             .ok_or_else(|| ComposatError::Calibration {
                 band: BandKey::from(format!("band_{}", header.calib.band_number)),
                 message: format!("invalid band number {}", header.calib.band_number),
@@ -53,7 +52,7 @@ impl Calibrator {
     }
 
     pub fn from_calib_info(
-        band: BandId,
+        band: BandKey,
         calib: &CalibrationInfo,
         mode: CalibMode,
     ) -> Result<Self> {
@@ -61,7 +60,7 @@ impl Calibrator {
     }
 
     pub fn from_calib_info_with_target(
-        band: BandId,
+        band: BandKey,
         calib: &CalibrationInfo,
         mode: CalibMode,
         target: CalibrationTarget,
@@ -90,7 +89,7 @@ impl Calibrator {
                 let wavelength_m = calib.central_wavelength_um * 1e-6;
                 if !wavelength_m.is_finite() || wavelength_m <= 0.0 {
                     return Err(ComposatError::Calibration {
-                        band: BandKey::from(band),
+                        band,
                         message: format!(
                             "invalid central wavelength {} um",
                             calib.central_wavelength_um
@@ -114,7 +113,10 @@ impl Calibrator {
         };
 
         let quantity = match target {
-            CalibrationTarget::Physical => band.quantity(),
+            CalibrationTarget::Physical => match calib.band_specific {
+                BandCalibrationHeader::Vnir(_) => PhysicalQuantity::ReflectancePercent,
+                BandCalibrationHeader::Ir(_) => PhysicalQuantity::BrightnessTemperatureK,
+            },
             CalibrationTarget::Radiance => PhysicalQuantity::Radiance,
         };
 
@@ -136,8 +138,8 @@ impl Calibrator {
     }
 
     #[inline]
-    pub fn band(&self) -> BandId {
-        self.band
+    pub fn band(&self) -> &BandKey {
+        &self.band
     }
 
     #[inline]
@@ -195,7 +197,7 @@ impl Calibrator {
 
     /// Precompute a 256 KB exact lookup table covering all `0..=65535` counts.
     pub fn build_lut(&self) -> CalibrationLut {
-        CalibrationLut::from_fn(BandKey::from(self.band), self.quantity, |c| {
+        CalibrationLut::from_fn(self.band.clone(), self.quantity, |c| {
             self.calibrate_pixel_exact(c)
         })
     }

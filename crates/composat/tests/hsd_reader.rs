@@ -10,7 +10,7 @@ use composat::reader::hsd::header::{
     BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
 use composat::reader::hsd::{
-    mjd_to_utc_string, read_hsd_header_from_path, BandId, Calibrator, HsdDataset,
+    mjd_to_utc_string, read_hsd_header_from_path, Calibrator, HsdDataset,
 };
 use composat::store::BandStore;
 use composat::{
@@ -282,7 +282,7 @@ fn test_header_roundtrip_le_and_be_with_extra_blocks() {
         assert_eq!(hdr.basic.observation_area, "FLDK");
         assert_eq!(hdr.data.num_cols, 3);
         assert_eq!(hdr.data.num_lines, 2);
-        assert_eq!(hdr.band_id(), Some(BandId::B01));
+        assert_eq!(hdr.band_key(), Some(BandKey::new("B01")));
         assert!((hdr.proj.sub_lon - 140.7).abs() < 1e-9);
         assert_eq!(hdr.data_offset(), 282 + 50 + 127 + 139 + 147 + 259 + 47 + 517);
     }
@@ -429,12 +429,11 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     std::fs::write(dir.path().join("manifest.json"), "{}").unwrap();
 
     let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
-    let segs = ds.band(BandId::B13).unwrap();
+    let b13 = BandKey::new("B13");
+    let segs = ds.band(&b13).unwrap();
     assert!(segs.is_complete());
     assert_eq!(segs.width(), width);
     assert_eq!(segs.height(), total_height);
-
-    let b13 = BandKey::from(BandId::B13);
 
     let ds_dyn: Arc<dyn SatelliteDataset> = Arc::clone(&ds) as Arc<dyn SatelliteDataset>;
 
@@ -525,7 +524,7 @@ fn test_incomplete_segments_detected() {
     write_hsd(&dir.path().join("B03_S0102.DAT"), &raw, false);
 
     let ds = HsdDataset::from_paths(&[dir.path().join("B03_S0102.DAT")]).unwrap();
-    let segs = ds.band(BandId::B03).unwrap();
+    let segs = ds.band(&BandKey::new("B03")).unwrap();
     assert!(!segs.is_complete());
     assert_eq!(segs.missing_segments(), &[2]);
 }
@@ -577,7 +576,7 @@ fn test_multimember_bzip2_stream() {
     drop(f);
 
     let ds: Arc<dyn SatelliteDataset> = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
-    let b13 = BandKey::from(BandId::B13);
+    let b13 = BandKey::new("B13");
     let stream_store = BandStore::new(Arc::clone(&ds), BandStoreMode::NativeStreaming);
     let mut out = Vec::new();
     let mut stream = stream_store.stream_rows(&b13, 4).unwrap();
@@ -645,12 +644,12 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     }
 
     let full_ds = HsdDataset::from_paths(&paths).unwrap();
-    let full_area = full_ds.band(BandId::B13).unwrap().area_definition().unwrap();
-    let b13 = BandKey::from(BandId::B13);
+    let b13 = BandKey::new("B13");
+    let full_area = full_ds.band(&b13).unwrap().area_definition().unwrap();
 
     // 1. Contiguous subset S02..S03 (rows 4..12)
     let contig_ds = HsdDataset::from_paths(&[paths[1].clone(), paths[2].clone()]).unwrap();
-    let segs = contig_ds.band(BandId::B13).unwrap();
+    let segs = contig_ds.band(&b13).unwrap();
     assert!(!segs.is_complete());
     assert!(segs.is_contiguous());
     assert_eq!(segs.first_line_0(), 4);
@@ -692,7 +691,7 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
 
     // 2. Non-contiguous subset S02 + S04 (rows 4..16 with gap at 8..12)
     let gap_ds = HsdDataset::from_paths(&[paths[1].clone(), paths[3].clone()]).unwrap();
-    let gap_segs = gap_ds.band(BandId::B13).unwrap();
+    let gap_segs = gap_ds.band(&b13).unwrap();
     assert!(!gap_segs.is_complete());
     assert!(!gap_segs.is_contiguous());
     assert_eq!(gap_segs.first_line_0(), 4);

@@ -4,10 +4,9 @@ use std::path::Path;
 
 use bzip2::read::MultiBzDecoder;
 
-use crate::band::ByteOrder;
+use crate::band::{BandKey, ByteOrder};
 use crate::error::{Result, ComposatError};
 use crate::geo::{GeosProjection, SweepAxis};
-use crate::reader::hsd::band::BandId;
 
 impl GeosProjection {
     /// Construct a `GeosProjection` directly from JMA HSD Block #3 metadata (`+sweep=y`).
@@ -52,8 +51,10 @@ pub struct HsdHeader {
 
 impl HsdHeader {
     #[inline]
-    pub fn band_id(&self) -> Option<BandId> {
-        BandId::from_number(self.calib.band_number)
+    pub fn band_key(&self) -> Option<BandKey> {
+        (1..=16)
+            .contains(&self.calib.band_number)
+            .then(|| BandKey::new(format!("B{:02}", self.calib.band_number)))
     }
 
     #[inline]
@@ -316,12 +317,14 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     check_block_header(&b5, 5, BLOCK5_LEN, bo, path)?;
 
     let band_number = bo.read_u16(&b5[3..5]);
-    let band_id = BandId::from_number(band_number).ok_or_else(|| ComposatError::InvalidHsdHeader {
-        path: path.to_path_buf(),
-        message: format!("invalid band_number {band_number} in Block #5"),
-    })?;
+    if !(1..=16).contains(&band_number) {
+        return Err(ComposatError::InvalidHsdHeader {
+            path: path.to_path_buf(),
+            message: format!("invalid band_number {band_number} in Block #5"),
+        });
+    }
 
-    let band_specific = if band_id.is_vnir() {
+    let band_specific = if band_number <= 6 {
         BandCalibrationHeader::Vnir(VnirCalibration {
             rad_to_albedo: bo.read_f64(&b5[35..43]),
             coeff_update_time_mjd: bo.read_f64(&b5[43..51]),
