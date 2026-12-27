@@ -1,5 +1,6 @@
 pub(crate) mod atomic;
 pub mod cog;
+pub(crate) mod crs_params;
 pub mod geokeys;
 pub mod geotiff_encoder;
 pub mod netcdf;

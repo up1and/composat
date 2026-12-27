@@ -926,3 +926,83 @@ fn test_scene_netcdf_render_parity_streaming_and_validation() {
         assert!(!bad_path.exists());
     }
 }
+
+#[test]
+fn test_netcdf_and_geokeys_proj4_ellipsoids_wkt_and_escaping() {
+    use std::sync::Arc;
+    use composat::geo::{CrsDescriptor, Projection};
+    use composat::writer::geokeys::build_geotiff_metadata;
+
+    let dir = TempDir::new().unwrap();
+    let (w, h) = (8usize, 6usize);
+    let write_nc = |name: &str, area: &AreaDefinition| -> NcFile {
+        let path = dir.path().join(format!("{name}.nc"));
+        let opts = NetcdfOptions {
+            layout: TiffLayout::Tiled { tile_width: 8, tile_height: 6 },
+            format: PixelFormat::Gray8 { nodata: 0 },
+            ..Default::default()
+        };
+        let mut writer = NetcdfWriter::create(&path, area, opts).unwrap();
+        writer.write_tile(0, 0, w, h, &vec![7u8; w * h]).unwrap();
+        writer.finish_owned().unwrap();
+        open_nc_strict(&path)
+    };
+    let ext = [-10_000.0, -8_000.0, 10_000.0, 8_000.0];
+
+    // eqc + spherical +R
+    let eqc = AreaDefinition::from_proj4("eqc", "+proj=eqc +lat_ts=0 +lon_0=120 +x_0=500 +y_0=1000 +R=6371000", w, h, ext).unwrap();
+    let nc = write_nc("eqc", &eqc);
+    let crs = nc.variable("crs").unwrap();
+    let wkt = crs.attribute("crs_wkt").unwrap().value.as_string().unwrap();
+    assert!(crs.attribute("grid_mapping_name").is_none());
+    assert_eq!(crs.attribute("spatial_ref").unwrap().value.as_string().as_deref(), Some(wkt.as_str()));
+    assert!(wkt.contains("PROJECTION[\"Equirectangular\"]") && wkt.contains("SPHEROID[\"Custom_Sphere\",6371000,0]"));
+    assert_eq!(crs.attribute("semi_major_axis").unwrap().value.as_f64(), Some(6_371_000.0));
+    assert!(crs.attribute("inverse_flattening").is_none());
+    assert_eq!(crs.attribute("false_easting").unwrap().value.as_f64(), Some(500.0));
+    assert_eq!(crs.attribute("false_northing").unwrap().value.as_f64(), Some(1000.0));
+
+    // eqc + spherical +f=0
+    let f0 = AreaDefinition::from_proj4("f0", "+proj=eqc +a=6371000 +f=0", w, h, ext).unwrap();
+    let nc_f0 = write_nc("f0", &f0);
+    let crs_f0 = nc_f0.variable("crs").unwrap();
+    assert!(crs_f0.attribute("inverse_flattening").is_none());
+    assert_eq!(crs_f0.attribute("semi_minor_axis").unwrap().value.as_f64(), Some(6_371_000.0));
+
+    // lcc + +ellps=GRS80
+    let lcc = AreaDefinition::from_proj4("lcc", "+proj=lcc +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=GRS80", w, h, ext).unwrap();
+    let nc_lcc = write_nc("lcc_grs80", &lcc);
+    let crs_lcc = nc_lcc.variable("crs").unwrap();
+    let lcc_wkt = crs_lcc.attribute("crs_wkt").unwrap().value.as_string().unwrap();
+    assert!(lcc_wkt.contains("GRS 1980") && lcc_wkt.contains("Lambert_Conformal_Conic_2SP"));
+    assert!((crs_lcc.attribute("inverse_flattening").unwrap().value.as_f64().unwrap() - 298.257_222_101).abs() < 1e-9);
+
+    // tmerc + +a/+rf (NetCDF & GeoTIFF CT_TRANSVERSE_MERCATOR)
+    let tmerc = AreaDefinition::from_proj4("tmerc", "+proj=tmerc +lat_0=0 +lon_0=117 +k=0.9996 +x_0=500000 +a=6378137 +rf=298.257222101", w, h, [490_000.0, 0.0, 510_000.0, 10_000.0]).unwrap();
+    let nc_tm = write_nc("tmerc", &tmerc);
+    let crs_tm = nc_tm.variable("crs").unwrap();
+    assert_eq!(crs_tm.attribute("grid_mapping_name").unwrap().value.as_string().as_deref(), Some("transverse_mercator"));
+    assert!((crs_tm.attribute("inverse_flattening").unwrap().value.as_f64().unwrap() - 298.257_222_101).abs() < 1e-9);
+    let meta = build_geotiff_metadata(&tmerc);
+    let ct = meta.geo_key_directory.chunks_exact(4).skip(1).find(|e| e[0] == 3075);
+    assert_eq!(ct, Some([3075, 0, 1, 1].as_slice()));
+
+    // Spherical Geostationary with quotes in proj4_string()
+    struct SphericalQuotedGeos;
+    impl Projection for SphericalQuotedGeos {
+        fn inverse(&self, x: f64, y: f64) -> Option<(f64, f64)> { Some((x, y)) }
+        fn forward(&self, lon: f64, lat: f64) -> Option<(f64, f64)> { Some((lon, lat)) }
+        fn crs_descriptor(&self) -> CrsDescriptor {
+            CrsDescriptor::Geostationary { lon_0: 140.7, h: 35_786_000.0, a: 6_371_000.0, b: 6_371_000.0, sweep: 'y' }
+        }
+        fn proj4_string(&self) -> String { r#"+proj=geos +lon_0=140.7 +note="quoted""#.to_string() }
+    }
+    let geos = AreaDefinition::new("geos", Arc::new(SphericalQuotedGeos), w, h, ext).unwrap();
+    let nc_g = write_nc("geos", &geos);
+    let crs_g = nc_g.variable("crs").unwrap();
+    let gwkt = crs_g.attribute("crs_wkt").unwrap().value.as_string().unwrap();
+    assert!(gwkt.contains("SPHEROID[\"Custom_Spheroid\",6371000,0]") && gwkt.contains(r#"+note=\"quoted\""#));
+    assert!(crs_g.attribute("inverse_flattening").is_none());
+    let ascii = String::from_utf8(build_geotiff_metadata(&geos).geo_ascii_params.unwrap()).unwrap();
+    assert!(ascii.contains("SPHEROID[\"Custom_Spheroid\",6371000,0]") && ascii.contains(r#"+note=\"quoted\""#));
+}

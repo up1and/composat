@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::geo::{AreaDefinition, CrsDescriptor};
+use crate::writer::crs_params::{geostationary_wkt, Ellipsoid, Proj4Params};
 
 pub const TAG_MODEL_PIXEL_SCALE: u16 = 33550;
 pub const TAG_MODEL_TIEPOINT: u16 = 33922;
@@ -46,6 +47,7 @@ const LINEAR_METER: u16 = 9001;
 const GCS_WGS84: u16 = 4326;
 const PCS_WEB_MERCATOR: u16 = 3857;
 
+const CT_TRANSVERSE_MERCATOR: u16 = 1;
 const CT_MERCATOR: u16 = 7;
 const CT_LAMBERT_CONF_CONIC_2SP: u16 = 8;
 const CT_STEREOGRAPHIC: u16 = 14;
@@ -140,14 +142,7 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
             sweep,
         } => {
             let proj4 = area.projection().proj4_string();
-            let inv_f = if a > b {
-                a / (a - b)
-            } else {
-                298.257_223_563
-            };
-            let pe_string = format!(
-                "ESRI PE String = PROJCS[\"Geostationary_Satellite\",GEOGCS[\"Custom_GEOGCS\",DATUM[\"Custom_Datum\",SPHEROID[\"Custom_Spheroid\",{a},{inv_f}]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Geostationary_Satellite\"],PARAMETER[\"central_meridian\",{lon_0}],PARAMETER[\"satellite_height\",{h}],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],EXTENSION[\"PROJ4\",\"{proj4}\"]]"
-            );
+            let pe_string = format!("ESRI PE String = {}", geostationary_wkt(lon_0, h, &Ellipsoid::from_axes(a, b), &proj4));
             let _ = sweep; // Included in EXTENSION["PROJ4", "..."] via GeosProjection::proj4_string().
             kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
             kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
@@ -170,68 +165,64 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
                 kb.set_short(KEY_GEOG_ANGULAR_UNITS, ANGULAR_DEGREE);
                 kb.set_ascii(KEY_PCS_CITATION, &proj4);
             } else {
-                let params = parse_proj4_params(&proj4);
+                let p = Proj4Params::parse(&proj4);
+                let e = Ellipsoid::from_proj4(&p);
                 kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
-                kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
+                if e.is_wgs84 {
+                    kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
+                } else {
+                    kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
+                    kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
+                    kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
+                }
                 kb.set_short(KEY_PROJECTED_CS_TYPE, epsg.unwrap_or(USER_DEFINED));
                 kb.set_short(KEY_PROJECTION, USER_DEFINED);
                 kb.set_short(KEY_PROJ_LINEAR_UNITS, LINEAR_METER);
 
-                let get_f64 = |k: &str, default: f64| -> f64 {
-                    params
-                        .get(k)
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .unwrap_or(default)
-                };
-
-                match params.get("proj").map(String::as_str) {
+                match p.str("proj") {
                     Some("lcc") => {
-                        let lat_1 = get_f64("lat_1", 0.0);
-                        let lat_2 = get_f64("lat_2", lat_1);
+                        let lat_1 = p.f64("lat_1", 0.0);
                         kb.set_short(KEY_PROJ_COORD_TRANS, CT_LAMBERT_CONF_CONIC_2SP);
                         kb.set_double(KEY_PROJ_STD_PARALLEL1, lat_1);
-                        kb.set_double(KEY_PROJ_STD_PARALLEL2, lat_2);
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LONG, get_f64("lon_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LAT, get_f64("lat_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_EASTING, get_f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_NORTHING, get_f64("y_0", 0.0));
+                        kb.set_double(KEY_PROJ_STD_PARALLEL2, p.f64("lat_2", lat_1));
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LONG, p.f64("lon_0", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LAT, p.f64("lat_0", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_EASTING, p.f64("x_0", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_NORTHING, p.f64("y_0", 0.0));
                     }
                     Some("stere") => {
-                        let lat_0 = get_f64("lat_0", 0.0);
-                        let lon_0 = get_f64("lon_0", 0.0);
-                        let scale = get_f64("k_0", get_f64("k", 1.0));
+                        let lat_0 = p.f64("lat_0", 0.0);
                         if (lat_0.abs() - 90.0).abs() < 1e-6 {
                             kb.set_short(KEY_PROJ_COORD_TRANS, CT_POLAR_STEREOGRAPHIC);
-                            kb.set_double(KEY_PROJ_STRAIGHT_VERT_POLE_LONG, lon_0);
-                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, get_f64("lat_ts", lat_0));
+                            kb.set_double(KEY_PROJ_STRAIGHT_VERT_POLE_LONG, p.f64("lon_0", 0.0));
+                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, p.opt_f64("lat_ts").unwrap_or(lat_0));
                         } else {
                             kb.set_short(KEY_PROJ_COORD_TRANS, CT_STEREOGRAPHIC);
-                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
+                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, p.f64("lon_0", 0.0));
                             kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
                         }
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, scale);
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, get_f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, get_f64("y_0", 0.0));
+                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, p.scale());
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, p.f64("x_0", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, p.f64("y_0", 0.0));
                     }
                     Some("eqc") => {
                         kb.set_short(KEY_PROJ_COORD_TRANS, CT_EQUIRECTANGULAR);
-                        kb.set_double(KEY_PROJ_CENTER_LONG, get_f64("lon_0", 0.0));
-                        kb.set_double(KEY_PROJ_CENTER_LAT, get_f64("lat_0", 0.0));
-                        kb.set_double(KEY_PROJ_STD_PARALLEL1, get_f64("lat_ts", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, get_f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, get_f64("y_0", 0.0));
+                        kb.set_double(KEY_PROJ_CENTER_LONG, p.f64("lon_0", 0.0));
+                        kb.set_double(KEY_PROJ_CENTER_LAT, p.f64("lat_0", 0.0));
+                        kb.set_double(KEY_PROJ_STD_PARALLEL1, p.f64("lat_ts", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, p.f64("x_0", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, p.f64("y_0", 0.0));
                     }
-                    Some("merc") => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_MERCATOR);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, get_f64("lon_0", 0.0));
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, get_f64("lat_0", 0.0));
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, get_f64("k_0", get_f64("k", 1.0)));
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, get_f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, get_f64("y_0", 0.0));
+                    Some("merc") | Some("tmerc") => {
+                        let ct = if p.str("proj") == Some("tmerc") { CT_TRANSVERSE_MERCATOR } else { CT_MERCATOR };
+                        kb.set_short(KEY_PROJ_COORD_TRANS, ct);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, p.f64("lon_0", 0.0));
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, p.f64("lat_0", 0.0));
+                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, p.scale());
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, p.f64("x_0", 0.0));
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, p.f64("y_0", 0.0));
                     }
-                    _ => {
-                        kb.set_ascii(KEY_PCS_CITATION, &proj4);
-                    }
+                    _ => kb.set_ascii(KEY_PCS_CITATION, &proj4),
                 }
             }
         }
@@ -245,19 +236,4 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
         geo_double_params,
         geo_ascii_params,
     }
-}
-
-pub(crate) fn parse_proj4_params(proj4: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for tok in proj4.split_whitespace() {
-        let Some(rest) = tok.strip_prefix('+') else {
-            continue;
-        };
-        if let Some((k, v)) = rest.split_once('=') {
-            map.insert(k.to_ascii_lowercase(), v.to_string());
-        } else {
-            map.insert(rest.to_ascii_lowercase(), String::new());
-        }
-    }
-    map
 }
