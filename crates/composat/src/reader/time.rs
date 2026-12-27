@@ -37,14 +37,17 @@ pub(crate) fn parse_ymd_hms_to_mjd(s: &str) -> Option<f64> {
     let year: i64 = digits[0..4].parse().ok()?;
     let month: u32 = digits[4..6].parse().ok()?;
     let day: u32 = digits[6..8].parse().ok()?;
-    let hour: f64 = digits[8..10].parse().ok()?;
-    let min: f64 = digits[10..12].parse().ok()?;
-    let sec: f64 = digits[12..14].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let hour: u32 = digits[8..10].parse().ok()?;
+    let min: u32 = digits[10..12].parse().ok()?;
+    let sec: u32 = digits[12..14].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour >= 24 || min >= 60 || sec >= 60 {
         return None;
     }
     let days_since_unix = days_from_civil(year, month, day);
-    let frac = (hour * 3600.0 + min * 60.0 + sec) / 86_400.0;
+    if civil_from_days(days_since_unix) != (year, month, day) {
+        return None;
+    }
+    let frac = ((hour * 3600 + min * 60 + sec) as f64) / 86_400.0;
     Some(UNIX_EPOCH_MJD + (days_since_unix as f64) + frac)
 }
 
@@ -55,6 +58,12 @@ pub fn mjd_to_utc_string(mjd: f64) -> String {
     }
     let unix_days_f = mjd - UNIX_EPOCH_MJD;
     let total_secs_f = (unix_days_f * 86_400.0).round();
+    if !total_secs_f.is_finite()
+        || total_secs_f < (i64::MIN as f64)
+        || total_secs_f >= (i64::MAX as f64)
+    {
+        return "invalid".to_string();
+    }
     let total_secs = total_secs_f as i64;
     let days = total_secs.div_euclid(86_400);
     let secs_of_day = total_secs.rem_euclid(86_400);
@@ -65,4 +74,30 @@ pub fn mjd_to_utc_string(mjd: f64) -> String {
     let second = secs_of_day % 60;
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_format_bounds_validation() {
+        let leap = parse_ymd_hms_to_mjd("20240229235959").unwrap();
+        assert_eq!(mjd_to_utc_string(leap), "2024-02-29T23:59:59Z");
+
+        for bad in [
+            "20250229000000",
+            "20250230000000",
+            "20250431000000",
+            "20250101240000",
+            "20250101006000",
+            "20250101000060",
+        ] {
+            assert_eq!(parse_ymd_hms_to_mjd(bad), None, "should reject {bad}");
+        }
+
+        for bad_mjd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20, -1e20] {
+            assert_eq!(mjd_to_utc_string(bad_mjd), "invalid");
+        }
+    }
 }

@@ -22,7 +22,7 @@ const NC_FLOAT_FILL_THRESHOLD: f64 = 1e30;
 pub(crate) fn open_hdf5_streaming(path: &Path) -> Result<H5File> {
     let opts = H5OpenOptions::default()
         .with_chunk_cache_bytes(0)
-        .with_chunk_cache_slots(0);
+        .with_chunk_cache_slots(1);
     H5File::open_with_options(path, opts).map_err(|e| h5_err(path, e))
 }
 
