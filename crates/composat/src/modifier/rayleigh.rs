@@ -168,32 +168,9 @@ impl RayleighLut {
         }
 
         let mut pos = RLUT_HEADER_LEN;
-        let atm_end = pos
-            .checked_add(atm_len)
-            .and_then(|v| if v <= bytes.len() { Some(v) } else { None })
-            .ok_or_else(|| ComposatError::Modifier("RLUT truncated in atmosphere metadata".to_string()))?;
-        let atmosphere = std::str::from_utf8(&bytes[pos..atm_end])
-            .map_err(|e| ComposatError::Modifier(format!("invalid UTF-8 atmosphere string: {e}")))?
-            .to_string();
-        pos = atm_end;
-
-        let sensor_end = pos
-            .checked_add(sensor_len)
-            .and_then(|v| if v <= bytes.len() { Some(v) } else { None })
-            .ok_or_else(|| ComposatError::Modifier("RLUT truncated in sensor metadata".to_string()))?;
-        let sensor = std::str::from_utf8(&bytes[pos..sensor_end])
-            .map_err(|e| ComposatError::Modifier(format!("invalid UTF-8 sensor string: {e}")))?
-            .to_string();
-        pos = sensor_end;
-
-        let band_end = pos
-            .checked_add(band_len)
-            .and_then(|v| if v <= bytes.len() { Some(v) } else { None })
-            .ok_or_else(|| ComposatError::Modifier("RLUT truncated in band metadata".to_string()))?;
-        let band = std::str::from_utf8(&bytes[pos..band_end])
-            .map_err(|e| ComposatError::Modifier(format!("invalid UTF-8 band string: {e}")))?
-            .to_string();
-        pos = band_end;
+        let atmosphere = read_meta_string(bytes, &mut pos, atm_len, "atmosphere")?;
+        let sensor = read_meta_string(bytes, &mut pos, sensor_len, "sensor")?;
+        let band = read_meta_string(bytes, &mut pos, band_len, "band")?;
 
         // Align payload float arrays to a 4-byte boundary.
         let rem = pos % 4;
@@ -382,6 +359,19 @@ impl RayleighLut {
         let c1 = c10 + (c11 - c10) * wv;
         (c0 + (c1 - c0) * ws).clamp(0.0, 100.0)
     }
+}
+
+/// Read a length-prefixed UTF-8 metadata string from an `SRLT` header.
+fn read_meta_string(bytes: &[u8], pos: &mut usize, len: usize, field: &str) -> Result<String> {
+    let end = pos
+        .checked_add(len)
+        .and_then(|v| if v <= bytes.len() { Some(v) } else { None })
+        .ok_or_else(|| ComposatError::Modifier(format!("RLUT truncated in {field} metadata")))?;
+    let value = std::str::from_utf8(&bytes[*pos..end])
+        .map_err(|e| ComposatError::Modifier(format!("invalid UTF-8 {field} string: {e}")))?
+        .to_string();
+    *pos = end;
+    Ok(value)
 }
 
 fn validate_axis(name: &str, axis: &[f32]) -> Result<()> {
@@ -649,95 +639,134 @@ impl RayleighBandSet {
         let search_dirs = default_lut_search_dirs(lut_dir);
         let prefix = sensor.lut_prefix();
 
-        let wavelength_for = |band: &BandKey| -> Result<f64> {
-            wavelengths_um
-                .iter()
-                .find(|(b, _)| b == band)
-                .map(|(_, wl)| *wl)
-                .ok_or_else(|| {
-                    ComposatError::Modifier(format!(
-                        "missing central wavelength metadata for {sensor} band '{band}' required for analytic Rayleigh fallback"
-                    ))
-                })
-        };
-
         for band in bands {
-            if mode == RayleighMode::AnalyticOnly {
-                let wl = wavelength_for(band)?;
-                set.insert(
-                    band.clone(),
-                    RayleighSource::Analytic {
-                        optical_depth: analytic_rayleigh_optical_depth(wl),
-                    },
-                );
-                continue;
-            }
-
-            let code = band.as_str();
-            let code_lower = code.to_ascii_lowercase();
-            let candidates = [
-                format!("{prefix}_{code}_{atmosphere}.rlut"),
-                format!("{prefix}_{code_lower}_{atmosphere}.rlut"),
-                format!("{prefix}_{code}.rlut"),
-                format!("{code}.rlut"),
-            ];
-
-            let mut found_path: Option<PathBuf> = None;
-            'search: for dir in &search_dirs {
-                for fname in &candidates {
-                    let p = dir.join(fname);
-                    if p.is_file() {
-                        found_path = Some(p);
-                        break 'search;
-                    }
-                }
-            }
-
-            if let Some(path) = found_path {
-                let lut = RayleighLut::from_file(&path)?;
-                set.insert(band.clone(), RayleighSource::Lut(Arc::new(lut)));
-            } else {
-                match mode {
-                    RayleighMode::LutRequired => {
-                        let searched = if search_dirs.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            search_dirs
-                                .iter()
-                                .map(|d| d.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let hint_dir = search_dirs
-                            .first()
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_else(|| "./luts".to_string());
-                        return Err(ComposatError::Modifier(format!(
-                            "missing Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}'); \
-                             searched [{searched}] for {:?}. Generate it with: \
-                             `python scripts/pyspectral_h5_to_rlut.py --sensor {prefix} --atmosphere {atmosphere} --out-dir {hint_dir}` \
-                             or select RayleighMode::LutOrAnalytic / AnalyticOnly (`lut_or_analytic` / `analytic_only`) to use the single-scattering approximation.",
-                            candidates
-                        )));
-                    }
-                    RayleighMode::LutOrAnalytic => {
-                        let wl = wavelength_for(band)?;
-                        tracing::warn!(
-                            "Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}') not found; \
-                             falling back to analytic single-scattering approximation (lambda={wl:.4} um)"
-                        );
-                        set.insert(
-                            band.clone(),
-                            RayleighSource::Analytic {
-                                optical_depth: analytic_rayleigh_optical_depth(wl),
-                            },
-                        );
-                    }
-                    RayleighMode::AnalyticOnly => unreachable!(),
-                }
-            }
+            let source = resolve_band_source(
+                sensor,
+                prefix,
+                band,
+                atmosphere,
+                mode,
+                &search_dirs,
+                wavelengths_um,
+            )?;
+            set.insert(band.clone(), source);
         }
 
         Ok(set)
     }
+}
+
+/// Resolve the Rayleigh source for one band, falling back to analytic scattering when allowed.
+fn resolve_band_source(
+    sensor: SensorKind,
+    prefix: &str,
+    band: &BandKey,
+    atmosphere: &str,
+    mode: RayleighMode,
+    search_dirs: &[PathBuf],
+    wavelengths_um: &[(BandKey, f64)],
+) -> Result<RayleighSource> {
+    let code = band.as_str();
+    if mode == RayleighMode::AnalyticOnly {
+        let wl = wavelength_um_for(wavelengths_um, sensor, band)?;
+        return Ok(RayleighSource::Analytic {
+            optical_depth: analytic_rayleigh_optical_depth(wl),
+        });
+    }
+
+    let candidates = lut_candidates(prefix, code, atmosphere);
+    if let Some(path) = find_lut_file(search_dirs, &candidates) {
+        let lut = RayleighLut::from_file(&path)?;
+        return Ok(RayleighSource::Lut(Arc::new(lut)));
+    }
+
+    match mode {
+        RayleighMode::LutRequired => Err(missing_lut_error(
+            sensor,
+            prefix,
+            code,
+            atmosphere,
+            search_dirs,
+            &candidates,
+        )),
+        RayleighMode::LutOrAnalytic => {
+            let wl = wavelength_um_for(wavelengths_um, sensor, band)?;
+            tracing::warn!(
+                "Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}') not found; \
+                 falling back to analytic single-scattering approximation (lambda={wl:.4} um)"
+            );
+            Ok(RayleighSource::Analytic {
+                optical_depth: analytic_rayleigh_optical_depth(wl),
+            })
+        }
+        RayleighMode::AnalyticOnly => unreachable!(),
+    }
+}
+
+fn lut_candidates(prefix: &str, code: &str, atmosphere: &str) -> [String; 4] {
+    let code_lower = code.to_ascii_lowercase();
+    [
+        format!("{prefix}_{code}_{atmosphere}.rlut"),
+        format!("{prefix}_{code_lower}_{atmosphere}.rlut"),
+        format!("{prefix}_{code}.rlut"),
+        format!("{code}.rlut"),
+    ]
+}
+
+fn find_lut_file(search_dirs: &[PathBuf], candidates: &[String]) -> Option<PathBuf> {
+    for dir in search_dirs {
+        for fname in candidates {
+            let p = dir.join(fname);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn wavelength_um_for(
+    wavelengths_um: &[(BandKey, f64)],
+    sensor: SensorKind,
+    band: &BandKey,
+) -> Result<f64> {
+    wavelengths_um
+        .iter()
+        .find(|(b, _)| b == band)
+        .map(|(_, wl)| *wl)
+        .ok_or_else(|| {
+            ComposatError::Modifier(format!(
+                "missing central wavelength metadata for {sensor} band '{band}' required for analytic Rayleigh fallback"
+            ))
+        })
+}
+
+fn missing_lut_error(
+    sensor: SensorKind,
+    prefix: &str,
+    code: &str,
+    atmosphere: &str,
+    search_dirs: &[PathBuf],
+    candidates: &[String],
+) -> ComposatError {
+    let searched = if search_dirs.is_empty() {
+        "(none)".to_string()
+    } else {
+        search_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let hint_dir = search_dirs
+        .first()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "./luts".to_string());
+    ComposatError::Modifier(format!(
+        "missing Rayleigh LUT for {sensor} band {code} (atmosphere='{atmosphere}'); \
+         searched [{searched}] for {:?}. Generate it with: \
+         `python scripts/pyspectral_h5_to_rlut.py --sensor {prefix} --atmosphere {atmosphere} --out-dir {hint_dir}` \
+         or select RayleighMode::LutOrAnalytic / AnalyticOnly (`lut_or_analytic` / `analytic_only`) to use the single-scattering approximation.",
+        candidates
+    ))
 }
