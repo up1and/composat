@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use composat::store::DEFAULT_LRU_BUDGET_BYTES;
 use composat::{
-    ahi_segments_for_bbox as core_ahi_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
+    segments_for_bbox as core_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
     BandStoreMode, BigTiffMode, CalibMode, Compression, PixelFormat, RayleighMode, RecipeRegistry,
     RenderOptions, RenderReport as CoreRenderReport, ResampleMethod, Scene as CoreScene,
     SensorKind, StoreStats as CoreStoreStats, TiffLayout,
@@ -154,21 +154,22 @@ enum PathOrPaths {
     Many(Vec<PathBuf>),
 }
 
-/// Return the 1-based Himawari AHI full-disk segment numbers covering `bbox` (`[lon_min, lat_min, lon_max, lat_max]`).
+/// Return 1-based full-disk segment/chunk numbers for `sensor` covering `bbox` (`[lon_min, lat_min, lon_max, lat_max]`).
 #[pyfunction]
-fn ahi_segments_for_bbox(bbox: [f64; 4]) -> PyResult<Vec<u32>> {
+fn segments_for_bbox(sensor: &str, bbox: [f64; 4]) -> PyResult<Vec<u32>> {
+    let sensor_kind = SensorKind::from_str(sensor).map_err(PyValueError::new_err)?;
     // Convert u8 -> u32 so PyO3 returns list[int] instead of bytes.
-    core_ahi_segments_for_bbox(bbox)
+    core_segments_for_bbox(sensor_kind, bbox)
         .map(|segs| segs.into_iter().map(u32::from).collect())
         .map_err(to_py_err)
 }
 
 /// Return deduplicated native band keys required by one or more composite names, band codes, or spectral aliases.
 #[pyfunction]
-#[pyo3(signature = (composites, *, sensor = "ahi", recipes = None))]
+#[pyo3(signature = (sensor, composites, *, recipes = None))]
 fn required_bands(
-    composites: StringOrList,
     sensor: &str,
+    composites: StringOrList,
     recipes: Option<PathBuf>,
 ) -> PyResult<Vec<String>> {
     let sensor_kind = SensorKind::from_str(sensor).map_err(PyValueError::new_err)?;
@@ -648,7 +649,7 @@ impl Scene {
 #[pymodule]
 fn _composat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ComposatError", m.py().get_type::<ComposatError>())?;
-    m.add_function(wrap_pyfunction!(ahi_segments_for_bbox, m)?)?;
+    m.add_function(wrap_pyfunction!(segments_for_bbox, m)?)?;
     m.add_function(wrap_pyfunction!(required_bands, m)?)?;
     m.add_class::<AreaDefinition>()?;
     m.add_class::<StoreStats>()?;

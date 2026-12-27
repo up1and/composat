@@ -7,12 +7,15 @@ PathLike = str | os.PathLike[str]
 
 class ComposatError(RuntimeError): ...
 
-def ahi_segments_for_bbox(bbox: Sequence[float]) -> list[int]: ...
+def segments_for_bbox(
+    sensor: str,
+    bbox: Sequence[float],
+) -> list[int]: ...
 
 def required_bands(
+    sensor: str,
     composites: str | Sequence[str],
     *,
-    sensor: str = "ahi",
     recipes: PathLike | None = None,
 ) -> list[str]: ...
 

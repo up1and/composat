@@ -14,7 +14,8 @@ use composat::reader::hsd::{
 };
 use composat::store::BandStore;
 use composat::{
-    ahi_segments_for_bbox, BandKey, BandStoreMode, CalibMode, ComposatError, SatelliteDataset,
+    segments_for_bbox, BandKey, BandStoreMode, CalibMode, ComposatError, SatelliteDataset,
+    SensorKind,
 };
 use tempfile::TempDir;
 
@@ -739,26 +740,71 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
 }
 
 #[test]
-fn test_ahi_segments_for_bbox() {
-    assert_eq!(ahi_segments_for_bbox([75.0, 0.0, 160.0, 55.0]).unwrap(), vec![1, 2, 3, 4, 5]);
+fn test_segments_for_bbox() {
     assert_eq!(
-        ahi_segments_for_bbox([75.0, -55.0, 160.0, 0.0]).unwrap(),
+        segments_for_bbox(SensorKind::Ahi, [75.0, 0.0, 160.0, 55.0]).unwrap(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        segments_for_bbox(SensorKind::Ahi, [75.0, -55.0, 160.0, 0.0]).unwrap(),
         vec![6, 7, 8, 9, 10]
     );
-    assert_eq!(ahi_segments_for_bbox([139.0, 35.0, 140.5, 36.5]).unwrap(), vec![2]);
-    assert_eq!(ahi_segments_for_bbox([120.0, -1.0, 140.0, 1.0]).unwrap(), vec![5, 6]);
-    assert_eq!(ahi_segments_for_bbox([50.0, 0.0, 140.0, 85.0]).unwrap(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        segments_for_bbox(SensorKind::Ahi, [139.0, 35.0, 140.5, 36.5]).unwrap(),
+        vec![2]
+    );
+    assert_eq!(
+        segments_for_bbox(SensorKind::Ahi, [120.0, -1.0, 140.0, 1.0]).unwrap(),
+        vec![5, 6]
+    );
+    assert_eq!(
+        segments_for_bbox(SensorKind::Ahi, [50.0, 0.0, 140.0, 85.0]).unwrap(),
+        vec![1, 2, 3, 4, 5]
+    );
 
-    let antimeridian = ahi_segments_for_bbox([160.0, -10.0, 200.0, 10.0]).unwrap();
+    let antimeridian = segments_for_bbox(SensorKind::Ahi, [160.0, -10.0, 200.0, 10.0]).unwrap();
     assert!(!antimeridian.is_empty());
     assert!(antimeridian.contains(&5) && antimeridian.contains(&6));
 
-    assert!(ahi_segments_for_bbox([0.0, 35.0, 30.0, 60.0]).unwrap().is_empty());
+    assert!(segments_for_bbox(SensorKind::Ahi, [0.0, 35.0, 30.0, 60.0])
+        .unwrap()
+        .is_empty());
 
-    assert!(ahi_segments_for_bbox([f64::NAN, 0.0, 10.0, 10.0]).is_err());
-    assert!(ahi_segments_for_bbox([10.0, 0.0, 10.0, 10.0]).is_err());
-    assert!(ahi_segments_for_bbox([0.0, 20.0, 10.0, 10.0]).is_err());
-    assert!(ahi_segments_for_bbox([0.0, -95.0, 10.0, 10.0]).is_err());
-    assert!(ahi_segments_for_bbox([-190.0, 0.0, 10.0, 10.0]).is_err());
-    assert!(ahi_segments_for_bbox([-100.0, 0.0, 300.0, 10.0]).is_err());
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [f64::NAN, 0.0, 10.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [10.0, 0.0, 10.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [0.0, 20.0, 10.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [0.0, -95.0, 10.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [-190.0, 0.0, 10.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [-100.0, 0.0, 300.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Abi, [75.0, 0.0, 160.0, 55.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Fci, [-20.0, -20.0, 20.0, 20.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Agri, [75.0, 0.0, 160.0, 55.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
 }

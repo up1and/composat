@@ -123,23 +123,32 @@ def _write_synth_ir_bz2(
 
 
 class ComposatBindingTest(unittest.TestCase):
-    def test_ahi_segments_for_bbox(self) -> None:
-        self.assertEqual(composat.ahi_segments_for_bbox([75.0, 0.0, 160.0, 55.0]), [1, 2, 3, 4, 5])
+    def test_segments_for_bbox(self) -> None:
+        self.assertEqual(
+            composat.segments_for_bbox("ahi", [75.0, 0.0, 160.0, 55.0]),
+            [1, 2, 3, 4, 5],
+        )
         with self.assertRaises(composat.ComposatError):
-            composat.ahi_segments_for_bbox([160.0, 0.0, 75.0, 55.0])
+            composat.segments_for_bbox("ahi", [160.0, 0.0, 75.0, 55.0])
+        with self.assertRaises(composat.ComposatError):
+            composat.segments_for_bbox("fci", [-20.0, -20.0, 20.0, 20.0])
+        with self.assertRaises(composat.ComposatError):
+            composat.segments_for_bbox("abi", [75.0, 0.0, 160.0, 55.0])
+        with self.assertRaises(ValueError):
+            composat.segments_for_bbox("unknown", [75.0, 0.0, 160.0, 55.0])
 
     def test_required_bands(self) -> None:
-        single = composat.required_bands("dust", sensor="ahi")
+        single = composat.required_bands("ahi", "dust")
         self.assertIn("B13", single)
         self.assertIn("B15", single)
 
-        multi = composat.required_bands(["dust", "dust", "B13"], sensor="ahi")
+        multi = composat.required_bands("ahi", ["dust", "dust", "B13"])
         self.assertEqual(len(multi), len(set(multi)))
         self.assertEqual(multi, single)
 
-        abi = composat.required_bands("dust", sensor="abi")
+        abi = composat.required_bands("abi", "dust")
         self.assertIn("C13", abi)
-        fci = composat.required_bands("dust", sensor="fci")
+        fci = composat.required_bands("fci", "dust")
         self.assertIn("ir_105", fci)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,11 +160,11 @@ class ComposatBindingTest(unittest.TestCase):
                 'blue = { expr = "ir_105 - ir_123", min = -4.0, max = 4.0 }\n',
                 encoding="utf-8",
             )
-            custom = composat.required_bands("custom_ir", sensor="ahi", recipes=recipe_path)
+            custom = composat.required_bands("ahi", "custom_ir", recipes=recipe_path)
             self.assertEqual(custom, ["B13", "B15"])
 
         with self.assertRaises(ValueError):
-            composat.required_bands("dust", sensor="unknown")
+            composat.required_bands("unknown", "dust")
 
     def test_area_definition(self) -> None:
         area = composat.AreaDefinition.from_lonlat_bbox("test", "EPSG:4326", [100.0, 10.0, 140.0, 40.0], 40, 30)

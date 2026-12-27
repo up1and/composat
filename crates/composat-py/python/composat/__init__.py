@@ -4,7 +4,7 @@ from ._composat import (
     RenderReport,
     Scene,
     StoreStats,
-    ahi_segments_for_bbox,
+    segments_for_bbox,
     required_bands,
 )
 
@@ -14,6 +14,6 @@ __all__ = [
     "RenderReport",
     "Scene",
     "StoreStats",
-    "ahi_segments_for_bbox",
+    "segments_for_bbox",
     "required_bands",
 ]

@@ -6,7 +6,7 @@ pub mod hsd;
 use std::sync::Arc;
 
 use crate::band::{BandKey, BandMeta, CalibMode, CalibrationLut, CalibrationTarget, SensorKind};
-use crate::error::Result;
+use crate::error::{ComposatError, Result};
 use crate::geo::SatellitePosition;
 use crate::store::BandStoreContext;
 
@@ -89,4 +89,43 @@ pub trait SatelliteDataset: Send + Sync {
         band: &BandKey,
         store_ctx: &BandStoreContext,
     ) -> Result<Arc<dyn BandSource>>;
+}
+
+fn validate_geographic_bbox(bbox_deg: [f64; 4]) -> Result<()> {
+    let [lon_min, lat_min, lon_max, lat_max] = bbox_deg;
+    if !bbox_deg.iter().all(|v| v.is_finite()) {
+        return Err(ComposatError::InvalidArea(format!(
+            "geographic bbox must be finite, got {bbox_deg:?}"
+        )));
+    }
+    if lat_min < -90.0 || lat_max > 90.0 || lat_max <= lat_min {
+        return Err(ComposatError::InvalidArea(format!(
+            "invalid geographic bbox latitudes [{lat_min}, {lat_max}] (expected -90 <= lat_min < lat_max <= 90)"
+        )));
+    }
+    if lon_min < -180.0 || lon_max > 360.0 || lon_max <= lon_min || (lon_max - lon_min) > 360.0 {
+        return Err(ComposatError::InvalidArea(format!(
+            "invalid geographic bbox longitudes [{lon_min}, {lon_max}] (expected -180 <= lon_min < lon_max <= 360 and span <= 360)"
+        )));
+    }
+    Ok(())
+}
+
+/// Compute 1-based full-disk segment/chunk numbers for `sensor` overlapping
+/// a geographic bounding box `[lon_min, lat_min, lon_max, lat_max]` (WGS84 degrees).
+///
+/// Points outside the Earth disk are skipped; an empty `Vec` is returned if no sampled
+/// point lies on the disk. Currently supports [`SensorKind::Ahi`] (`1..=10`).
+pub fn segments_for_bbox(sensor: SensorKind, bbox_deg: [f64; 4]) -> Result<Vec<u8>> {
+    validate_geographic_bbox(bbox_deg)?;
+    match sensor {
+        SensorKind::Ahi => hsd::discovery::ahi_segments_for_bbox(bbox_deg),
+        SensorKind::Abi => Err(ComposatError::InvalidArea(
+            "segments_for_bbox is not applicable to ABI (each band is a single full-disk file)"
+                .to_string(),
+        )),
+        SensorKind::Fci | SensorKind::Agri => Err(ComposatError::InvalidArea(format!(
+            "segments_for_bbox is not yet implemented for sensor {sensor} (currently supported: AHI)"
+        ))),
+    }
 }

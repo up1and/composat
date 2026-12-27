@@ -436,23 +436,8 @@ pub fn is_hsd_file(path: &Path) -> bool {
 /// Uses the nominal 2 km full-disk grid (5500 rows, 550 rows per segment). Points
 /// outside the Earth disk are skipped; an empty `Vec` is returned if no sampled point
 /// lies on the disk.
-pub fn ahi_segments_for_bbox(bbox_deg: [f64; 4]) -> Result<Vec<u8>> {
+pub(crate) fn ahi_segments_for_bbox(bbox_deg: [f64; 4]) -> Result<Vec<u8>> {
     let [lon_min, lat_min, lon_max, lat_max] = bbox_deg;
-    if !bbox_deg.iter().all(|v| v.is_finite()) {
-        return Err(ComposatError::InvalidArea(format!(
-            "geographic bbox must be finite, got {bbox_deg:?}"
-        )));
-    }
-    if lat_min < -90.0 || lat_max > 90.0 || lat_max <= lat_min {
-        return Err(ComposatError::InvalidArea(format!(
-            "invalid geographic bbox latitudes [{lat_min}, {lat_max}] (expected -90 <= lat_min < lat_max <= 90)"
-        )));
-    }
-    if lon_min < -180.0 || lon_max > 360.0 || lon_max <= lon_min || (lon_max - lon_min) > 360.0 {
-        return Err(ComposatError::InvalidArea(format!(
-            "invalid geographic bbox longitudes [{lon_min}, {lon_max}] (expected -180 <= lon_min < lon_max <= 360 and span <= 360)"
-        )));
-    }
 
     const ROWS: usize = 5500;
     const SEG_ROWS: usize = 550;

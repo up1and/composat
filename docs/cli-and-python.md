@@ -40,7 +40,7 @@ Key flags: `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method 
 
 ## Rust Library (`composat`)
 
-The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `BandStoreMode`, `StoreStats`, `PixelFormat`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
+The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `PixelFormat`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
 
 ```rust
 use composat::{AreaDefinition, RayleighMode, RenderOptions, Scene};
@@ -77,8 +77,8 @@ Install with `pip install .` or `maturin develop --release` (Python >= 3.9). Hea
 
 ### Top-Level Functions
 
-- `composat.required_bands(composites, *, sensor="ahi", recipes=None) -> list[str]` — Return native band codes needed for the given composite(s).
-- `composat.ahi_segments_for_bbox(bbox) -> list[int]` — Return 1-based Himawari HSD segment numbers (`1..=10`) intersecting `[lon_min, lat_min, lon_max, lat_max]`.
+- `composat.required_bands(sensor, composites, *, recipes=None) -> list[str]` — Return native band codes needed for the given composite(s).
+- `composat.segments_for_bbox(sensor, bbox) -> list[int]` — Return 1-based full-disk segment/chunk numbers intersecting `[lon_min, lat_min, lon_max, lat_max]` for the given sensor (currently supports `ahi`: `1..=10`).
 
 ### `AreaDefinition`
 
