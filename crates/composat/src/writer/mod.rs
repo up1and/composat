@@ -140,6 +140,7 @@ pub struct GeoTiffWriter {
     width: usize,
     height: usize,
     layout: TiffLayout,
+    bytes_per_pixel: usize,
 }
 
 impl GeoTiffWriter {
@@ -165,6 +166,7 @@ impl GeoTiffWriter {
             width: area.width(),
             height: area.height(),
             layout: options.layout,
+            bytes_per_pixel: options.format.bytes_per_pixel(),
         })
     }
 
@@ -181,42 +183,17 @@ impl GeoTiffWriter {
 
 impl ImageWriter for GeoTiffWriter {
     fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()> {
-        let block_index = match self.layout {
-            TiffLayout::Tiled {
-                tile_width,
-                tile_height,
-            } => {
-                let tiles_x = self.width.div_ceil(tile_width);
-                let tiles_y = self.height.div_ceil(tile_height);
-                if tx >= tiles_x || ty >= tiles_y {
-                    return Err(ComposatError::Writer(format!(
-                        "tile index ({tx},{ty}) out of bounds ({tiles_x}x{tiles_y})"
-                    )));
-                }
-                ty * tiles_x + tx
-            }
-            TiffLayout::Stripped { rows_per_strip } => {
-                let strips = self.height.div_ceil(rows_per_strip);
-                if tx != 0 || ty >= strips {
-                    return Err(ComposatError::Writer(format!(
-                        "strip index ({tx},{ty}) invalid for {strips} strips"
-                    )));
-                }
-                if w != self.width {
-                    return Err(ComposatError::Writer(format!(
-                        "strip width {w} != image width {}",
-                        self.width
-                    )));
-                }
-                let expected_h = (self.height - ty * rows_per_strip).min(rows_per_strip);
-                if h != expected_h {
-                    return Err(ComposatError::Writer(format!(
-                        "strip {ty} height {h} != expected {expected_h}"
-                    )));
-                }
-                ty
-            }
-        };
+        let (_, _, block_index) = self.layout.validate_block(
+            "GeoTIFF",
+            self.width,
+            self.height,
+            self.bytes_per_pixel,
+            tx,
+            ty,
+            w,
+            h,
+            data.len(),
+        )?;
         self.encoder.write_block(block_index, data, w, h)
     }
 

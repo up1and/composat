@@ -451,28 +451,22 @@ impl ImageWriter for CogWriter {
         let tw = self.options.tile_width;
         let th = self.options.tile_height;
         let lvl0 = &self.levels[0];
-        if tx >= lvl0.tiles_x || ty >= lvl0.tiles_y {
-            return Err(ComposatError::Writer(format!(
-                "tile index ({tx},{ty}) out of bounds ({}x{})",
-                lvl0.tiles_x, lvl0.tiles_y
-            )));
-        }
-        let expected_w = (lvl0.width - tx * tw).min(tw);
-        let expected_h = (lvl0.height - ty * th).min(th);
-        if w != expected_w || h != expected_h {
-            return Err(ComposatError::Writer(format!(
-                "tile ({tx},{ty}) size {w}x{h} != expected {expected_w}x{expected_h}"
-            )));
-        }
         let bpp = self.options.format.bytes_per_pixel();
-        let expected_len = w * h * bpp;
-        if data.len() != expected_len {
-            return Err(ComposatError::Writer(format!(
-                "tile byte length {} != {w}x{h}x{bpp} ({expected_len})",
-                data.len()
-            )));
+        let (_, _, slot) = TiffLayout::Tiled {
+            tile_width: tw,
+            tile_height: th,
         }
-        let slot = ty * lvl0.tiles_x + tx;
+        .validate_block(
+            "COG",
+            lvl0.width,
+            lvl0.height,
+            bpp,
+            tx,
+            ty,
+            w,
+            h,
+            data.len(),
+        )?;
         if lvl0.spooled[slot].is_some() {
             return Err(ComposatError::Writer(format!(
                 "duplicate tile write at ({tx},{ty})"

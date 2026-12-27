@@ -61,32 +61,7 @@ impl WebpWriter {
             )));
         }
 
-        let total_blocks = match options.layout {
-            TiffLayout::Tiled {
-                tile_width,
-                tile_height,
-            } => {
-                if tile_width == 0 || tile_height == 0 {
-                    return Err(ComposatError::Writer(
-                        "WebP tile dimensions must be > 0".to_string(),
-                    ));
-                }
-                width
-                    .div_ceil(tile_width)
-                    .checked_mul(height.div_ceil(tile_height))
-                    .ok_or_else(|| {
-                        ComposatError::Writer("WebP tile count overflow".to_string())
-                    })?
-            }
-            TiffLayout::Stripped { rows_per_strip } => {
-                if rows_per_strip == 0 {
-                    return Err(ComposatError::Writer(
-                        "WebP rows_per_strip must be > 0".to_string(),
-                    ));
-                }
-                height.div_ceil(rows_per_strip)
-            }
-        };
+        let total_blocks = options.layout.block_count("WebP", width, height)?;
 
         let color_type = match options.format {
             PixelFormat::Rgba8 => ColorType::Rgba8,
@@ -147,53 +122,17 @@ impl WebpWriter {
 
 impl ImageWriter for WebpWriter {
     fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()> {
-        let (x0, y0, expected_w, expected_h, block_idx) = match self.layout {
-            TiffLayout::Tiled {
-                tile_width,
-                tile_height,
-            } => {
-                let tiles_x = self.width.div_ceil(tile_width);
-                let tiles_y = self.height.div_ceil(tile_height);
-                if tx >= tiles_x || ty >= tiles_y {
-                    return Err(ComposatError::Writer(format!(
-                        "WebP tile index ({tx},{ty}) out of bounds ({tiles_x}x{tiles_y})"
-                    )));
-                }
-                let x0 = tx * tile_width;
-                let y0 = ty * tile_height;
-                let expected_w = (self.width - x0).min(tile_width);
-                let expected_h = (self.height - y0).min(tile_height);
-                (x0, y0, expected_w, expected_h, ty * tiles_x + tx)
-            }
-            TiffLayout::Stripped { rows_per_strip } => {
-                let strips = self.height.div_ceil(rows_per_strip);
-                if tx != 0 || ty >= strips {
-                    return Err(ComposatError::Writer(format!(
-                        "WebP strip index ({tx},{ty}) invalid for {strips} strips"
-                    )));
-                }
-                let y0 = ty * rows_per_strip;
-                let expected_h = (self.height - y0).min(rows_per_strip);
-                (0, y0, self.width, expected_h, ty)
-            }
-        };
-
-        if w != expected_w || h != expected_h {
-            return Err(ComposatError::Writer(format!(
-                "WebP block ({tx},{ty}) dimensions {w}x{h} != expected {expected_w}x{expected_h}"
-            )));
-        }
-
-        let expected_len = w
-            .checked_mul(h)
-            .and_then(|px| px.checked_mul(self.bytes_per_pixel))
-            .ok_or_else(|| ComposatError::Writer("WebP block byte size overflow".to_string()))?;
-        if data.len() != expected_len {
-            return Err(ComposatError::Writer(format!(
-                "WebP block ({tx},{ty}) byte length {} != expected {expected_len}",
-                data.len()
-            )));
-        }
+        let (x0, y0, block_idx) = self.layout.validate_block(
+            "WebP",
+            self.width,
+            self.height,
+            self.bytes_per_pixel,
+            tx,
+            ty,
+            w,
+            h,
+            data.len(),
+        )?;
 
         if self.written_blocks[block_idx] {
             return Err(ComposatError::Writer(format!(
@@ -205,7 +144,7 @@ impl ImageWriter for WebpWriter {
         let row_stride = self.width * bpp;
         if x0 == 0 && w == self.width {
             let dst_start = y0 * row_stride;
-            self.pixels[dst_start..dst_start + expected_len].copy_from_slice(data);
+            self.pixels[dst_start..dst_start + data.len()].copy_from_slice(data);
         } else {
             let src_stride = w * bpp;
             for r in 0..h {

@@ -128,6 +128,102 @@ impl TiffLayout {
     pub const fn is_stripped(self) -> bool {
         matches!(self, Self::Stripped { .. })
     }
+
+    pub(crate) fn block_count(self, label: &str, width: usize, height: usize) -> Result<usize> {
+        match self {
+            Self::Tiled {
+                tile_width,
+                tile_height,
+            } => {
+                if tile_width == 0 || tile_height == 0 {
+                    return Err(ComposatError::Writer(format!(
+                        "{label} tile dimensions must be > 0"
+                    )));
+                }
+                width
+                    .div_ceil(tile_width)
+                    .checked_mul(height.div_ceil(tile_height))
+                    .ok_or_else(|| {
+                        ComposatError::Writer(format!("{label} tile count overflow"))
+                    })
+            }
+            Self::Stripped { rows_per_strip } => {
+                if rows_per_strip == 0 {
+                    return Err(ComposatError::Writer(format!(
+                        "{label} rows_per_strip must be > 0"
+                    )));
+                }
+                Ok(height.div_ceil(rows_per_strip))
+            }
+        }
+    }
+
+    /// Validate tile/strip index, expected dimensions, and byte length.
+    /// Returns `(x0, y0, block_index)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_block(
+        self,
+        label: &str,
+        width: usize,
+        height: usize,
+        bytes_per_pixel: usize,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        data_len: usize,
+    ) -> Result<(usize, usize, usize)> {
+        let (x0, y0, expected_w, expected_h, block_idx) = match self {
+            Self::Tiled {
+                tile_width,
+                tile_height,
+            } => {
+                let tiles_x = width.div_ceil(tile_width);
+                let tiles_y = height.div_ceil(tile_height);
+                if tx >= tiles_x || ty >= tiles_y {
+                    return Err(ComposatError::Writer(format!(
+                        "{label} tile index ({tx},{ty}) out of bounds ({tiles_x}x{tiles_y})"
+                    )));
+                }
+                let x0 = tx * tile_width;
+                let y0 = ty * tile_height;
+                let expected_w = (width - x0).min(tile_width);
+                let expected_h = (height - y0).min(tile_height);
+                (x0, y0, expected_w, expected_h, ty * tiles_x + tx)
+            }
+            Self::Stripped { rows_per_strip } => {
+                let strips = height.div_ceil(rows_per_strip);
+                if tx != 0 || ty >= strips {
+                    return Err(ComposatError::Writer(format!(
+                        "{label} strip index ({tx},{ty}) invalid for {strips} strips"
+                    )));
+                }
+                let y0 = ty * rows_per_strip;
+                let expected_h = (height - y0).min(rows_per_strip);
+                (0, y0, width, expected_h, ty)
+            }
+        };
+
+        if w != expected_w || h != expected_h {
+            return Err(ComposatError::Writer(format!(
+                "{label} block ({tx},{ty}) dimensions {w}x{h} != expected {expected_w}x{expected_h}"
+            )));
+        }
+
+        let expected_len = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(bytes_per_pixel))
+            .ok_or_else(|| {
+                ComposatError::Writer(format!("{label} block byte size overflow"))
+            })?;
+        if data_len != expected_len {
+            return Err(ComposatError::Writer(format!(
+                "{label} block ({tx},{ty}) byte length {data_len} != expected {expected_len}"
+            )));
+        }
+
+        Ok((x0, y0, block_idx))
+    }
 }
 
 impl Default for TiffLayout {

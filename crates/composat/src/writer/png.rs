@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::enhancer::PixelFormat;
 use crate::error::{ComposatError, Result};
 use crate::writer::atomic::{AtomicFile, SharedAtomicWriter};
-use crate::writer::ImageWriter;
+use crate::writer::{ImageWriter, TiffLayout};
 
 /// Default strip height used when `Scene` converts a tiled layout to stripped for PNG streaming.
 pub const DEFAULT_PNG_STRIP_ROWS: usize = 128;
@@ -132,34 +132,20 @@ impl PngWriter {
 
 impl ImageWriter for PngWriter {
     fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()> {
-        if tx != 0 || ty >= self.expected_strips {
-            return Err(ComposatError::Writer(format!(
-                "PNG strip index ({tx},{ty}) invalid for {} strips",
-                self.expected_strips
-            )));
+        TiffLayout::Stripped {
+            rows_per_strip: self.rows_per_strip,
         }
-        if w != self.width {
-            return Err(ComposatError::Writer(format!(
-                "PNG strip width {w} != image width {}",
-                self.width
-            )));
-        }
-        let expected_h = (self.height - ty * self.rows_per_strip).min(self.rows_per_strip);
-        if h != expected_h {
-            return Err(ComposatError::Writer(format!(
-                "PNG strip {ty} height {h} != expected {expected_h}"
-            )));
-        }
-        let expected_len = w
-            .checked_mul(h)
-            .and_then(|px| px.checked_mul(self.bytes_per_pixel))
-            .ok_or_else(|| ComposatError::Writer("PNG strip byte size overflow".to_string()))?;
-        if data.len() != expected_len {
-            return Err(ComposatError::Writer(format!(
-                "PNG strip {ty} byte length {} != expected {expected_len}",
-                data.len()
-            )));
-        }
+        .validate_block(
+            "PNG",
+            self.width,
+            self.height,
+            self.bytes_per_pixel,
+            tx,
+            ty,
+            w,
+            h,
+            data.len(),
+        )?;
         if ty < self.next_ty || self.pending.contains_key(&ty) {
             return Err(ComposatError::Writer(format!(
                 "duplicate PNG strip index {ty}"
