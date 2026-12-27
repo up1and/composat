@@ -329,6 +329,29 @@ class ComposatBindingTest(unittest.TestCase):
             with self.assertRaises(composat.ComposatError):
                 scene.render("B13", root / "bad_cog.png", target_area=area, format="rgba8", cog=True)
 
+            # WebP output inferred from extension and explicit override.
+            webp_out = root / "b13.webp"
+            wr = scene.render("B13", webp_out, target_area=area, format="rgba8")
+            webp_bytes = webp_out.read_bytes()
+            self.assertTrue(webp_bytes.startswith(b"RIFF") and webp_bytes[8:12] == b"WEBP")
+            self.assertEqual(wr.output_format, "webp")
+            self.assertEqual(wr.to_dict()["output_format"], "webp")
+            self.assertFalse(wr.is_bigtiff)
+            self.assertEqual(wr.overview_count, 0)
+
+            webp_explicit = root / "b13_webp.out"
+            wr2 = scene.render("B13", webp_explicit, target_area=area, output_format="webp", format="rgb8")
+            webp_explicit_bytes = webp_explicit.read_bytes()
+            self.assertTrue(webp_explicit_bytes.startswith(b"RIFF") and webp_explicit_bytes[8:12] == b"WEBP")
+            self.assertEqual(wr2.output_format, "webp")
+
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_gray.webp", target_area=area, format="gray8")
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_f32.webp", target_area=area, format="float32")
+            with self.assertRaises(composat.ComposatError):
+                scene.render("B13", root / "bad_cog.webp", target_area=area, format="rgba8", cog=True)
+
 
 if __name__ == "__main__":
     unittest.main()

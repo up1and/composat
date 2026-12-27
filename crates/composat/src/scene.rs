@@ -20,8 +20,8 @@ use crate::scheduler::{resolve_thread_count, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
-    OutputFormat, PngOptions, PngWriter, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
-    DEFAULT_PNG_STRIP_ROWS,
+    OutputFormat, PngOptions, PngWriter, TiffLayout, WebpOptions, WebpWriter,
+    BIGTIFF_AUTO_THRESHOLD_BYTES, DEFAULT_PNG_STRIP_ROWS, MAX_WEBP_DIMENSION,
 };
 
 /// Rendering options for `Scene::render` and `Scene::validate`.
@@ -415,6 +415,20 @@ impl Scene {
                     },
                 }
             }
+            OutputFormat::Webp => {
+                if options.cog {
+                    return Err(ComposatError::Writer(
+                        "COG output is only supported for GeoTIFF".to_string(),
+                    ));
+                }
+                if matches!(options.format, PixelFormat::Gray8 { .. } | PixelFormat::Float32) {
+                    return Err(ComposatError::Writer(
+                        "WebP output only supports rgba8 and rgb8 pixel formats (gray8 and float32 are not supported)"
+                            .to_string(),
+                    ));
+                }
+                options.layout
+            }
         };
 
         let mut recipe = self
@@ -461,6 +475,16 @@ impl Scene {
                 target_area.height(),
                 i32::MAX,
                 i32::MAX
+            )));
+        }
+        if output_format == OutputFormat::Webp
+            && (target_area.width() > MAX_WEBP_DIMENSION
+                || target_area.height() > MAX_WEBP_DIMENSION)
+        {
+            return Err(ComposatError::Writer(format!(
+                "WebP dimensions {}x{} exceed WebP maximum size {MAX_WEBP_DIMENSION}x{MAX_WEBP_DIMENSION}; use --resolution or --bbox/--size (target_area) to downscale",
+                target_area.width(),
+                target_area.height(),
             )));
         }
 
@@ -618,6 +642,22 @@ impl Scene {
                     PngOptions {
                         format: options.format,
                         rows_per_strip,
+                    },
+                )?;
+                (
+                    Box::new(w),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    0,
+                )
+            }
+            OutputFormat::Webp => {
+                let w = WebpWriter::create(
+                    out_path,
+                    prepared.target_area.width(),
+                    prepared.target_area.height(),
+                    WebpOptions {
+                        layout: prepared.effective_layout,
+                        format: options.format,
                     },
                 )?;
                 (

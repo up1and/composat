@@ -4,6 +4,7 @@ pub mod geokeys;
 pub mod geotiff_encoder;
 pub mod png;
 pub(crate) mod tiff_ifd;
+pub mod webp;
 
 use std::fmt;
 use std::path::Path;
@@ -23,6 +24,7 @@ pub use crate::writer::geotiff_encoder::{
     BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
 pub use crate::writer::png::{PngOptions, PngWriter, DEFAULT_PNG_STRIP_ROWS};
+pub use crate::writer::webp::{WebpOptions, WebpWriter, MAX_WEBP_DIMENSION};
 
 /// Output container format for rendered composites.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -30,6 +32,7 @@ pub enum OutputFormat {
     #[default]
     GeoTiff,
     Png,
+    Webp,
 }
 
 impl OutputFormat {
@@ -38,6 +41,7 @@ impl OutputFormat {
         match self {
             Self::GeoTiff => "geotiff",
             Self::Png => "png",
+            Self::Webp => "webp",
         }
     }
 
@@ -46,6 +50,7 @@ impl OutputFormat {
         match self {
             Self::GeoTiff => "tif",
             Self::Png => "png",
+            Self::Webp => "webp",
         }
     }
 
@@ -58,8 +63,9 @@ impl OutputFormat {
         match ext.as_deref() {
             Some("tif" | "tiff") => Ok(Self::GeoTiff),
             Some("png") => Ok(Self::Png),
+            Some("webp") => Ok(Self::Webp),
             _ => Err(ComposatError::Writer(format!(
-                "cannot infer output format from path '{}' (expected .tif, .tiff, or .png, or specify output_format explicitly)",
+                "cannot infer output format from path '{}' (expected .tif, .tiff, .png, or .webp, or specify output_format explicitly)",
                 path.display()
             ))),
         }
@@ -79,8 +85,9 @@ impl FromStr for OutputFormat {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "geotiff" | "tif" | "tiff" => Ok(Self::GeoTiff),
             "png" => Ok(Self::Png),
+            "webp" => Ok(Self::Webp),
             other => Err(format!(
-                "unsupported output format '{other}' (expected geotiff, tif, tiff, or png)"
+                "unsupported output format '{other}' (expected geotiff, tif, tiff, png, or webp)"
             )),
         }
     }

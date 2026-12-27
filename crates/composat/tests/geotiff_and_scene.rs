@@ -2191,15 +2191,20 @@ fn test_core_enum_from_str() {
     assert_eq!(OutputFormat::from_str(" TIF ").unwrap(), OutputFormat::GeoTiff);
     assert_eq!(OutputFormat::from_str("tiff").unwrap(), OutputFormat::GeoTiff);
     assert_eq!(OutputFormat::from_str(" PNG ").unwrap(), OutputFormat::Png);
-    assert!(OutputFormat::from_str("webp").is_err());
+    assert_eq!(OutputFormat::from_str(" WebP ").unwrap(), OutputFormat::Webp);
+    assert!(OutputFormat::from_str("bmp").is_err());
     assert_eq!(OutputFormat::GeoTiff.to_string(), "geotiff");
     assert_eq!(OutputFormat::Png.to_string(), "png");
+    assert_eq!(OutputFormat::Webp.to_string(), "webp");
     assert_eq!(OutputFormat::GeoTiff.extension(), "tif");
     assert_eq!(OutputFormat::Png.extension(), "png");
+    assert_eq!(OutputFormat::Webp.extension(), "webp");
     assert_eq!(OutputFormat::from_path(Path::new("out.tif")).unwrap(), OutputFormat::GeoTiff);
     assert_eq!(OutputFormat::from_path(Path::new("out.TIFF")).unwrap(), OutputFormat::GeoTiff);
     assert_eq!(OutputFormat::from_path(Path::new("out.png")).unwrap(), OutputFormat::Png);
     assert_eq!(OutputFormat::from_path(Path::new("out.PNG")).unwrap(), OutputFormat::Png);
+    assert_eq!(OutputFormat::from_path(Path::new("out.webp")).unwrap(), OutputFormat::Webp);
+    assert_eq!(OutputFormat::from_path(Path::new("out.WEBP")).unwrap(), OutputFormat::Webp);
     assert!(OutputFormat::from_path(Path::new("out.bmp")).is_err());
     assert!(OutputFormat::from_path(Path::new("out_no_ext")).is_err());
 }

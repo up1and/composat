@@ -25,7 +25,7 @@ pub struct RenderArgs {
     /// Output directory (names files `<out_dir>/<composite>.<ext>`).
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
-    /// Output container format (`geotiff` or `png`; defaults to inferring from `--output`, or `geotiff` with `--out-dir`).
+    /// Output container format (`geotiff`, `png`, or `webp`; defaults to inferring from `--output`, or `geotiff` with `--out-dir`).
     #[arg(long)]
     pub output_format: Option<OutputFormat>,
     #[command(flatten)]
