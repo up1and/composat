@@ -7,8 +7,7 @@ use composat::band::CalibrationTarget;
 use composat::geo::{
     compute_tile_angles, pixel_angles, solar_position_from_mjd, DEFAULT_ANGLE_COARSE_STEP,
 };
-use composat::reader::hsd::mjd_to_utc_string;
-use composat::reader::BandAccessPattern;
+use composat::reader::{mjd_to_utc_string, BandAccessPattern};
 use composat::resample::{BandResampler, ResampleScratch, TileRect};
 use composat::store::{BandStore, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{BandKey, BandStoreMode, CalibMode, ResampleMethod, SatelliteDataset, Scene};

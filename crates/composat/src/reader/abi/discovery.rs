@@ -4,16 +4,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hdf5_pure::Layout;
-
 use crate::band::{BandKey, BandMeta, ByteOrder, PhysicalQuantity, SensorKind};
-use crate::error::{Result, ComposatError};
+use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::source::AbiBandSource;
 use crate::reader::hdf5_util::{
-    attr_f64, attr_i64, attr_i64_pair, attr_str, h5_err, open_hdf5_streaming, parse_u16_datatype,
-    read_scalar_f64,
+    attr_f64, attr_i64, attr_i64_pair, attr_str, chunk_shape_2d, h5_err,
+    nominal_resolution_from_step_m, open_hdf5_streaming, parse_cf_geos_projection,
+    parse_u16_encoding, read_scalar_f64,
 };
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 use crate::store::BandStoreContext;
@@ -73,18 +72,6 @@ fn map_platform_name(raw: Option<&str>) -> String {
     }
 }
 
-fn nominal_resolution_from_step_m(step_m: f64) -> u32 {
-    if step_m < 750.0 {
-        500
-    } else if step_m < 1500.0 {
-        1000
-    } else if step_m < 3000.0 {
-        2000
-    } else {
-        ((step_m / 100.0).round().max(1.0) as u32) * 100
-    }
-}
-
 /// Discovered metadata for a single GOES-R ABI L1b band NetCDF-4 file.
 #[derive(Clone, Debug)]
 pub struct AbiBandFile {
@@ -117,32 +104,7 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     let obs_time_mjd = J2000_NOON_MJD + t_j2000_sec / 86_400.0;
 
     // Projection parameters from `goes_imager_projection`.
-    let proj_ds = file
-        .dataset("goes_imager_projection")
-        .map_err(|e| h5_err(path, e))?;
-    let proj_attrs = proj_ds.attrs().map_err(|e| h5_err(path, e))?;
-    let sub_lon_deg = attr_f64(&proj_attrs, "longitude_of_projection_origin")
-        .ok_or_else(|| h5_err(path, "missing longitude_of_projection_origin"))?;
-    let h_m = attr_f64(&proj_attrs, "perspective_point_height")
-        .ok_or_else(|| h5_err(path, "missing perspective_point_height"))?;
-    let a_m = attr_f64(&proj_attrs, "semi_major_axis")
-        .ok_or_else(|| h5_err(path, "missing semi_major_axis"))?;
-    let b_m = attr_f64(&proj_attrs, "semi_minor_axis")
-        .ok_or_else(|| h5_err(path, "missing semi_minor_axis"))?;
-    let sweep = match attr_str(&proj_attrs, "sweep_angle_axis")
-        .and_then(|s| s.trim().chars().next())
-    {
-        Some(c) => SweepAxis::from_char(c).ok_or_else(|| {
-            h5_err(
-                path,
-                format!("unsupported sweep_angle_axis '{c}' (expected 'x' or 'y')"),
-            )
-        })?,
-        None => SweepAxis::X,
-    };
-    let r_eq_km = a_m / 1000.0;
-    let r_pol_km = b_m / 1000.0;
-    let r_s_km = (h_m + a_m) / 1000.0;
+    let proj = parse_cf_geos_projection(&file, path, "goes_imager_projection", SweepAxis::X)?;
 
     // Raster shape, raw integer layout, chunk geometry, and calibration attributes from `Rad`.
     let rad_ds = file.dataset("Rad").map_err(|e| h5_err(path, e))?;
@@ -163,26 +125,9 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     }
 
     let rad_dt = rad_ds.datatype().map_err(|e| h5_err(path, e))?;
-    let (byte_order, dt_signed) = parse_u16_datatype(path, &rad_dt, "Rad")?;
-
-    let chunk_shape = match rad_ds.layout().map_err(|e| h5_err(path, e))? {
-        Layout::Chunked { chunk_shape, .. } if chunk_shape.len() == 2 => {
-            let ch = chunk_shape[0] as usize;
-            let cw = chunk_shape[1] as usize;
-            if ch > 0 && cw > 0 {
-                Some((ch, cw))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
+    let chunk_shape = chunk_shape_2d(&rad_ds, path)?;
     let rad_attrs = rad_ds.attrs().map_err(|e| h5_err(path, e))?;
-    let unsigned_attr = attr_str(&rad_attrs, "_Unsigned")
-        .map(|s| s.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let signed_raw = dt_signed && !unsigned_attr;
+    let (byte_order, signed_raw) = parse_u16_encoding(path, &rad_dt, &rad_attrs, "Rad")?;
 
     let scale_factor = attr_f64(&rad_attrs, "scale_factor").unwrap_or(1.0);
     let add_offset = attr_f64(&rad_attrs, "add_offset").unwrap_or(0.0);
@@ -255,15 +200,15 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     };
 
     let geos = GeosProjection::from_fixed_grid(
-        sub_lon_deg,
-        r_s_km,
-        r_eq_km,
-        r_pol_km,
+        proj.sub_lon_deg,
+        proj.r_s_km,
+        proj.r_eq_km,
+        proj.r_pol_km,
         x_first_rad,
         y_first_rad,
         dx_rad,
         dy_rad,
-        sweep,
+        proj.sweep,
     )?;
     let area = AreaDefinition::from_geos_grid(
         format!("abi_{}", band_key.as_str().to_ascii_lowercase()),
@@ -272,7 +217,7 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
         height,
         0,
     )?;
-    let nominal_resolution_m = nominal_resolution_from_step_m(dx_rad * h_m);
+    let nominal_resolution_m = nominal_resolution_from_step_m(dx_rad * proj.h_m);
 
     // Calibration datasets (VNIR: kappa0 / esun + d; IR: planck_fk1/fk2/bc1/bc2).
     let mut kappa0 = read_scalar_f64(&file, path, "kappa0")?;

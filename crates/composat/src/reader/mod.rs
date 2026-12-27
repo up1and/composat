@@ -2,13 +2,16 @@ pub mod abi;
 pub mod fci;
 pub(crate) mod hdf5_util;
 pub mod hsd;
+pub(crate) mod time;
+
+pub use time::mjd_to_utc_string;
 
 use std::sync::Arc;
 
 use crate::band::{BandKey, BandMeta, CalibMode, CalibrationLut, CalibrationTarget, SensorKind};
 use crate::error::{ComposatError, Result};
 use crate::geo::SatellitePosition;
-use crate::store::BandStoreContext;
+use crate::store::{BandStoreContext, BandStoreMode};
 
 /// A borrowed horizontal strip yielded by `RowStripStream::next_strip`.
 pub struct StripRef<'a> {
@@ -89,6 +92,47 @@ pub trait SatelliteDataset: Send + Sync {
         band: &BandKey,
         store_ctx: &BandStoreContext,
     ) -> Result<Arc<dyn BandSource>>;
+}
+
+/// Validate mode, rectangle bounds, and destination buffer length for random-access reads.
+/// Returns `Ok(false)` when the rectangle is empty (`w * h == 0`), or `Ok(true)` when ready to read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_read_rect(
+    mode: &BandStoreMode,
+    band: &BandKey,
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    dst_len: usize,
+) -> Result<bool> {
+    if matches!(mode, BandStoreMode::NativeStreaming) {
+        return Err(ComposatError::Store(
+            "random access read_rect_raw is disabled in NativeStreaming mode".to_string(),
+        ));
+    }
+    if x.checked_add(w).is_none_or(|end| end > width)
+        || y.checked_add(h).is_none_or(|end| end > height)
+    {
+        return Err(ComposatError::InvalidRect {
+            band: band.clone(),
+            x,
+            y,
+            w,
+            h,
+            width,
+            height,
+        });
+    }
+    let expected_len = w * h;
+    if dst_len != expected_len {
+        return Err(ComposatError::Store(format!(
+            "destination buffer length {dst_len} does not match {w}x{h} ({expected_len})"
+        )));
+    }
+    Ok(expected_len > 0)
 }
 
 fn validate_geographic_bbox(bbox_deg: [f64; 4]) -> Result<()> {

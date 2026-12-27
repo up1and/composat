@@ -7,8 +7,7 @@ use hdf5_pure::{AttrValue, DeflateLevel, FileBuilder};
 use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::geo::SweepAxis;
 use composat::reader::fci::FciDataset;
-use composat::reader::hsd::mjd_to_utc_string;
-use composat::reader::BandAccessPattern;
+use composat::reader::{mjd_to_utc_string, BandAccessPattern};
 use composat::store::{BandStore, BlockCacheKey, SharedBlockCache, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{
     AreaDefinition, BandKey, BandStoreMode, CalibMode, RayleighMode, RecipeRegistry, RenderOptions,

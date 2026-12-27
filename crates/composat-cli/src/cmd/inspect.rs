@@ -4,8 +4,9 @@ use clap::Args;
 use composat::reader::abi::is_abi_file;
 use composat::reader::fci::is_fci_file;
 use composat::reader::hsd::{
-    is_hsd_dir, mjd_to_utc_string, read_hsd_header_from_path, BandCalibrationHeader, HsdDataset,
+    is_hsd_dir, read_hsd_header_from_path, BandCalibrationHeader, HsdDataset,
 };
+use composat::reader::mjd_to_utc_string;
 use composat::{SatelliteDataset, Scene};
 
 use super::CliResult;

@@ -3,17 +3,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hdf5_pure::{Error as H5Error, File as H5File, FormatError as H5FormatError, Layout};
+use hdf5_pure::{Error as H5Error, File as H5File, FormatError as H5FormatError};
 
 use crate::band::{BandKey, BandMeta, ByteOrder, PhysicalQuantity, SensorKind};
-use crate::error::{Result, ComposatError};
+use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::fci::calibration::FciCalibParams;
 use crate::reader::fci::source::FciBandSource;
 use crate::reader::hdf5_util::{
-    attr_f64, attr_i64, attr_i64_pair, attr_str, h5_err, open_hdf5_streaming_with_meta_budget,
-    parse_u16_datatype, read_valid_scalar_f64,
+    attr_f64, attr_i64, attr_i64_pair, attr_str, chunk_shape_2d, h5_err,
+    nominal_resolution_from_step_m, open_hdf5_streaming, parse_cf_geos_projection,
+    parse_u16_encoding, read_valid_scalar_f64,
 };
+use crate::reader::time::parse_ymd_hms_to_mjd;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 use crate::store::BandStoreContext;
 
@@ -22,9 +24,6 @@ const FCI_EPOCH_MJD: f64 = 51_544.0;
 
 /// Astronomical unit in kilometers.
 const AU_KM: f64 = 149_597_870.7;
-
-/// Metadata cache budget per open FCI chunk handle in the shared file pool (2 MiB).
-const FCI_POOL_METADATA_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum number of simultaneously open FCI chunk NetCDF-4 file handles.
 const FCI_FILE_POOL_CAPACITY: usize = 16;
@@ -91,10 +90,7 @@ impl FciFilePool {
         }
 
         // Open outside the lock to avoid blocking concurrent threads on I/O.
-        let opened = Arc::new(open_hdf5_streaming_with_meta_budget(
-            path,
-            FCI_POOL_METADATA_CACHE_BYTES,
-        )?);
+        let opened = Arc::new(open_hdf5_streaming(path)?);
 
         let mut guard = self
             .entries
@@ -175,18 +171,6 @@ fn map_platform_name(raw: Option<&str>) -> String {
     }
 }
 
-fn nominal_resolution_from_step_m(step_m: f64) -> u32 {
-    if step_m < 750.0 {
-        500
-    } else if step_m < 1500.0 {
-        1000
-    } else if step_m < 3000.0 {
-        2000
-    } else {
-        ((step_m / 100.0).round().max(1.0) as u32) * 100
-    }
-}
-
 fn nominal_wavelength_um(ch_name: &str) -> Option<f64> {
     match ch_name {
         "vis_04" => Some(0.444),
@@ -207,37 +191,6 @@ fn nominal_wavelength_um(ch_name: &str) -> Option<f64> {
         "ir_133" => Some(13.300),
         _ => None,
     }
-}
-
-/// Convert civil date `YYYY-MM-DD` to Modified Julian Date (Howard Hinnant's algorithm).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
-fn parse_ymd_hms_to_mjd(s: &str) -> Option<f64> {
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() < 14 {
-        return None;
-    }
-    let year: i64 = digits[0..4].parse().ok()?;
-    let month: u32 = digits[4..6].parse().ok()?;
-    let day: u32 = digits[6..8].parse().ok()?;
-    let hour: f64 = digits[8..10].parse().ok()?;
-    let min: f64 = digits[10..12].parse().ok()?;
-    let sec: f64 = digits[12..14].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Unix epoch 1970-01-01 corresponds to MJD 40587.0.
-    let days_since_unix = days_from_civil(year, month, day);
-    let frac = (hour * 3600.0 + min * 60.0 + sec) / 86_400.0;
-    Some(40_587.0 + (days_since_unix as f64) + frac)
 }
 
 fn read_pos_row(file: &H5File, path: &Path, ds_path: &str) -> Result<usize> {
@@ -304,7 +257,7 @@ impl FciDataset {
         let mut pending: BTreeMap<(String, usize, usize), PendingBand> = BTreeMap::new();
 
         for path in paths {
-            let file = open_hdf5_streaming_with_meta_budget(path, FCI_POOL_METADATA_CACHE_BYTES)?;
+            let file = open_hdf5_streaming(path)?;
             let root_attrs = file.root().attrs().map_err(|e| h5_err(path, e))?;
 
             if platform.is_none() {
@@ -358,32 +311,8 @@ impl FciDataset {
             }
 
             // Projection definition from `/data/mtg_geos_projection`.
-            let proj_ds = file
-                .dataset("data/mtg_geos_projection")
-                .map_err(|e| h5_err(path, e))?;
-            let proj_attrs = proj_ds.attrs().map_err(|e| h5_err(path, e))?;
-            let sub_lon_deg = attr_f64(&proj_attrs, "longitude_of_projection_origin")
-                .ok_or_else(|| h5_err(path, "missing longitude_of_projection_origin"))?;
-            let h_m = attr_f64(&proj_attrs, "perspective_point_height")
-                .ok_or_else(|| h5_err(path, "missing perspective_point_height"))?;
-            let a_m = attr_f64(&proj_attrs, "semi_major_axis")
-                .ok_or_else(|| h5_err(path, "missing semi_major_axis"))?;
-            let b_m = attr_f64(&proj_attrs, "semi_minor_axis")
-                .ok_or_else(|| h5_err(path, "missing semi_minor_axis"))?;
-            let sweep = match attr_str(&proj_attrs, "sweep_angle_axis")
-                .and_then(|s| s.trim().chars().next())
-            {
-                Some(c) => SweepAxis::from_char(c).ok_or_else(|| {
-                    h5_err(
-                        path,
-                        format!("unsupported sweep_angle_axis '{c}' (expected 'x' or 'y')"),
-                    )
-                })?,
-                None => SweepAxis::Y,
-            };
-            let r_eq_km = a_m / 1000.0;
-            let r_pol_km = b_m / 1000.0;
-            let r_s_km = (h_m + a_m) / 1000.0;
+            let proj =
+                parse_cf_geos_projection(&file, path, "data/mtg_geos_projection", SweepAxis::Y)?;
 
             let data_grp = file.group("data").map_err(|e| h5_err(path, e))?;
             let ch_names = data_grp.groups().map_err(|e| h5_err(path, e))?;
@@ -424,18 +353,7 @@ impl FciDataset {
                 let row_start_0 = start_row_1 - 1;
                 let row_end_0 = end_row_1;
 
-                let chunk_shape = match rad_ds.layout().map_err(|e| h5_err(path, e))? {
-                    Layout::Chunked { chunk_shape, .. } if chunk_shape.len() == 2 => {
-                        let ch = chunk_shape[0] as usize;
-                        let cw = chunk_shape[1] as usize;
-                        if ch > 0 && cw > 0 {
-                            Some((ch, cw))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
+                let chunk_shape = chunk_shape_2d(&rad_ds, path)?;
 
                 let x_ds = file
                     .dataset(&format!("data/{ch_name}/measured/x"))
@@ -504,12 +422,9 @@ impl FciDataset {
                 };
 
                 let rad_dt = rad_ds.datatype().map_err(|e| h5_err(path, e))?;
-                let (byte_order, dt_signed) = parse_u16_datatype(path, &rad_dt, &rad_path)?;
                 let rad_attrs = rad_ds.attrs().map_err(|e| h5_err(path, e))?;
-                let unsigned_attr = attr_str(&rad_attrs, "_Unsigned")
-                    .map(|s| s.trim().eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                let signed_raw = dt_signed && !unsigned_attr;
+                let (byte_order, signed_raw) =
+                    parse_u16_encoding(path, &rad_dt, &rad_attrs, &rad_path)?;
 
                 let scale_factor = attr_f64(&rad_attrs, "scale_factor").unwrap_or(1.0);
                 let add_offset = attr_f64(&rad_attrs, "add_offset").unwrap_or(0.0);
@@ -613,11 +528,11 @@ impl FciDataset {
                         y0_rad,
                         dx_rad,
                         dy_rad,
-                        sub_lon_deg,
-                        r_s_km,
-                        r_eq_km,
-                        r_pol_km,
-                        sweep,
+                        sub_lon_deg: proj.sub_lon_deg,
+                        r_s_km: proj.r_s_km,
+                        r_eq_km: proj.r_eq_km,
+                        r_pol_km: proj.r_pol_km,
+                        sweep: proj.sweep,
                         byte_order,
                         fill_value_u16,
                         flip_y,

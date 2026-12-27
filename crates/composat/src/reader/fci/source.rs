@@ -2,13 +2,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::band::{BandMeta, CalibMode, CalibrationLut, CalibrationTarget};
-use crate::error::{Result, ComposatError};
+use crate::error::Result;
 use crate::reader::fci::discovery::{FciBandEntry, FciFilePool};
-use crate::reader::hdf5_util::h5_err;
-use crate::reader::{BandAccessPattern, BandSource};
-use crate::store::{
-    AtomicStoreStats, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
+use crate::reader::hdf5_util::{
+    chunk_fits_cache, h5_err, read_chunked_u16_cached, read_h5_u16_region, ChunkedCacheParams,
 };
+use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
+use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
 
 /// Streaming Meteosat-12 FCI `BandSource` backed by `hdf5-pure`, a bounded shared file-handle pool,
 /// and `composat`'s global `SharedBlockCache`. Performs South-to-North row flipping transparently so
@@ -51,22 +51,17 @@ impl FciBandSource {
         let ds = file
             .dataset(&self.entry.dataset_path)
             .map_err(|e| h5_err(path, e))?;
-        let expected_bytes = h * w * 2;
-        let raw = ds
-            .read_raw_region(&[local_y as u64, x as u64], &[h as u64, w as u64])
-            .map_err(|e| h5_err(path, e))?;
-        if raw.len() != expected_bytes {
-            return Err(h5_err(
-                path,
-                format!(
-                    "{} read_raw_region({local_y},{x},{h},{w}) returned {} bytes, expected {expected_bytes}",
-                    self.entry.dataset_path,
-                    raw.len()
-                ),
-            ));
-        }
-        self.entry.byte_order.decode_u16_slice(&raw, dst);
-        Ok(())
+        read_h5_u16_region(
+            &ds,
+            path,
+            &self.entry.dataset_path,
+            self.entry.byte_order,
+            local_y,
+            x,
+            h,
+            w,
+            dst,
+        )
     }
 }
 
@@ -82,37 +77,19 @@ impl BandSource for FciBandSource {
     }
 
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
-        if matches!(self.mode, BandStoreMode::NativeStreaming) {
-            return Err(ComposatError::Store(
-                "random access read_rect_raw is disabled in NativeStreaming mode".to_string(),
-            ));
-        }
-
         let width = self.width();
         let height = self.height();
-        if x.checked_add(w).is_none_or(|end| end > width)
-            || y.checked_add(h).is_none_or(|end| end > height)
-        {
-            return Err(ComposatError::InvalidRect {
-                band: self.entry.meta.key.clone(),
-                x,
-                y,
-                w,
-                h,
-                width,
-                height,
-            });
-        }
-        let expected_len = w * h;
-        if dst.len() != expected_len {
-            return Err(ComposatError::Store(format!(
-                "destination buffer length {} does not match {}x{} ({expected_len})",
-                dst.len(),
-                w,
-                h
-            )));
-        }
-        if expected_len == 0 {
+        if !validate_read_rect(
+            &self.mode,
+            &self.entry.meta.key,
+            width,
+            height,
+            x,
+            y,
+            w,
+            h,
+            dst.len(),
+        )? {
             return Ok(());
         }
 
@@ -126,7 +103,6 @@ impl BandSource for FciBandSource {
         } else {
             (y, y + h)
         };
-        let end_x = x + w;
 
         // First chunk whose row_end_0 > yf_start.
         let first_idx = self
@@ -149,75 +125,37 @@ impl BandSource for FciBandSource {
             let local_y0 = ov_yf0 - chunk.row_start_0;
             let local_y1 = ov_yf1 - chunk.row_start_0;
 
-            let use_cache = self.cache.is_enabled()
-                && chunk.chunk_shape.is_some_and(|(ch, cw)| {
-                    let max_h = ch.min(chunk.height);
-                    let max_w = cw.min(chunk.width);
-                    max_h.saturating_mul(max_w).saturating_mul(2) <= self.cache.budget_bytes()
-                });
-
-            if use_cache {
-                let (ch, cw) = chunk.chunk_shape.expect("checked above");
-                let num_cx = chunk.width.div_ceil(cw);
-                let cy0 = local_y0 / ch;
-                let cy1 = (local_y1 - 1) / ch;
-                let cx0 = x / cw;
-                let cx1 = (end_x - 1) / cw;
-
-                for cy in cy0..=cy1 {
-                    let chunk_y0 = cy * ch;
-                    let cur_h = (chunk.height - chunk_y0).min(ch);
-                    let ov_ly0 = local_y0.max(chunk_y0);
-                    let ov_ly1 = local_y1.min(chunk_y0 + cur_h);
-
-                    for cx in cx0..=cx1 {
-                        let chunk_x0 = cx * cw;
-                        let cur_w = (chunk.width - chunk_x0).min(cw);
-                        let ov_x0 = x.max(chunk_x0);
-                        let ov_x1 = end_x.min(chunk_x0 + cur_w);
-
-                        let key = BlockCacheKey {
-                            band_slot: self.band_slot,
-                            part_idx: chunk_idx as u32,
-                            block_idx: (cy * num_cx + cx) as u32,
-                        };
-
-                        let (chunk_data, hit) = self.cache.get_or_load(key, || {
-                            let mut decoded = vec![0u16; cur_h * cur_w];
-                            self.read_region_decoded(
-                                &chunk.path,
-                                chunk_y0,
-                                chunk_x0,
-                                cur_h,
-                                cur_w,
-                                &mut decoded,
-                            )?;
-                            self.stats.record_segment_decompressed();
-                            Ok(decoded.into())
-                        })?;
-                        if hit {
-                            self.stats.record_lru_hit();
+            if let Some(chunk_shape) =
+                chunk_fits_cache(&self.cache, chunk.height, chunk.width, chunk.chunk_shape)
+            {
+                let params = ChunkedCacheParams {
+                    band_slot: self.band_slot,
+                    part_idx: chunk_idx as u32,
+                    dataset_height: chunk.height,
+                    dataset_width: chunk.width,
+                    chunk_shape,
+                    cache: &self.cache,
+                    stats: &self.stats,
+                };
+                read_chunked_u16_cached(
+                    &params,
+                    local_y0,
+                    local_y1,
+                    x,
+                    w,
+                    dst,
+                    |local_row| {
+                        let yf = chunk.row_start_0 + local_row;
+                        if flip_y {
+                            (height - 1 - yf) - y
                         } else {
-                            self.stats.record_lru_miss();
+                            yf - y
                         }
-
-                        let copy_w = ov_x1 - ov_x0;
-                        let src_col = ov_x0 - chunk_x0;
-                        let dst_col = ov_x0 - x;
-                        for local_row in ov_ly0..ov_ly1 {
-                            let yf = chunk.row_start_0 + local_row;
-                            let dst_row = if flip_y {
-                                (height - 1 - yf) - y
-                            } else {
-                                yf - y
-                            };
-                            let src_off = (local_row - chunk_y0) * cur_w + src_col;
-                            let dst_off = dst_row * w + dst_col;
-                            dst[dst_off..dst_off + copy_w]
-                                .copy_from_slice(&chunk_data[src_off..src_off + copy_w]);
-                        }
-                    }
-                }
+                    },
+                    |ry, rx, rh, rw, buf| {
+                        self.read_region_decoded(&chunk.path, ry, rx, rh, rw, buf)
+                    },
+                )?;
             } else {
                 let read_h = local_y1 - local_y0;
                 scratch.resize(read_h * w, 0);

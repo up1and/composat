@@ -429,32 +429,17 @@ impl BandStore {
         }
 
         let src = self.open_band(band)?;
-        let width = src.width();
-        let height = src.height();
-
-        if x.checked_add(w).is_none_or(|end| end > width)
-            || y.checked_add(h).is_none_or(|end| end > height)
-        {
-            return Err(ComposatError::InvalidRect {
-                band: band.clone(),
-                x,
-                y,
-                w,
-                h,
-                width,
-                height,
-            });
-        }
-        let expected_len = w * h;
-        if dst.len() != expected_len {
-            return Err(ComposatError::Store(format!(
-                "destination buffer length {} does not match {}x{} ({expected_len})",
-                dst.len(),
-                w,
-                h
-            )));
-        }
-        if expected_len == 0 {
+        if !crate::reader::validate_read_rect(
+            &self.mode,
+            band,
+            src.width(),
+            src.height(),
+            x,
+            y,
+            w,
+            h,
+            dst.len(),
+        )? {
             return Ok(());
         }
 

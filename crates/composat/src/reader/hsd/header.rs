@@ -457,14 +457,26 @@ fn read_exact_checked<R: Read>(
     })
 }
 
-fn skip_bytes<R: Read>(reader: &mut R, mut count: usize, path: &Path, label: &str) -> Result<()> {
-    let mut scratch = [0u8; 4096];
-    while count > 0 {
-        let chunk = count.min(scratch.len());
-        read_exact_checked(reader, &mut scratch[..chunk], path, label)?;
-        count -= chunk;
+/// Skip exactly `count` bytes from `reader`, returning `UnexpectedEof` if the stream ends early.
+pub(crate) fn skip_exact<R: Read>(reader: &mut R, count: u64) -> std::io::Result<()> {
+    let copied = std::io::copy(&mut reader.take(count), &mut std::io::sink())?;
+    if copied != count {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
     }
     Ok(())
+}
+
+fn skip_bytes<R: Read>(reader: &mut R, count: usize, path: &Path, label: &str) -> Result<()> {
+    skip_exact(reader, count as u64).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            ComposatError::InvalidHsdHeader {
+                path: path.to_path_buf(),
+                message: format!("unexpected EOF while reading {label}"),
+            }
+        } else {
+            ComposatError::Io(e)
+        }
+    })
 }
 
 fn check_block_header(
@@ -497,40 +509,4 @@ fn check_block_header(
 fn parse_ascii(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).trim().to_string()
-}
-
-/// Convert Modified Julian Date (MJD, epoch 1858-11-17 00:00:00 UTC) to ISO-8601 UTC string.
-/// Uses Howard Hinnant's civil-from-days algorithm with zero external dependencies.
-pub fn mjd_to_utc_string(mjd: f64) -> String {
-    if !mjd.is_finite() {
-        return "invalid".to_string();
-    }
-    // 1858-11-17 is 40587 days before Unix epoch (1970-01-01).
-    let unix_days_f = mjd - 40587.0;
-    let total_secs_f = (unix_days_f * 86_400.0).round();
-    let total_secs = total_secs_f as i64;
-    let days = total_secs.div_euclid(86_400);
-    let secs_of_day = total_secs.rem_euclid(86_400);
-
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-/// Convert days since 1970-01-01 to `(year, month, day)` in the proleptic Gregorian calendar.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
 }

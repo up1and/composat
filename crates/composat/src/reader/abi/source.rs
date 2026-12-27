@@ -4,14 +4,15 @@ use std::sync::Arc;
 use hdf5_pure::Dataset as H5Dataset;
 
 use crate::band::{BandMeta, ByteOrder, CalibMode, CalibrationLut, CalibrationTarget};
-use crate::error::{Result, ComposatError};
+use crate::error::Result;
 use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::discovery::AbiBandFile;
-use crate::reader::hdf5_util::{h5_err, open_hdf5_streaming};
-use crate::reader::{BandAccessPattern, BandSource};
-use crate::store::{
-    AtomicStoreStats, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
+use crate::reader::hdf5_util::{
+    chunk_fits_cache, h5_err, open_hdf5_streaming, read_chunked_u16_cached, read_h5_u16_region,
+    ChunkedCacheParams,
 };
+use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
+use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
 
 /// Streaming GOES-R ABI `BandSource` backed by `hdf5-pure` and `composat`'s global `SharedBlockCache`.
 pub struct AbiBandSource {
@@ -53,22 +54,17 @@ impl AbiBandSource {
         w: usize,
         dst: &mut [u16],
     ) -> Result<()> {
-        let expected_bytes = h * w * 2;
-        let raw = self
-            .rad_dataset
-            .read_raw_region(&[y as u64, x as u64], &[h as u64, w as u64])
-            .map_err(|e| h5_err(&self.path, e))?;
-        if raw.len() != expected_bytes {
-            return Err(h5_err(
-                &self.path,
-                format!(
-                    "Rad read_raw_region({y},{x},{h},{w}) returned {} bytes, expected {expected_bytes}",
-                    raw.len()
-                ),
-            ));
-        }
-        self.byte_order.decode_u16_slice(&raw, dst);
-        Ok(())
+        read_h5_u16_region(
+            &self.rad_dataset,
+            &self.path,
+            "Rad",
+            self.byte_order,
+            y,
+            x,
+            h,
+            w,
+            dst,
+        )
     }
 }
 
@@ -84,95 +80,36 @@ impl BandSource for AbiBandSource {
     }
 
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
-        if matches!(self.mode, BandStoreMode::NativeStreaming) {
-            return Err(ComposatError::Store(
-                "random access read_rect_raw is disabled in NativeStreaming mode".to_string(),
-            ));
-        }
-
         let width = self.width();
         let height = self.height();
-        if x.checked_add(w).is_none_or(|end| end > width)
-            || y.checked_add(h).is_none_or(|end| end > height)
-        {
-            return Err(ComposatError::InvalidRect {
-                band: self.meta.key.clone(),
-                x,
-                y,
-                w,
-                h,
-                width,
-                height,
-            });
-        }
-        let expected_len = w * h;
-        if dst.len() != expected_len {
-            return Err(ComposatError::Store(format!(
-                "destination buffer length {} does not match {}x{} ({expected_len})",
-                dst.len(),
-                w,
-                h
-            )));
-        }
-        if expected_len == 0 {
+        if !validate_read_rect(&self.mode, &self.meta.key, width, height, x, y, w, h, dst.len())? {
             return Ok(());
         }
 
-        let Some((ch, cw)) = self.chunk_shape else {
+        let Some(chunk_shape) = chunk_fits_cache(&self.cache, height, width, self.chunk_shape)
+        else {
             return self.read_region_decoded(y, x, h, w, dst);
         };
-        if !self.cache.is_enabled() {
-            return self.read_region_decoded(y, x, h, w, dst);
-        }
 
-        let cy0 = y / ch;
-        let cy1 = (y + h - 1) / ch;
-        let cx0 = x / cw;
-        let cx1 = (x + w - 1) / cw;
-        let end_y = y + h;
-        let end_x = x + w;
-
-        for cy in cy0..=cy1 {
-            let chunk_y0 = cy * ch;
-            let cur_h = (height - chunk_y0).min(ch);
-            let ov_y0 = y.max(chunk_y0);
-            let ov_y1 = end_y.min(chunk_y0 + cur_h);
-
-            for cx in cx0..=cx1 {
-                let chunk_x0 = cx * cw;
-                let cur_w = (width - chunk_x0).min(cw);
-                let ov_x0 = x.max(chunk_x0);
-                let ov_x1 = end_x.min(chunk_x0 + cur_w);
-
-                let key = BlockCacheKey {
-                    band_slot: self.band_slot,
-                    part_idx: cy as u32,
-                    block_idx: cx as u32,
-                };
-
-                let (chunk_data, hit) = self.cache.get_or_load(key, || {
-                    let mut decoded = vec![0u16; cur_h * cur_w];
-                    self.read_region_decoded(chunk_y0, chunk_x0, cur_h, cur_w, &mut decoded)?;
-                    self.stats.record_segment_decompressed();
-                    Ok(decoded.into())
-                })?;
-                if hit {
-                    self.stats.record_lru_hit();
-                } else {
-                    self.stats.record_lru_miss();
-                }
-
-                let copy_w = ov_x1 - ov_x0;
-                for row in ov_y0..ov_y1 {
-                    let src_off = (row - chunk_y0) * cur_w + (ov_x0 - chunk_x0);
-                    let dst_off = (row - y) * w + (ov_x0 - x);
-                    dst[dst_off..dst_off + copy_w]
-                        .copy_from_slice(&chunk_data[src_off..src_off + copy_w]);
-                }
-            }
-        }
-
-        Ok(())
+        let params = ChunkedCacheParams {
+            band_slot: self.band_slot,
+            part_idx: 0,
+            dataset_height: height,
+            dataset_width: width,
+            chunk_shape,
+            cache: &self.cache,
+            stats: &self.stats,
+        };
+        read_chunked_u16_cached(
+            &params,
+            y,
+            y + h,
+            x,
+            w,
+            dst,
+            |row| row - y,
+            |ry, rx, rh, rw, buf| self.read_region_decoded(ry, rx, rh, rw, buf),
+        )
     }
 
     fn build_calibrator(

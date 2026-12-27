@@ -10,7 +10,8 @@ use crate::band::{BandMeta, ByteOrder, CalibMode, CalibrationLut, CalibrationTar
 use crate::error::{Result, ComposatError};
 use crate::reader::hsd::calibration::Calibrator;
 use crate::reader::hsd::discovery::{BandSegments, HsdSegmentFile};
-use crate::reader::{BandAccessPattern, BandSource, RowStripStream, StripRef};
+use crate::reader::hsd::header::skip_exact;
+use crate::reader::{validate_read_rect, BandAccessPattern, BandSource, RowStripStream, StripRef};
 use crate::store::{
     AtomicStoreStats, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
     CACHE_BLOCK_ROWS,
@@ -195,7 +196,7 @@ impl HsdBandSource {
 
         let src_file = File::open(path)?;
         let mut decoder = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, src_file));
-        skip_stream_bytes(&mut decoder, data_offset as usize)?;
+        skip_exact(&mut decoder, data_offset)?;
 
         let needs_swap = (cfg!(target_endian = "little") && byte_order == ByteOrder::BigEndian)
             || (cfg!(target_endian = "big") && byte_order == ByteOrder::LittleEndian);
@@ -240,37 +241,9 @@ impl BandSource for HsdBandSource {
     }
 
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
-        if matches!(self.mode, BandStoreMode::NativeStreaming) {
-            return Err(ComposatError::Store(
-                "random access read_rect_raw is disabled in NativeStreaming mode".to_string(),
-            ));
-        }
-
         let width = self.segs.width();
         let height = self.segs.height();
-        if x.checked_add(w).is_none_or(|end| end > width)
-            || y.checked_add(h).is_none_or(|end| end > height)
-        {
-            return Err(ComposatError::InvalidRect {
-                band: self.meta.key.clone(),
-                x,
-                y,
-                w,
-                h,
-                width,
-                height,
-            });
-        }
-        let expected_len = w * h;
-        if dst.len() != expected_len {
-            return Err(ComposatError::Store(format!(
-                "destination buffer length {} does not match {}x{} ({expected_len})",
-                dst.len(),
-                w,
-                h
-            )));
-        }
-        if expected_len == 0 {
+        if !validate_read_rect(&self.mode, &self.meta.key, width, height, x, y, w, h, dst.len())? {
             return Ok(());
         }
 
@@ -453,7 +426,7 @@ impl RowStripStream for HsdStripStream {
                 let data_offset = seg.header.data_offset();
                 let reader: Box<dyn Read> = if seg.is_bzip2 {
                     let mut dec = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, file));
-                    skip_stream_bytes(&mut dec, data_offset)?;
+                    skip_exact(&mut dec, data_offset as u64)?;
                     Box::new(dec)
                 } else {
                     file.seek(SeekFrom::Start(data_offset as u64))?;
@@ -489,7 +462,7 @@ fn decompress_segment_to_memory(
 ) -> Result<Arc<[u16]>> {
     let src_file = File::open(path)?;
     let mut decoder = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, src_file));
-    skip_stream_bytes(&mut decoder, data_offset as usize)?;
+    skip_exact(&mut decoder, data_offset)?;
 
     let mut out = vec![0u16; pixel_count];
     let mut raw = vec![0u8; 256 * 1024];
@@ -502,16 +475,6 @@ fn decompress_segment_to_memory(
         written += pixels_this;
     }
     Ok(out.into())
-}
-
-fn skip_stream_bytes<R: Read>(reader: &mut R, mut count: usize) -> Result<()> {
-    let mut scratch = [0u8; 4096];
-    while count > 0 {
-        let chunk = count.min(scratch.len());
-        reader.read_exact(&mut scratch[..chunk])?;
-        count -= chunk;
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
