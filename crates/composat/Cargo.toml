@@ -2,7 +2,14 @@
 name = "composat"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "A pure rust geostationary satellite imagery compositor for Himawari AHI, GOES ABI, and Meteosat FCI."
+keywords = ["satellite", "geotiff", "remote-sensing", "himawari", "goes"]
+categories = ["science", "visualization"]
 
 [dependencies]
 bzip2.workspace = true

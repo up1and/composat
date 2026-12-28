@@ -10,7 +10,7 @@
 
 ## Standard Spectral Band Aliases
 
-Built-in recipes reference sensor-agnostic spectral aliases defined in `recipes/sensors.toml`:
+Built-in recipes reference sensor-agnostic spectral aliases defined in `crates/composat/recipes/sensors.toml`:
 
 | Alias | AHI | ABI | FCI |
 | --- | --- | --- | --- |

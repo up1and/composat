@@ -12,9 +12,6 @@ pub use types::{
     TrueColorBandSpec, TrueColorGreenSpec, TrueColorSpec,
 };
 
-pub const BUILTIN_SENSORS_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/sensors.toml"));
-pub const BUILTIN_ENHANCEMENTS_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/enhancements.toml"));
-pub const BUILTIN_COMPOSITES_TOML: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recipes/composites.toml"));
+pub const BUILTIN_SENSORS_TOML: &str = include_str!("../../recipes/sensors.toml");
+pub const BUILTIN_ENHANCEMENTS_TOML: &str = include_str!("../../recipes/enhancements.toml");
+pub const BUILTIN_COMPOSITES_TOML: &str = include_str!("../../recipes/composites.toml");

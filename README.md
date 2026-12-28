@@ -26,16 +26,19 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 composat/
 ├── crates/
 │   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF/COG/PNG/WebP/NetCDF-4 writers
+│   │   └── recipes/    # Built-in TOML recipes
 │   ├── composat-cli/   # Command-line interface (binary name: composat)
 │   └── composat-py/    # Optional PyO3 Python bindings
 ├── docs/               # Reference docs: architecture, sensors/LUTs, recipes, CLI & API
-├── recipes/
-│   ├── sensors.toml      # Standard spectral band aliases & minimal per-sensor overrides
-│   ├── enhancements.toml # Shared named curve & colormap enhancement presets
-│   └── composites.toml   # Shared sensor-agnostic composite recipes (18)
 ├── scripts/
 │   └── pyspectral_h5_to_rlut.py  # One-time Python helper to export Rayleigh .rlut lookup tables
 └── pyproject.toml      # Maturin build configuration for Python package
+```
+
+## Installation
+
+```bash
+cargo install composat-cli
 ```
 
 ## Build & Test
@@ -182,7 +185,7 @@ Use `--format gray8` / `--format float32` for explicit single-band output, `--fo
 
 ## Built-in Composites
 
-All 18 built-in composites are defined once in [recipes/composites.toml](recipes/composites.toml) using standard spectral channel aliases (`vis_blue`, `vis_green`, `vis_red`, `nir_086`, `ir_39`, `ir_105`, `ir_112`, `ir_123`, ...). Per-sensor band mappings and minimal overrides live in [recipes/sensors.toml](recipes/sensors.toml), and shared named curve/colormap presets live in [recipes/enhancements.toml](recipes/enhancements.toml):
+All 18 built-in composites are defined once in [crates/composat/recipes/composites.toml](crates/composat/recipes/composites.toml) using standard spectral channel aliases (`vis_blue`, `vis_green`, `vis_red`, `nir_086`, `ir_39`, `ir_105`, `ir_112`, `ir_123`, ...). Per-sensor band mappings and minimal overrides live in [crates/composat/recipes/sensors.toml](crates/composat/recipes/sensors.toml), and shared named curve/colormap presets live in [crates/composat/recipes/enhancements.toml](crates/composat/recipes/enhancements.toml):
 
 - **True Color & Day/Night**: `true_color`, `true_color_with_night_ir`, `geo_color`, `natural_color`, `colorized_ir_clouds`
 - **Meteorological RGBs**: `airmass`, `dust`, `ash`, `night_microphysics`, `fog`, `day_microphysics`, `convection`, `fire_temperature`, `cloud_phase_distinction`, `cloudtop`, `simple_water_vapor`, `differential_water_vapor`, `snow`

@@ -9,7 +9,11 @@ exclude = ["crates/composat-py"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
+license-file = "LICENSE"
+repository = "https://github.com/up1and/composat"
+readme = "README.md"
 
 [workspace.dependencies]
 bzip2 = "0.6"
@@ -35,4 +39,4 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 weezl = "0.1"
-composat = { path = "crates/composat" }
+composat = { version = "0.1.0", path = "crates/composat" }

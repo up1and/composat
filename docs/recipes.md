@@ -1,6 +1,6 @@
 # Recipes & Enhancements
 
-Composat ships 18 sensor-agnostic composites in `recipes/composites.toml`, sensor mappings in `recipes/sensors.toml`, and 5 named enhancement presets in `recipes/enhancements.toml`. You can add or override composites and enhancements at runtime via `--recipe <file.toml|file.yaml>`.
+Composat ships 18 sensor-agnostic composites in `crates/composat/recipes/composites.toml`, sensor mappings in `crates/composat/recipes/sensors.toml`, and 5 named enhancement presets in `crates/composat/recipes/enhancements.toml`. You can add or override composites and enhancements at runtime via `--recipe <file.toml|file.yaml>`.
 
 ## Built-in Composites
 
@@ -59,7 +59,7 @@ Available channel/composite modifiers:
 
 ## Enhancement Presets
 
-Built-in presets in `recipes/enhancements.toml`:
+Built-in presets in `crates/composat/recipes/enhancements.toml`:
 
 | Preset | Kind | Purpose |
 | --- | --- | --- |
