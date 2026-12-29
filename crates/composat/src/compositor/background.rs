@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use tiff::decoder::{Decoder, DecodingResult};
+use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 
 use crate::error::{Result, ComposatError};
@@ -9,6 +9,20 @@ use crate::geo::wrap_lon_180;
 use crate::writer::{TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT};
 
 const DEFAULT_GLOBAL_EXTENT_DEG: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
+
+/// Explicit TIFF decoder limits covering up to 1 km global Black Marble RGB8/RGBA8
+/// (~2.6–3.5 GiB decoded) while still guarding against unbounded corrupted-header allocations.
+const NIGHT_BG_DECODING_BUFFER_LIMIT: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
+const NIGHT_BG_INTERMEDIATE_BUFFER_LIMIT: usize = 512 * 1024 * 1024;
+const NIGHT_BG_IFD_VALUE_LIMIT: usize = 16 * 1024 * 1024;
+
+fn night_background_tiff_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = NIGHT_BG_DECODING_BUFFER_LIMIT;
+    limits.intermediate_buffer_size = NIGHT_BG_INTERMEDIATE_BUFFER_LIMIT;
+    limits.ifd_value_size = NIGHT_BG_IFD_VALUE_LIMIT;
+    limits
+}
 
 /// Static geographic RGB8 background image (e.g., NASA Black Marble city lights)
 /// used by nighttime blended composites.
@@ -69,7 +83,8 @@ impl NightBackground {
                 path.display()
             ))
         })?;
-        // Raise default limits so 3 km global Black Marble TIFFs decode cleanly.
+        // Raise default limits so 3 km / 1 km global Black Marble TIFFs decode cleanly.
+        decoder = decoder.with_limits(night_background_tiff_limits());
         let (w_u32, h_u32) = decoder.dimensions().map_err(|e| {
             ComposatError::InvalidArea(format!(
                 "failed to read night background dimensions from '{}': {e}",
@@ -221,4 +236,71 @@ fn read_geotiff_extent_deg<R: std::io::Read + std::io::Seek>(
         return None;
     }
     Some([min_lon, min_lat, max_lon, max_lat])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enhancer::PixelFormat;
+    use crate::geo::AreaDefinition;
+    use crate::writer::{Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter, TiffLayout};
+
+    #[test]
+    fn night_background_tiff_limits_cover_global_black_marble() {
+        let default = Limits::default();
+        let limits = night_background_tiff_limits();
+        assert!(limits.decoding_buffer_size > default.decoding_buffer_size);
+        assert!(limits.intermediate_buffer_size > default.intermediate_buffer_size);
+        assert!(limits.ifd_value_size > default.ifd_value_size);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            // 3 km global Black Marble RGBA8 (~348 MiB)
+            assert!(limits.decoding_buffer_size >= 13_500 * 6_750 * 4);
+            // 1 km global Black Marble RGB8 (~2.61 GiB)
+            assert!(limits.decoding_buffer_size >= 43_200 * 21_600 * 3);
+        }
+    }
+
+    #[test]
+    fn from_tiff_decodes_geotiff_and_extent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("night_bg.tif");
+        let extent = [100.0, 10.0, 140.0, 30.0];
+        let area = AreaDefinition::from_proj4("night_bg", "EPSG:4326", 4, 2, extent).unwrap();
+        let opts = GeoTiffOptions {
+            layout: TiffLayout::Stripped { rows_per_strip: 2 },
+            compression: Compression::None,
+            format: PixelFormat::Rgb8 { nodata: 0 },
+            ..GeoTiffOptions::default()
+        };
+        let mut writer = GeoTiffWriter::create(&path, &area, opts).unwrap();
+        let rgb: Vec<u8> = vec![
+            // row 0 (north: lat in [20, 30])
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            // row 1 (south: lat in [10, 20])
+            130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240,
+        ];
+        writer.write_tile(0, 0, 4, 2, &rgb).unwrap();
+        writer.finish_owned().unwrap();
+
+        let bg = NightBackground::from_tiff(&path).unwrap();
+        assert_eq!(bg.width(), 4);
+        assert_eq!(bg.height(), 2);
+        for (a, b) in bg.extent_deg().iter().zip(extent.iter()) {
+            assert!((a - b).abs() < 1e-6, "extent mismatch: {a} vs {b}");
+        }
+
+        // Center of pixel (0, 0): lon = 105.0, lat = 25.0 -> (10, 20, 30) / 255
+        let c00 = bg.sample_lonlat(105.0, 25.0);
+        assert!((c00[0] - 10.0 / 255.0).abs() < 1e-5);
+        assert!((c00[1] - 20.0 / 255.0).abs() < 1e-5);
+        assert!((c00[2] - 30.0 / 255.0).abs() < 1e-5);
+
+        // Center of pixel (3, 1): lon = 135.0, lat = 15.0 -> (220, 230, 240) / 255
+        let c31 = bg.sample_lonlat(135.0, 15.0);
+        assert!((c31[0] - 220.0 / 255.0).abs() < 1e-5);
+        assert!((c31[1] - 230.0 / 255.0).abs() < 1e-5);
+        assert!((c31[2] - 240.0 / 255.0).abs() < 1e-5);
+    }
 }
