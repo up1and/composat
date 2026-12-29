@@ -350,3 +350,108 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
     let err = scene.render("true_color", &out_after_clear, &base_opts);
     assert!(err.is_err(), "expected error reading corrupted .rlut after clear_cache()");
 }
+
+#[test]
+fn test_rayleigh_and_sunz_non_finite_and_limit_guards() {
+    use composat::modifier::{
+        rayleigh_correct_slice, sunz_reduce_pixel, RayleighSource, SunZenithReducerConfig,
+    };
+    use std::sync::Arc;
+
+    // 1. RayleighLut::new rejects NaN / +Inf / -Inf in reflectance.
+    let axis2 = vec![1.0f32, 2.0];
+    let azi2 = vec![0.0f32, 180.0];
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut refl = vec![5.0f32; 8];
+        refl[3] = bad;
+        let err = RayleighLut::new(
+            "us-standard",
+            "ahi",
+            "B01",
+            0,
+            axis2.clone(),
+            axis2.clone(),
+            azi2.clone(),
+            refl,
+        )
+        .expect_err("must reject non-finite reflectance");
+        assert!(err.to_string().contains("non-finite"), "err={err}");
+    }
+
+    // 2. RayleighLut::interpolate & Analytic reflectance_pct reject ±Inf angles.
+    let lut = RayleighLut::new(
+        "us-standard",
+        "ahi",
+        "B01",
+        0,
+        axis2.clone(),
+        axis2,
+        azi2,
+        vec![5.0f32; 8],
+    )
+    .unwrap();
+    let analytic = RayleighSource::Analytic { optical_depth: 0.1 };
+    let lut_src = RayleighSource::Lut(Arc::new(lut.clone()));
+
+    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(lut.interpolate(inf, 20.0, 45.0).is_nan());
+        assert!(lut.interpolate(20.0, inf, 45.0).is_nan());
+        assert!(lut.interpolate(20.0, 20.0, inf).is_nan());
+
+        assert!(analytic.reflectance_pct(inf, 20.0, 45.0).is_nan());
+        assert!(analytic.reflectance_pct(20.0, inf, 45.0).is_nan());
+        assert!(analytic.reflectance_pct(20.0, 20.0, inf).is_nan());
+    }
+
+    // 3. rayleigh_correct_slice outputs NaN when reflectance or any angle is ±Inf.
+    let src = [10.0, f32::INFINITY, f32::NEG_INFINITY, 10.0, 10.0, 10.0];
+    let angles = composat::geo::TileAngles {
+        width: 6,
+        height: 1,
+        sun_zenith: vec![30.0, 30.0, 30.0, f32::INFINITY, 30.0, 30.0],
+        sat_zenith: vec![20.0, 20.0, 20.0, 20.0, f32::NEG_INFINITY, 20.0],
+        relative_azimuth: vec![45.0, 45.0, 45.0, 45.0, 45.0, f32::INFINITY],
+        latitude: vec![0.0; 6],
+    };
+    let mut dst = [0.0f32; 6];
+    rayleigh_correct_slice(
+        &src,
+        None,
+        &angles,
+        &lut_src,
+        RayleighConfig::default(),
+        &mut dst,
+    );
+    assert!(dst[0].is_finite(), "pixel 0 should remain finite");
+    for (i, &val) in dst.iter().enumerate().skip(1) {
+        assert!(val.is_nan(), "pixel {i} expected NaN, got {val}");
+    }
+
+    // 4. sunz_correct_pixel guards correction_limit_deg >= 90, non-finite limits, and ±Inf inputs.
+    for bad_lim in [90.0f32, 95.0, f32::NAN, f32::INFINITY] {
+        let cfg = SunZenithConfig {
+            correction_limit_deg: bad_lim,
+            max_sza_deg: None,
+        };
+        assert!(sunz_correct_pixel(20.0, 30.0, cfg).is_nan(), "bad_lim={bad_lim}");
+        assert!(sunz_correct_pixel(20.0, 92.0, cfg).is_nan(), "bad_lim={bad_lim}");
+    }
+    let bad_max_cfg = SunZenithConfig {
+        correction_limit_deg: 88.0,
+        max_sza_deg: Some(f32::INFINITY),
+    };
+    assert!(sunz_correct_pixel(20.0, 90.0, bad_max_cfg).is_nan());
+
+    let default_cfg = SunZenithConfig::default();
+    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(sunz_correct_pixel(inf, 30.0, default_cfg).is_nan());
+        assert!(sunz_correct_pixel(20.0, inf, default_cfg).is_nan());
+    }
+
+    // 5. sunz_reduce_pixel rejects ±Inf inputs.
+    let rcfg = SunZenithReducerConfig::default();
+    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(sunz_reduce_pixel(inf, 85.0, rcfg).is_nan());
+        assert!(sunz_reduce_pixel(20.0, inf, rcfg).is_nan());
+    }
+}

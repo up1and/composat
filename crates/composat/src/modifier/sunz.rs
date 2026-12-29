@@ -24,17 +24,31 @@ impl Default for SunZenithConfig {
 /// Preserves `NaN` from either input.
 #[inline]
 pub fn sunz_correct_pixel(refl_pct: f32, sun_zenith_deg: f32, cfg: SunZenithConfig) -> f32 {
-    if refl_pct.is_nan() || sun_zenith_deg.is_nan() {
+    if !refl_pct.is_finite()
+        || !sun_zenith_deg.is_finite()
+        || !cfg.correction_limit_deg.is_finite()
+        || cfg.correction_limit_deg >= 90.0
+    {
         return f32::NAN;
     }
     if sun_zenith_deg <= cfg.correction_limit_deg {
-        return refl_pct / sun_zenith_deg.max(0.0).to_radians().cos();
+        let cos_s = sun_zenith_deg.max(0.0).to_radians().cos();
+        return if cos_s > 0.0 {
+            refl_pct / cos_s
+        } else {
+            f32::NAN
+        };
     }
     let cos_limit = cfg.correction_limit_deg.max(0.0).to_radians().cos();
+    if cos_limit <= 0.0 {
+        return f32::NAN;
+    }
     match cfg.max_sza_deg {
         None => refl_pct / cos_limit,
         Some(max_sza) => {
-            if sun_zenith_deg >= max_sza || max_sza <= cfg.correction_limit_deg {
+            if !max_sza.is_finite() {
+                f32::NAN
+            } else if sun_zenith_deg >= max_sza || max_sza <= cfg.correction_limit_deg {
                 0.0
             } else {
                 let grad_factor = (sun_zenith_deg - cfg.correction_limit_deg)
@@ -87,7 +101,7 @@ impl Default for SunZenithReducerConfig {
 /// Preserves `NaN` from either input.
 #[inline]
 pub fn sunz_reduce_pixel(val: f32, sun_zenith_deg: f32, cfg: SunZenithReducerConfig) -> f32 {
-    if val.is_nan() || sun_zenith_deg.is_nan() {
+    if !val.is_finite() || !sun_zenith_deg.is_finite() {
         return f32::NAN;
     }
     if sun_zenith_deg < cfg.correction_limit_deg {

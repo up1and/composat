@@ -115,6 +115,11 @@ impl RayleighLut {
                 azimuth_difference.len()
             )));
         }
+        if let Some((idx, &val)) = reflectance.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(ComposatError::Modifier(format!(
+                "RLUT reflectance contains non-finite value {val} at index {idx}"
+            )));
+        }
 
         Ok(Self {
             atmosphere,
@@ -307,7 +312,8 @@ impl RayleighLut {
         sat_zenith_deg: f32,
         rel_azimuth_deg: f32,
     ) -> f32 {
-        if sun_zenith_deg.is_nan() || sat_zenith_deg.is_nan() || rel_azimuth_deg.is_nan() {
+        if !sun_zenith_deg.is_finite() || !sat_zenith_deg.is_finite() || !rel_azimuth_deg.is_finite()
+        {
             return f32::NAN;
         }
 
@@ -443,9 +449,9 @@ impl RayleighSource {
         match self {
             Self::Lut(lut) => lut.interpolate(sun_zenith_deg, sat_zenith_deg, rel_azimuth_deg),
             Self::Analytic { optical_depth } => {
-                if sun_zenith_deg.is_nan()
-                    || sat_zenith_deg.is_nan()
-                    || rel_azimuth_deg.is_nan()
+                if !sun_zenith_deg.is_finite()
+                    || !sat_zenith_deg.is_finite()
+                    || !rel_azimuth_deg.is_finite()
                 {
                     return f32::NAN;
                 }
@@ -525,7 +531,7 @@ pub fn rayleigh_correct_slice(
         let sunz = angles.sun_zenith[i];
         let satz = angles.sat_zenith[i];
         let azi = angles.relative_azimuth[i];
-        if v.is_nan() || sunz.is_nan() || satz.is_nan() || azi.is_nan() {
+        if !v.is_finite() || !sunz.is_finite() || !satz.is_finite() || !azi.is_finite() {
             dst[i] = f32::NAN;
             continue;
         }
