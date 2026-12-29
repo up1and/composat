@@ -12,7 +12,7 @@ use crate::reader::abi::source::AbiBandSource;
 use crate::reader::hdf5_util::{
     attr_f64, attr_i64, attr_i64_pair, attr_string, chunk_shape_2d, h5_err,
     nominal_resolution_from_step_m, open_hdf5_streaming, parse_cf_geos_projection,
-    parse_u16_encoding, read_dataset_f64, read_dataset_i32, read_scalar_f64,
+    parse_u16_encoding, read_dataset_f64, read_dataset_i32, read_valid_scalar_f64,
 };
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 use crate::store::BandStoreContext;
@@ -41,8 +41,11 @@ pub fn is_abi_dir(dir: &Path) -> bool {
 }
 
 fn read_required_scalar_f64(file: &hdf5_reader::Hdf5File, path: &Path, name: &str) -> Result<f64> {
-    read_scalar_f64(file, path, name)?.ok_or_else(|| {
-        h5_err(path, format!("missing required scalar dataset '{name}'"))
+    read_valid_scalar_f64(file, path, name)?.ok_or_else(|| {
+        h5_err(
+            path,
+            format!("missing or invalid required scalar dataset '{name}'"),
+        )
     })
 }
 
@@ -224,11 +227,11 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     let nominal_resolution_m = nominal_resolution_from_step_m(dx_rad * proj.h_m);
 
     // Calibration datasets (VNIR: kappa0 / esun + d; IR: planck_fk1/fk2/bc1/bc2).
-    let mut kappa0 = read_scalar_f64(&file, path, "kappa0")?;
-    let planck_fk1 = read_scalar_f64(&file, path, "planck_fk1")?;
-    let planck_fk2 = read_scalar_f64(&file, path, "planck_fk2")?;
-    let planck_bc1 = read_scalar_f64(&file, path, "planck_bc1")?;
-    let planck_bc2 = read_scalar_f64(&file, path, "planck_bc2")?;
+    let mut kappa0 = read_valid_scalar_f64(&file, path, "kappa0")?;
+    let planck_fk1 = read_valid_scalar_f64(&file, path, "planck_fk1")?;
+    let planck_fk2 = read_valid_scalar_f64(&file, path, "planck_fk2")?;
+    let planck_bc1 = read_valid_scalar_f64(&file, path, "planck_bc1")?;
+    let planck_bc2 = read_valid_scalar_f64(&file, path, "planck_bc2")?;
 
     let has_valid_kappa0 = kappa0.is_some_and(|k| k.is_finite() && k > 0.0);
     let has_valid_planck = planck_fk1.is_some_and(|v| v.is_finite() && v > 0.0)
@@ -240,8 +243,8 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     };
     if is_vnir && !has_valid_kappa0 {
         if let (Some(esun), Some(d_au)) = (
-            read_scalar_f64(&file, path, "esun")?,
-            read_scalar_f64(&file, path, "earth_sun_distance_anomaly_in_AU")?,
+            read_valid_scalar_f64(&file, path, "esun")?,
+            read_valid_scalar_f64(&file, path, "earth_sun_distance_anomaly_in_AU")?,
         ) {
             if esun.is_finite() && esun > 0.0 && d_au.is_finite() && d_au > 0.0 {
                 kappa0 = Some(PI * d_au * d_au / esun);

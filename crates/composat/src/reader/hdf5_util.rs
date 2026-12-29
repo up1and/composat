@@ -148,18 +148,6 @@ pub(crate) fn read_dataset_i32(ds: &H5Dataset, path: &Path) -> Result<Vec<i32>> 
     )
 }
 
-/// Read an optional scalar dataset widened to `f64`, returning `Ok(None)` if missing or empty.
-pub(crate) fn read_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<Option<f64>> {
-    match file.dataset(name) {
-        Ok(ds) => {
-            let vals = read_dataset_f64(&ds, path)?;
-            Ok(vals.first().copied())
-        }
-        Err(e) if is_h5_not_found(&e) => Ok(None),
-        Err(e) => Err(h5_err(path, e)),
-    }
-}
-
 /// Read an optional scalar dataset widened to `f64`, filtering out `_FillValue` matches
 /// as well as non-finite values and NetCDF-4 float fill sentinels (`|v| >= 1e30`).
 pub(crate) fn read_valid_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<Option<f64>> {
