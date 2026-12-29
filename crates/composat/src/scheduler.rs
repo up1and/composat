@@ -361,19 +361,22 @@ impl TileScheduler {
 
         let prepare_elapsed = t_prep.elapsed();
         let t_render = Instant::now();
-        let (write_res, prod_res): (Result<(usize, Duration, Duration)>, Result<()>) =
+        let (write_res, prod_res): (Result<Option<(usize, Duration, Duration)>>, Result<()>) =
             std::thread::scope(|s| {
-                let writer_handle = s.spawn(move || -> Result<(usize, Duration, Duration)> {
+                let writer_handle = s.spawn(move || -> Result<Option<(usize, Duration, Duration)>> {
                     let mut written = 0usize;
                     for tile in rx.iter() {
                         writer.write_tile(tile.tx, tile.ty, tile.w, tile.h, &tile.bytes)?;
                         written += 1;
                     }
+                    if written != total_jobs {
+                        return Ok(None);
+                    }
                     let t_fin = Instant::now();
                     let render_elapsed = t_fin.saturating_duration_since(t_render);
                     writer.finish()?;
                     let finalize_elapsed = t_fin.elapsed();
-                    Ok((written, render_elapsed, finalize_elapsed))
+                    Ok(Some((written, render_elapsed, finalize_elapsed)))
                 });
 
             let prod_res = pool.install(|| {
@@ -469,8 +472,13 @@ impl TileScheduler {
             (write_res, prod_res)
         });
 
+        let finalized = write_res?;
         prod_res?;
-        let (written, render_elapsed, finalize_elapsed) = write_res?;
+        let (written, render_elapsed, finalize_elapsed) = finalized.ok_or_else(|| {
+            ComposatError::Writer(format!(
+                "render ended before all {total_jobs} tiles were written"
+            ))
+        })?;
         debug_assert_eq!(written, total_jobs);
 
         Ok(RenderStats {
@@ -637,4 +645,269 @@ fn build_job_rows(
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::band::{BandMeta, CalibrationLut, CalibrationTarget, PhysicalQuantity, SensorKind};
+    use crate::enhancer::{ChannelStretch, ScalarEnhancement};
+    use crate::reader::{BandSource, SatelliteDataset};
+    use crate::recipe::{ChannelExpr, ChannelSpec, CompositeKind};
+    use crate::store::BandStoreContext;
+
+    struct MockBandSource {
+        meta: BandMeta,
+        fail_after_y0: bool,
+    }
+
+    impl BandSource for MockBandSource {
+        fn meta(&self) -> &BandMeta {
+            &self.meta
+        }
+
+        fn read_rect_raw(
+            &self,
+            _x: usize,
+            y: usize,
+            w: usize,
+            h: usize,
+            dst: &mut [u16],
+        ) -> Result<()> {
+            if self.fail_after_y0 && y > 0 {
+                return Err(ComposatError::Store(
+                    "simulated band read failure".to_string(),
+                ));
+            }
+            dst[..w * h].fill(100);
+            Ok(())
+        }
+
+        fn build_calibrator(
+            &self,
+            _mode: CalibMode,
+            _target: CalibrationTarget,
+        ) -> Result<CalibrationLut> {
+            Ok(CalibrationLut::from_fn(
+                self.meta.key.clone(),
+                self.meta.quantity,
+                |c| c as f32,
+            ))
+        }
+    }
+
+    struct MockDataset {
+        meta: BandMeta,
+        source: Arc<MockBandSource>,
+    }
+
+    impl SatelliteDataset for MockDataset {
+        fn sensor(&self) -> SensorKind {
+            SensorKind::Ahi
+        }
+
+        fn platform(&self) -> &str {
+            "mock"
+        }
+
+        fn obs_time_midpoint_mjd(&self) -> f64 {
+            60000.0
+        }
+
+        fn satellite_position(&self) -> SatellitePosition {
+            SatellitePosition {
+                lon_deg: 140.7,
+                lat_deg: 0.0,
+                r_s_km: 42164.0,
+                r_eq_km: 6378.137,
+                r_pol_km: 6356.7523,
+            }
+        }
+
+        fn available_bands(&self) -> Vec<BandKey> {
+            vec![self.meta.key.clone()]
+        }
+
+        fn band_meta(&self, band: &BandKey) -> Result<&BandMeta> {
+            if band == &self.meta.key {
+                Ok(&self.meta)
+            } else {
+                Err(ComposatError::Store(format!("unknown band {band}")))
+            }
+        }
+
+        fn open_band(
+            &self,
+            _band: &BandKey,
+            _store_ctx: &BandStoreContext,
+        ) -> Result<Arc<dyn BandSource>> {
+            Ok(Arc::clone(&self.source) as Arc<dyn BandSource>)
+        }
+    }
+
+    enum WriteBehavior {
+        Ok,
+        ErrFirstTile,
+        PanicFirstTile,
+    }
+
+    struct MockWriter {
+        write_behavior: WriteBehavior,
+        finish_called: Arc<AtomicBool>,
+        finish_err: Option<&'static str>,
+    }
+
+    impl ImageWriter for MockWriter {
+        fn write_tile(
+            &mut self,
+            _tx: usize,
+            _ty: usize,
+            _w: usize,
+            _h: usize,
+            _data: &[u8],
+        ) -> Result<()> {
+            match self.write_behavior {
+                WriteBehavior::Ok => Ok(()),
+                WriteBehavior::ErrFirstTile => {
+                    Err(ComposatError::Writer("simulated disk full".to_string()))
+                }
+                WriteBehavior::PanicFirstTile => panic!("simulated writer panic"),
+            }
+        }
+
+        fn finish(self: Box<Self>) -> Result<()> {
+            self.finish_called.store(true, Ordering::SeqCst);
+            if let Some(msg) = self.finish_err {
+                Err(ComposatError::Writer(msg.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn make_fixture(fail_after_y0: bool) -> (BandStore, CompositeRecipe, AreaDefinition, ScheduleOptions) {
+        let area = AreaDefinition::from_lonlat_bbox(
+            "mock_area",
+            "EPSG:4326",
+            [100.0, 0.0, 110.0, 10.0],
+            128,
+            128,
+        )
+        .unwrap();
+        let band_key = BandKey::new("B13");
+        let meta = BandMeta {
+            key: band_key.clone(),
+            area: area.clone(),
+            central_wavelength_um: 10.4,
+            nominal_resolution_m: 2000,
+            quantity: PhysicalQuantity::BrightnessTemperatureK,
+        };
+        let source = Arc::new(MockBandSource {
+            meta: meta.clone(),
+            fail_after_y0,
+        });
+        let dataset = Arc::new(MockDataset { meta, source });
+        let store = BandStore::new(dataset, BandStoreMode::auto());
+        let recipe = CompositeRecipe {
+            name: "mock_b13".to_string(),
+            description: "mock single band".to_string(),
+            native_resolution_m: None,
+            calibration: CalibrationTarget::Physical,
+            kind: CompositeKind::SingleBand {
+                channel: ChannelSpec {
+                    expr: ChannelExpr::Band(band_key),
+                    modifiers: Vec::new(),
+                },
+                enhancement: ScalarEnhancement::Linear(ChannelStretch::new(0.0, 300.0, 1.0)),
+            },
+        };
+        let opts = ScheduleOptions {
+            layout: TiffLayout::Tiled {
+                tile_width: 16,
+                tile_height: 16,
+            },
+            threads: 2,
+            format: PixelFormat::Gray8 { nodata: 0 },
+            ..Default::default()
+        };
+        (store, recipe, area, opts)
+    }
+
+    #[test]
+    fn writer_tile_error_not_masked_by_channel_close() {
+        let (store, recipe, area, opts) = make_fixture(false);
+        let finish_called = Arc::new(AtomicBool::new(false));
+        let writer = Box::new(MockWriter {
+            write_behavior: WriteBehavior::ErrFirstTile,
+            finish_called: Arc::clone(&finish_called),
+            finish_err: None,
+        });
+
+        let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("simulated disk full"),
+            "expected writer error, got: {err}"
+        );
+        assert!(
+            !err.contains("channel closed"),
+            "writer error must not be masked by channel close: {err}"
+        );
+        assert!(!finish_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn writer_panic_not_masked_by_channel_close() {
+        let (store, recipe, area, opts) = make_fixture(false);
+        let finish_called = Arc::new(AtomicBool::new(false));
+        let writer = Box::new(MockWriter {
+            write_behavior: WriteBehavior::PanicFirstTile,
+            finish_called: Arc::clone(&finish_called),
+            finish_err: None,
+        });
+
+        let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("writer thread panicked"),
+            "expected panic error, got: {err}"
+        );
+        assert!(
+            !err.contains("channel closed"),
+            "writer panic must not be masked by channel close: {err}"
+        );
+        assert!(!finish_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn producer_error_skips_writer_finish_and_preserves_root_error() {
+        let (store, recipe, area, opts) = make_fixture(true);
+        let finish_called = Arc::new(AtomicBool::new(false));
+        let writer = Box::new(MockWriter {
+            write_behavior: WriteBehavior::Ok,
+            finish_called: Arc::clone(&finish_called),
+            finish_err: Some("incomplete output"),
+        });
+
+        let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("simulated band read failure"),
+            "expected producer error, got: {err}"
+        );
+        assert!(
+            !err.contains("incomplete output"),
+            "producer error must not be masked by writer finish error: {err}"
+        );
+        assert!(
+            !finish_called.load(Ordering::SeqCst),
+            "writer.finish() must not be called when render aborted early"
+        );
+    }
 }
