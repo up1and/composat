@@ -363,3 +363,31 @@ fn test_geos_sweep_x_roundtrip_and_fixed_grid() {
         "sweep=x max angular round-trip error {max_deg_err:.3e} >= 1e-6 deg"
     );
 }
+
+#[test]
+fn test_proj4_rejects_invalid_ellipsoid_flattening_and_axis_params() {
+    use composat::{ComposatError, CrsDescriptor};
+
+    for bad in [
+        "+proj=eqc +a=6371000 +rf=0.5",
+        "+proj=eqc +a=6371000 +rf=1.0",
+        "+proj=eqc +a=6371000 +f=1.0",
+        "+proj=eqc +a=6371000 +f=1.5",
+        "+proj=longlat +ellps=WGS84 +rf=0.5",
+        "+proj=eqc +R=0",
+        "+proj=eqc +a=-1",
+        "+proj=eqc +a=6378137 +b=0",
+    ] {
+        assert!(
+            matches!(Proj4Projection::from_proj4(bad), Err(ComposatError::Projection(_))),
+            "expected Projection error for '{bad}'"
+        );
+    }
+
+    let custom_sphere =
+        Proj4Projection::from_proj4("+proj=longlat +ellps=WGS84 +R=6371000").unwrap();
+    assert!(
+        !matches!(custom_sphere.crs_descriptor(), CrsDescriptor::GeographicWgs84),
+        "+proj=longlat +ellps=WGS84 +R=6371000 must not take GeographicWgs84 fast path"
+    );
+}

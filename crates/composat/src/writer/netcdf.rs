@@ -11,8 +11,8 @@ use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, CrsDescriptor};
 use crate::writer::atomic::AtomicFile;
 use crate::writer::crs_params::{
-    geostationary_wkt, proj4_wkt, Ellipsoid, Proj4Params, WEB_MERCATOR_WKT, WGS84_INV_FLATTENING,
-    WGS84_SEMI_MAJOR_M, WGS84_WKT,
+    geostationary_wkt, Ellipsoid, NormalizedProj4, Proj4ProjectionKind, WEB_MERCATOR_WKT,
+    WGS84_INV_FLATTENING, WGS84_SEMI_MAJOR_M, WGS84_WKT,
 };
 use crate::writer::{ImageWriter, TiffLayout};
 
@@ -572,74 +572,79 @@ fn build_crs_dataset(area: &AreaDefinition, crs_desc: &CrsDescriptor) -> Result<
             ds = set_f64(ds, "false_northing", 0.0)?;
         }
         CrsDescriptor::Proj4 { ref proj4, is_geographic, .. } => {
-            let p = Proj4Params::parse(proj4);
-            let e = Ellipsoid::from_proj4(&p);
-            if let Some(wkt) = proj4_wkt(&p, &e, is_geographic, proj4) {
+            let norm = NormalizedProj4::parse(proj4, is_geographic);
+            if let Some(err) = norm.ellipsoid_error {
+                return Err(ComposatError::Projection(format!(
+                    "invalid ellipsoid parameters in PROJ4 '{proj4}': {err}"
+                )));
+            }
+            if let Some(wkt) = norm.to_wkt(proj4) {
                 ds = ds
                     .attribute(AttributeBuilder::fixed_string("crs_wkt", &wkt))
                     .attribute(AttributeBuilder::fixed_string("spatial_ref", &wkt));
             }
-            if is_geographic {
-                ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "latitude_longitude"));
-                ds = set_f64(ds, "longitude_of_prime_meridian", 0.0)?;
-                ds = write_ellipsoid(ds, &e)?;
-            } else {
-                let (lon_0, lat_0, x_0, y_0) = (p.f64("lon_0", 0.0), p.f64("lat_0", 0.0), p.f64("x_0", 0.0), p.f64("y_0", 0.0));
-                match p.str("proj") {
-                    Some("lcc") => {
-                        let lat_1 = p.f64("lat_1", 0.0);
-                        ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "lambert_conformal_conic"));
-                        ds = set_f64_vec(ds, "standard_parallel", &[lat_1, p.f64("lat_2", lat_1)])?;
-                        ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
-                        ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                        ds = set_f64(ds, "false_easting", x_0)?;
-                        ds = set_f64(ds, "false_northing", y_0)?;
-                    }
-                    Some("stere") => {
-                        if (lat_0.abs() - 90.0).abs() < 1e-6 {
-                            ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "polar_stereographic"));
-                            ds = set_f64(ds, "straight_vertical_longitude_from_pole", lon_0)?;
-                        } else {
-                            ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "stereographic"));
-                            ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
-                        }
-                        ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                        match p.opt_f64("lat_ts").filter(|_| (lat_0.abs() - 90.0).abs() < 1e-6) {
-                            Some(ts) => ds = set_f64(ds, "standard_parallel", ts)?,
-                            None => ds = set_f64(ds, "scale_factor_at_projection_origin", p.scale())?,
-                        }
-                        ds = set_f64(ds, "false_easting", x_0)?;
-                        ds = set_f64(ds, "false_northing", y_0)?;
-                    }
-                    Some("eqc") => {
-                        // CF-1.8 has no `grid_mapping_name` for projected eqc; crs_wkt carries it.
-                        ds = set_f64(ds, "standard_parallel", p.f64("lat_ts", 0.0))?;
-                        ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
-                        ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                        ds = set_f64(ds, "false_easting", x_0)?;
-                        ds = set_f64(ds, "false_northing", y_0)?;
-                    }
-                    Some("merc") => {
-                        ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "mercator"));
-                        ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
-                        match p.opt_f64("lat_ts") {
-                            Some(ts) => ds = set_f64(ds, "standard_parallel", ts)?,
-                            None => ds = set_f64(ds, "scale_factor_at_projection_origin", p.scale())?,
-                        }
-                        ds = set_f64(ds, "false_easting", x_0)?;
-                        ds = set_f64(ds, "false_northing", y_0)?;
-                    }
-                    Some("tmerc") => {
-                        ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "transverse_mercator"));
-                        ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
-                        ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                        ds = set_f64(ds, "scale_factor_at_central_meridian", p.scale())?;
-                        ds = set_f64(ds, "false_easting", x_0)?;
-                        ds = set_f64(ds, "false_northing", y_0)?;
-                    }
-                    _ => {}
+            match norm.kind {
+                Proj4ProjectionKind::Geographic => {
+                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "latitude_longitude"));
+                    ds = set_f64(ds, "longitude_of_prime_meridian", 0.0)?;
                 }
-                ds = write_ellipsoid(ds, &e)?;
+                Proj4ProjectionKind::Lcc { lat_1, lat_2, lat_0, lon_0, x_0, y_0 } => {
+                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "lambert_conformal_conic"));
+                    ds = set_f64_vec(ds, "standard_parallel", &[lat_1, lat_2])?;
+                    ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
+                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
+                    ds = set_f64(ds, "false_easting", x_0)?;
+                    ds = set_f64(ds, "false_northing", y_0)?;
+                }
+                Proj4ProjectionKind::PolarStereographic { lat_0, lat_ts, lon_0, k, x_0, y_0 } => {
+                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "polar_stereographic"));
+                    ds = set_f64(ds, "straight_vertical_longitude_from_pole", lon_0)?;
+                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
+                    match lat_ts {
+                        Some(ts) => ds = set_f64(ds, "standard_parallel", ts)?,
+                        None => ds = set_f64(ds, "scale_factor_at_projection_origin", k)?,
+                    }
+                    ds = set_f64(ds, "false_easting", x_0)?;
+                    ds = set_f64(ds, "false_northing", y_0)?;
+                }
+                Proj4ProjectionKind::Stereographic { lat_0, lon_0, k, x_0, y_0 } => {
+                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "stereographic"));
+                    ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
+                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
+                    ds = set_f64(ds, "scale_factor_at_projection_origin", k)?;
+                    ds = set_f64(ds, "false_easting", x_0)?;
+                    ds = set_f64(ds, "false_northing", y_0)?;
+                }
+                Proj4ProjectionKind::Equirectangular { lat_ts, lat_0, lon_0, x_0, y_0 } => {
+                    // CF-1.8 has no `grid_mapping_name` for projected eqc; crs_wkt carries it.
+                    ds = set_f64(ds, "standard_parallel", lat_ts)?;
+                    ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
+                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
+                    ds = set_f64(ds, "false_easting", x_0)?;
+                    ds = set_f64(ds, "false_northing", y_0)?;
+                }
+                Proj4ProjectionKind::Mercator { lat_ts, lon_0, k, x_0, y_0, .. } => {
+                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "mercator"));
+                    ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
+                    match lat_ts {
+                        Some(ts) => ds = set_f64(ds, "standard_parallel", ts)?,
+                        None => ds = set_f64(ds, "scale_factor_at_projection_origin", k)?,
+                    }
+                    ds = set_f64(ds, "false_easting", x_0)?;
+                    ds = set_f64(ds, "false_northing", y_0)?;
+                }
+                Proj4ProjectionKind::TransverseMercator { lat_0, lon_0, k, x_0, y_0 } => {
+                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "transverse_mercator"));
+                    ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
+                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
+                    ds = set_f64(ds, "scale_factor_at_central_meridian", k)?;
+                    ds = set_f64(ds, "false_easting", x_0)?;
+                    ds = set_f64(ds, "false_northing", y_0)?;
+                }
+                Proj4ProjectionKind::Unknown => {}
+            }
+            if let Some(ref e) = norm.ellipsoid {
+                ds = write_ellipsoid(ds, e)?;
             }
         }
     }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::geo::{AreaDefinition, CrsDescriptor};
-use crate::writer::crs_params::{geostationary_wkt, Ellipsoid, Proj4Params};
+use crate::writer::crs_params::{geostationary_wkt, Ellipsoid, NormalizedProj4, Proj4ProjectionKind};
 
 pub const TAG_MODEL_PIXEL_SCALE: u16 = 33550;
 pub const TAG_MODEL_TIEPOINT: u16 = 33922;
@@ -14,6 +14,7 @@ pub const TAG_GDAL_NODATA: u16 = 42113;
 const KEY_GT_MODEL_TYPE: u16 = 1024;
 const KEY_GT_RASTER_TYPE: u16 = 1025;
 const KEY_GEOGRAPHIC_TYPE: u16 = 2048;
+const KEY_GEOG_CITATION: u16 = 2049;
 const KEY_GEOG_ANGULAR_UNITS: u16 = 2054;
 const KEY_GEOG_SEMI_MAJOR_AXIS: u16 = 2057;
 const KEY_GEOG_SEMI_MINOR_AXIS: u16 = 2058;
@@ -142,12 +143,17 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
             sweep,
         } => {
             let proj4 = area.projection().proj4_string();
-            let pe_string = format!("ESRI PE String = {}", geostationary_wkt(lon_0, h, &Ellipsoid::from_axes(a, b), &proj4));
+            let e = Ellipsoid::from_axes(a, b);
+            let pe_string = format!("ESRI PE String = {}", geostationary_wkt(lon_0, h, &e, &proj4));
             let _ = sweep; // Included in EXTENSION["PROJ4", "..."] via GeosProjection::proj4_string().
             kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
-            kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
-            kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, a);
-            kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, b);
+            if e.is_wgs84 {
+                kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
+            } else {
+                kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
+                kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
+                kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
+            }
             kb.set_short(KEY_PROJECTED_CS_TYPE, USER_DEFINED);
             kb.set_ascii(KEY_PCS_CITATION, &pe_string);
             kb.set_short(KEY_PROJECTION, USER_DEFINED);
@@ -159,70 +165,92 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
             epsg,
             is_geographic,
         } => {
-            if is_geographic {
+            let norm = NormalizedProj4::parse(&proj4, is_geographic);
+            if is_geographic || matches!(norm.kind, Proj4ProjectionKind::Geographic) {
                 kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_GEOGRAPHIC);
-                kb.set_short(KEY_GEOGRAPHIC_TYPE, epsg.unwrap_or(GCS_WGS84));
+                match (epsg, norm.ellipsoid) {
+                    (Some(code), _) => kb.set_short(KEY_GEOGRAPHIC_TYPE, code),
+                    (None, Some(e)) if e.is_wgs84 => kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84),
+                    (None, Some(e)) => {
+                        kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
+                        kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
+                        kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
+                    }
+                    (None, None) => kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED),
+                }
                 kb.set_short(KEY_GEOG_ANGULAR_UNITS, ANGULAR_DEGREE);
-                kb.set_ascii(KEY_PCS_CITATION, &proj4);
+                kb.set_ascii(KEY_GEOG_CITATION, &proj4);
             } else {
-                let p = Proj4Params::parse(&proj4);
-                let e = Ellipsoid::from_proj4(&p);
                 kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
-                if e.is_wgs84 {
-                    kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
-                } else {
-                    kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
-                    kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
-                    kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
+                match norm.ellipsoid {
+                    Some(e) if e.is_wgs84 => kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84),
+                    Some(e) => {
+                        kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
+                        kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
+                        kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
+                    }
+                    None => kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED),
                 }
                 kb.set_short(KEY_PROJECTED_CS_TYPE, epsg.unwrap_or(USER_DEFINED));
                 kb.set_short(KEY_PROJECTION, USER_DEFINED);
                 kb.set_short(KEY_PROJ_LINEAR_UNITS, LINEAR_METER);
 
-                match p.str("proj") {
-                    Some("lcc") => {
-                        let lat_1 = p.f64("lat_1", 0.0);
+                match norm.kind {
+                    Proj4ProjectionKind::Lcc { lat_1, lat_2, lat_0, lon_0, x_0, y_0 } => {
                         kb.set_short(KEY_PROJ_COORD_TRANS, CT_LAMBERT_CONF_CONIC_2SP);
                         kb.set_double(KEY_PROJ_STD_PARALLEL1, lat_1);
-                        kb.set_double(KEY_PROJ_STD_PARALLEL2, p.f64("lat_2", lat_1));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LONG, p.f64("lon_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LAT, p.f64("lat_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_EASTING, p.f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_NORTHING, p.f64("y_0", 0.0));
+                        kb.set_double(KEY_PROJ_STD_PARALLEL2, lat_2);
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LONG, lon_0);
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LAT, lat_0);
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_EASTING, x_0);
+                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_NORTHING, y_0);
                     }
-                    Some("stere") => {
-                        let lat_0 = p.f64("lat_0", 0.0);
-                        if (lat_0.abs() - 90.0).abs() < 1e-6 {
-                            kb.set_short(KEY_PROJ_COORD_TRANS, CT_POLAR_STEREOGRAPHIC);
-                            kb.set_double(KEY_PROJ_STRAIGHT_VERT_POLE_LONG, p.f64("lon_0", 0.0));
-                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, p.opt_f64("lat_ts").unwrap_or(lat_0));
-                        } else {
-                            kb.set_short(KEY_PROJ_COORD_TRANS, CT_STEREOGRAPHIC);
-                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, p.f64("lon_0", 0.0));
-                            kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
-                        }
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, p.scale());
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, p.f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, p.f64("y_0", 0.0));
+                    Proj4ProjectionKind::PolarStereographic { lat_0, lat_ts, lon_0, k, x_0, y_0 } => {
+                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_POLAR_STEREOGRAPHIC);
+                        kb.set_double(KEY_PROJ_STRAIGHT_VERT_POLE_LONG, lon_0);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_ts.unwrap_or(lat_0));
+                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
                     }
-                    Some("eqc") => {
+                    Proj4ProjectionKind::Stereographic { lat_0, lon_0, k, x_0, y_0 } => {
+                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_STEREOGRAPHIC);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
+                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
+                    }
+                    Proj4ProjectionKind::Equirectangular { lat_ts, lat_0, lon_0, x_0, y_0 } => {
                         kb.set_short(KEY_PROJ_COORD_TRANS, CT_EQUIRECTANGULAR);
-                        kb.set_double(KEY_PROJ_CENTER_LONG, p.f64("lon_0", 0.0));
-                        kb.set_double(KEY_PROJ_CENTER_LAT, p.f64("lat_0", 0.0));
-                        kb.set_double(KEY_PROJ_STD_PARALLEL1, p.f64("lat_ts", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, p.f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, p.f64("y_0", 0.0));
+                        kb.set_double(KEY_PROJ_CENTER_LONG, lon_0);
+                        kb.set_double(KEY_PROJ_CENTER_LAT, lat_0);
+                        kb.set_double(KEY_PROJ_STD_PARALLEL1, lat_ts);
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
                     }
-                    Some("merc") | Some("tmerc") => {
-                        let ct = if p.str("proj") == Some("tmerc") { CT_TRANSVERSE_MERCATOR } else { CT_MERCATOR };
-                        kb.set_short(KEY_PROJ_COORD_TRANS, ct);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, p.f64("lon_0", 0.0));
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, p.f64("lat_0", 0.0));
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, p.scale());
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, p.f64("x_0", 0.0));
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, p.f64("y_0", 0.0));
+                    Proj4ProjectionKind::Mercator { lat_0, lon_0, k, x_0, y_0, .. } => {
+                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_MERCATOR);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
+                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
                     }
-                    _ => kb.set_ascii(KEY_PCS_CITATION, &proj4),
+                    Proj4ProjectionKind::TransverseMercator { lat_0, lon_0, k, x_0, y_0 } => {
+                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_TRANSVERSE_MERCATOR);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
+                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
+                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
+                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
+                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
+                    }
+                    Proj4ProjectionKind::Unknown | Proj4ProjectionKind::Geographic => {}
+                }
+                if matches!(norm.kind, Proj4ProjectionKind::Unknown | Proj4ProjectionKind::Geographic)
+                    || norm.ellipsoid.is_none()
+                {
+                    kb.set_ascii(KEY_PCS_CITATION, &proj4);
                 }
             }
         }

@@ -1006,3 +1006,260 @@ fn test_netcdf_and_geokeys_proj4_ellipsoids_wkt_and_escaping() {
     let ascii = String::from_utf8(build_geotiff_metadata(&geos).geo_ascii_params.unwrap()).unwrap();
     assert!(ascii.contains("SPHEROID[\"Custom_Spheroid\",6371000,0]") && ascii.contains(r#"+note=\"quoted\""#));
 }
+
+#[test]
+fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
+    use std::sync::Arc;
+    use composat::geo::{CrsDescriptor, Projection};
+    use composat::writer::geokeys::build_geotiff_metadata;
+    use composat::ComposatError;
+
+    struct CustomProj {
+        desc: CrsDescriptor,
+        proj4: String,
+    }
+    impl Projection for CustomProj {
+        fn inverse(&self, x: f64, y: f64) -> Option<(f64, f64)> { Some((x, y)) }
+        fn forward(&self, lon: f64, lat: f64) -> Option<(f64, f64)> { Some((lon, lat)) }
+        fn crs_descriptor(&self) -> CrsDescriptor { self.desc.clone() }
+        fn proj4_string(&self) -> String { self.proj4.clone() }
+    }
+
+    let find_key = |meta: &composat::writer::geokeys::GeoTiffMetadata, id: u16| -> Option<(u16, u16, u16)> {
+        meta.geo_key_directory
+            .chunks_exact(4)
+            .skip(1)
+            .find(|e| e[0] == id)
+            .map(|e| (e[1], e[2], e[3]))
+    };
+
+    let dir = TempDir::new().unwrap();
+    let (w, h) = (8usize, 6usize);
+    let ext = [-10_000.0, -8_000.0, 10_000.0, 8_000.0];
+    let try_write_nc = |name: &str, area: &AreaDefinition| -> composat::Result<NcFile> {
+        let path = dir.path().join(format!("{name}.nc"));
+        let opts = NetcdfOptions {
+            layout: TiffLayout::Tiled { tile_width: 8, tile_height: 6 },
+            format: PixelFormat::Gray8 { nodata: 0 },
+            ..Default::default()
+        };
+        let mut writer = NetcdfWriter::create(&path, area, opts)?;
+        writer.write_tile(0, 0, w, h, &vec![7u8; w * h])?;
+        writer.finish_owned()?;
+        Ok(open_nc_strict(&path))
+    };
+
+    // 1. Uppercase PROJ4 values (+proj=LCC, +PROJ=MERC)
+    let upper_lcc = AreaDefinition::new(
+        "upper_lcc",
+        Arc::new(CustomProj {
+            proj4: "+proj=LCC +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=GRS80".to_string(),
+            desc: CrsDescriptor::Proj4 {
+                proj4: "+proj=LCC +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=GRS80".to_string(),
+                epsg: None,
+                is_geographic: false,
+            },
+        }),
+        w,
+        h,
+        ext,
+    )
+    .unwrap();
+    let meta_lcc = build_geotiff_metadata(&upper_lcc);
+    assert_eq!(find_key(&meta_lcc, 3075), Some((0, 1, 8))); // CT_LAMBERT_CONF_CONIC_2SP
+    assert_eq!(find_key(&meta_lcc, 2048), Some((0, 1, 32767))); // GRS80 != WGS84
+    let nc_lcc = try_write_nc("upper_lcc", &upper_lcc).unwrap();
+    let crs_lcc = nc_lcc.variable("crs").unwrap();
+    assert_eq!(
+        crs_lcc.attribute("grid_mapping_name").unwrap().value.as_string().as_deref(),
+        Some("lambert_conformal_conic")
+    );
+    assert!(crs_lcc.attribute("crs_wkt").unwrap().value.as_string().unwrap().contains("GRS 1980"));
+
+    let upper_merc = AreaDefinition::new(
+        "upper_merc",
+        Arc::new(CustomProj {
+            proj4: "+PROJ=MERC +lon_0=120 +ellps=WGS84".to_string(),
+            desc: CrsDescriptor::Proj4 {
+                proj4: "+PROJ=MERC +lon_0=120 +ellps=WGS84".to_string(),
+                epsg: None,
+                is_geographic: false,
+            },
+        }),
+        w,
+        h,
+        ext,
+    )
+    .unwrap();
+    let meta_merc = build_geotiff_metadata(&upper_merc);
+    assert_eq!(find_key(&meta_merc, 3075), Some((0, 1, 7))); // CT_MERCATOR
+    assert_eq!(find_key(&meta_merc, 2048), Some((0, 1, 4326)));
+    let nc_merc = try_write_nc("upper_merc", &upper_merc).unwrap();
+    let crs_merc = nc_merc.variable("crs").unwrap();
+    assert_eq!(
+        crs_merc.attribute("grid_mapping_name").unwrap().value.as_string().as_deref(),
+        Some("mercator")
+    );
+    assert!(crs_merc.attribute("crs_wkt").is_some());
+
+    // 2. Known non-WGS84 ellipsoids (+ellps=bessel, +ellps=WGS72)
+    for (name, proj4, expected_name, expected_a) in [
+        ("bessel", "+proj=tmerc +lat_0=0 +lon_0=135 +k=0.9999 +ellps=bessel", "Bessel 1841", 6_377_397.155),
+        ("wgs72", "+proj=tmerc +lat_0=0 +lon_0=120 +k=0.9996 +ellps=WGS72", "WGS 72", 6_378_135.0),
+    ] {
+        let area = AreaDefinition::from_proj4(name, proj4, w, h, ext).unwrap();
+        let meta = build_geotiff_metadata(&area);
+        assert_eq!(find_key(&meta, 2048), Some((0, 1, 32767)), "{name}");
+        let a_idx = find_key(&meta, 2057).unwrap().2 as usize;
+        assert!((meta.geo_double_params[a_idx] - expected_a).abs() < 1e-3, "{name}");
+        let nc = try_write_nc(name, &area).unwrap();
+        let crs = nc.variable("crs").unwrap();
+        let wkt = crs.attribute("crs_wkt").unwrap().value.as_string().unwrap();
+        assert!(wkt.contains(expected_name) && !wkt.contains("\"WGS 84\""), "{name}: {wkt}");
+    }
+
+    // 3. Unknown ellipsoid/datum must NOT masquerade as WGS84.
+    let unknown_proj4 = "+proj=lcc +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=custom_unknown";
+    let unknown_area = AreaDefinition::new(
+        "unknown_ellps",
+        Arc::new(CustomProj {
+            proj4: unknown_proj4.to_string(),
+            desc: CrsDescriptor::Proj4 {
+                proj4: unknown_proj4.to_string(),
+                epsg: None,
+                is_geographic: false,
+            },
+        }),
+        w,
+        h,
+        ext,
+    )
+    .unwrap();
+    let meta_unk = build_geotiff_metadata(&unknown_area);
+    assert_eq!(find_key(&meta_unk, 2048), Some((0, 1, 32767)));
+    assert!(find_key(&meta_unk, 2057).is_none());
+    assert!(find_key(&meta_unk, 2058).is_none());
+    assert!(find_key(&meta_unk, 3073).is_some()); // KEY_PCS_CITATION
+    let nc_unk = try_write_nc("unknown_ellps", &unknown_area).unwrap();
+    let crs_unk = nc_unk.variable("crs").unwrap();
+    assert!(crs_unk.attribute("crs_wkt").is_none());
+    assert!(crs_unk.attribute("semi_major_axis").is_none());
+    assert_eq!(crs_unk.attribute("proj4").unwrap().value.as_string().as_deref(), Some(unknown_proj4));
+    assert_eq!(
+        crs_unk.attribute("grid_mapping_name").unwrap().value.as_string().as_deref(),
+        Some("lambert_conformal_conic")
+    );
+
+    // 4. Invalid +rf / +f rejected by NetCDF writer and never marked WGS84 in GeoKeys.
+    for (name, bad_proj4) in [
+        ("bad_rf", "+proj=eqc +a=6371000 +rf=0.5"),
+        ("bad_f", "+proj=eqc +a=6371000 +f=1.5"),
+    ] {
+        let bad_area = AreaDefinition::new(
+            name,
+            Arc::new(CustomProj {
+                proj4: bad_proj4.to_string(),
+                desc: CrsDescriptor::Proj4 {
+                    proj4: bad_proj4.to_string(),
+                    epsg: None,
+                    is_geographic: false,
+                },
+            }),
+            w,
+            h,
+            ext,
+        )
+        .unwrap();
+        let meta = build_geotiff_metadata(&bad_area);
+        assert_eq!(find_key(&meta, 2048), Some((0, 1, 32767)), "{name}");
+        assert!(find_key(&meta, 2057).is_none(), "{name}");
+        assert!(matches!(try_write_nc(name, &bad_area), Err(ComposatError::Projection(_))), "{name}");
+    }
+
+    // 5. Geostationary GeoKeys distinguish WGS84 from non-WGS84 ellipsoids.
+    for (name, a, b) in [
+        ("geos_himawari", 6_378_137.0, 6_356_752.3),
+        ("geos_sphere", 6_371_000.0, 6_371_000.0),
+    ] {
+        let area = AreaDefinition::new(
+            name,
+            Arc::new(CustomProj {
+                proj4: "+proj=geos +lon_0=140.7 +h=35786000".to_string(),
+                desc: CrsDescriptor::Geostationary { lon_0: 140.7, h: 35_786_000.0, a, b, sweep: 'y' },
+            }),
+            w,
+            h,
+            ext,
+        )
+        .unwrap();
+        let meta = build_geotiff_metadata(&area);
+        assert_eq!(find_key(&meta, 2048), Some((0, 1, 32767)), "{name}");
+        assert!(find_key(&meta, 2057).is_some(), "{name}");
+        assert!(find_key(&meta, 2058).is_some(), "{name}");
+    }
+    let geos_wgs84 = AreaDefinition::new(
+        "geos_wgs84",
+        Arc::new(CustomProj {
+            proj4: "+proj=geos +lon_0=140.7 +h=35786000".to_string(),
+            desc: CrsDescriptor::Geostationary {
+                lon_0: 140.7,
+                h: 35_786_000.0,
+                a: 6_378_137.0,
+                b: 6_356_752.314_245_179,
+                sweep: 'y',
+            },
+        }),
+        w,
+        h,
+        ext,
+    )
+    .unwrap();
+    let meta_gw = build_geotiff_metadata(&geos_wgs84);
+    assert_eq!(find_key(&meta_gw, 2048), Some((0, 1, 4326)));
+    assert!(find_key(&meta_gw, 2057).is_none());
+    assert!(find_key(&meta_gw, 2058).is_none());
+
+    // 6. Geographic Proj4 uses KEY_GEOG_CITATION (2049) and never KEY_PCS_CITATION (3073).
+    let geo_grs80 = AreaDefinition::new(
+        "geo_grs80",
+        Arc::new(CustomProj {
+            proj4: "+proj=longlat +ellps=GRS80".to_string(),
+            desc: CrsDescriptor::Proj4 {
+                proj4: "+proj=longlat +ellps=GRS80".to_string(),
+                epsg: None,
+                is_geographic: true,
+            },
+        }),
+        w,
+        h,
+        [-10.0, -10.0, 10.0, 10.0],
+    )
+    .unwrap();
+    let meta_gg = build_geotiff_metadata(&geo_grs80);
+    assert_eq!(find_key(&meta_gg, 1024), Some((0, 1, 2))); // MODEL_TYPE_GEOGRAPHIC
+    assert_eq!(find_key(&meta_gg, 2048), Some((0, 1, 32767)));
+    assert!(find_key(&meta_gg, 2057).is_some());
+    assert!(find_key(&meta_gg, 2058).is_some());
+    assert!(find_key(&meta_gg, 2049).is_some()); // KEY_GEOG_CITATION
+    assert!(find_key(&meta_gg, 3073).is_none()); // KEY_PCS_CITATION
+
+    let geo_epsg = AreaDefinition::new(
+        "geo_4269",
+        Arc::new(CustomProj {
+            proj4: "+proj=longlat +datum=NAD83".to_string(),
+            desc: CrsDescriptor::Proj4 {
+                proj4: "+proj=longlat +datum=NAD83".to_string(),
+                epsg: Some(4269),
+                is_geographic: true,
+            },
+        }),
+        w,
+        h,
+        [-10.0, -10.0, 10.0, 10.0],
+    )
+    .unwrap();
+    let meta_ge = build_geotiff_metadata(&geo_epsg);
+    assert_eq!(find_key(&meta_ge, 2048), Some((0, 1, 4269)));
+    assert!(find_key(&meta_ge, 2049).is_some());
+    assert!(find_key(&meta_ge, 3073).is_none());
+}

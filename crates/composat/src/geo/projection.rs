@@ -113,13 +113,20 @@ impl Proj4Projection {
             });
         }
 
-        // Fast path for explicit WGS84 geographic PROJ4 definitions without non-zero prime meridian.
+        crate::writer::crs_params::validate_proj4_ellipsoid(trimmed)?;
+
+        // Fast path for explicit WGS84 geographic PROJ4 definitions without datum/ellipsoid overrides.
         let lower = trimmed.to_ascii_lowercase();
         let is_plain_wgs84_lonlat = (lower.contains("+proj=longlat") || lower.contains("+proj=latlong"))
             && (lower.contains("+datum=wgs84") || lower.contains("+ellps=wgs84"))
             && !lower.contains("+pm=")
             && !lower.contains("+towgs84=")
-            && !lower.contains("+nadgrids=");
+            && !lower.contains("+nadgrids=")
+            && !lower.contains("+a=")
+            && !lower.contains("+b=")
+            && !lower.contains("+r=")
+            && !lower.contains("+rf=")
+            && !lower.contains("+f=");
         if is_plain_wgs84_lonlat {
             return Ok(Self {
                 kind: Proj4Kind::GeographicWgs84 {
