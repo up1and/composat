@@ -464,3 +464,79 @@ fn test_atomic_output_cleanup_and_overwrite() {
         other => panic!("unexpected decoded result: {other:?}"),
     }
 }
+
+#[test]
+fn test_geotiff_rejects_duplicate_and_missing_blocks() {
+    let dir = TempDir::new().unwrap();
+    let area = AreaDefinition::from_lonlat_bbox(
+        "block_validation",
+        "EPSG:4326",
+        [100.0, 20.0, 102.0, 22.0],
+        32,
+        32,
+    )
+    .unwrap();
+
+    // 1. Tiled (16x16, 4 tiles)
+    let tiled_opts = GeoTiffOptions {
+        layout: TiffLayout::Tiled {
+            tile_width: 16,
+            tile_height: 16,
+        },
+        compression: Compression::Deflate,
+        format: PixelFormat::Gray8 { nodata: 0 },
+        ..GeoTiffOptions::default()
+    };
+    let tile_data = vec![42u8; 16 * 16];
+    let tiled_path = dir.path().join("tiled_invalid.tif");
+    {
+        let mut w = GeoTiffWriter::create(&tiled_path, &area, tiled_opts).unwrap();
+        w.write_tile(0, 0, 16, 16, &tile_data).unwrap();
+        let dup_err = w.write_tile(0, 0, 16, 16, &tile_data).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate"),
+            "unexpected duplicate tile error: {dup_err}"
+        );
+    }
+    {
+        let mut w = GeoTiffWriter::create(&tiled_path, &area, tiled_opts).unwrap();
+        w.write_tile(0, 0, 16, 16, &tile_data).unwrap();
+        let inc_err = w.finish_owned().unwrap_err().to_string();
+        assert!(
+            inc_err.contains("incomplete") && inc_err.contains("missing 3/4"),
+            "unexpected incomplete tiled error: {inc_err}"
+        );
+    }
+    assert!(!tiled_path.exists());
+    assert!(list_composat_tmp_files(dir.path()).is_empty());
+
+    // 2. Stripped (rows_per_strip = 16, 2 strips)
+    let stripped_opts = GeoTiffOptions {
+        layout: TiffLayout::Stripped { rows_per_strip: 16 },
+        compression: Compression::Deflate,
+        format: PixelFormat::Gray8 { nodata: 0 },
+        ..GeoTiffOptions::default()
+    };
+    let strip_data = vec![99u8; 32 * 16];
+    let stripped_path = dir.path().join("stripped_invalid.tif");
+    {
+        let mut w = GeoTiffWriter::create(&stripped_path, &area, stripped_opts).unwrap();
+        w.write_tile(0, 0, 32, 16, &strip_data).unwrap();
+        let dup_err = w.write_tile(0, 0, 32, 16, &strip_data).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate"),
+            "unexpected duplicate strip error: {dup_err}"
+        );
+    }
+    {
+        let mut w = GeoTiffWriter::create(&stripped_path, &area, stripped_opts).unwrap();
+        w.write_tile(0, 0, 32, 16, &strip_data).unwrap();
+        let inc_err = w.finish_owned().unwrap_err().to_string();
+        assert!(
+            inc_err.contains("incomplete") && inc_err.contains("missing 1/2"),
+            "unexpected incomplete stripped error: {inc_err}"
+        );
+    }
+    assert!(!stripped_path.exists());
+    assert!(list_composat_tmp_files(dir.path()).is_empty());
+}

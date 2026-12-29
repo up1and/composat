@@ -16,6 +16,10 @@ use crate::writer::tiff_ifd::{
 };
 
 /// Default file-size threshold (~3.5 GB) above which `BigTiffMode::Auto` switches to BigTIFF.
+///
+/// Single-pass streaming `GeoTiffWriter` selects Classic vs BigTIFF upfront from the estimated
+/// uncompressed pixel size (`width * height * bpp`). For borderline incompressible or
+/// LZW-expanded images near the 4 GiB Classic TIFF limit, specify `BigTiffMode::Always`.
 pub const BIGTIFF_AUTO_THRESHOLD_BYTES: u64 = 3_500_000_000;
 
 /// Compression codec for GeoTIFF strips/tiles (all 100% pure Rust).
@@ -255,6 +259,10 @@ impl FromStr for TiffLayout {
 }
 
 /// Policy for Classic TIFF (32-bit offsets) vs BigTIFF (64-bit offsets).
+///
+/// Note: in `Auto` mode, single-pass streaming `GeoTiffWriter` chooses the header format
+/// upfront from `width * height * bpp` against `bigtiff_threshold_bytes` and cannot upgrade
+/// mid-stream. Use `Always` for borderline images near 4 GiB (e.g., high-entropy LZW).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BigTiffMode {
     #[default]
@@ -384,6 +392,11 @@ impl GeoTiffEncoder {
                 self.block_offsets.len()
             )));
         }
+        if self.block_offsets[block_index] != 0 {
+            return Err(ComposatError::Writer(format!(
+                "duplicate GeoTIFF block index {block_index}"
+            )));
+        }
         let spp = self.format.samples_per_pixel();
         let bpp = self.format.bytes_per_pixel();
         let expected_in = w * h * bpp;
@@ -442,6 +455,14 @@ impl GeoTiffEncoder {
     }
 
     pub fn finish(mut self) -> Result<()> {
+        let missing = self.block_offsets.iter().filter(|&&off| off == 0).count();
+        if missing > 0 {
+            return Err(ComposatError::Writer(format!(
+                "incomplete GeoTIFF output: missing {missing}/{} block(s)",
+                self.block_offsets.len()
+            )));
+        }
+
         let entries = build_ifd_entries(&IfdParams {
             width: self.width,
             height: self.height,
@@ -498,6 +519,12 @@ impl GeoTiffEncoder {
             0,
             self.bigtiff,
         )?;
+        if !self.bigtiff && self.write_pos > (u32::MAX as u64) {
+            return Err(ComposatError::Writer(format!(
+                "Classic TIFF file size {} exceeds 4 GB limit; enable BigTIFF",
+                self.write_pos
+            )));
+        }
         patch_first_ifd_offset(&mut self.writer, ifd_offset, self.bigtiff)?;
         self.writer.persist()?;
 
