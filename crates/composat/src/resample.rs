@@ -350,9 +350,14 @@ impl BandResampler {
             ResampleStrategy::NativeUpsample { ratio } => {
                 self.resample_native_ratio(tile, ratio, true, method, scratch, out)
             }
-            ResampleStrategy::NativeDownsample { ratio } => {
-                self.resample_native_ratio(tile, ratio, false, method, scratch, out)
-            }
+            ResampleStrategy::NativeDownsample { ratio } => match method {
+                ResampleMethod::Bilinear => {
+                    self.resample_native_downsample_box(tile, ratio, scratch, out)
+                }
+                ResampleMethod::Nearest => {
+                    self.resample_native_ratio(tile, ratio, false, method, scratch, out)
+                }
+            },
             ResampleStrategy::InverseProjection => {
                 let map = TileCoordMap::compute(&self.src_area, dst_area, tile, method)?;
                 self.resample_tile_with_map(&map, method, scratch, out)
@@ -541,6 +546,64 @@ impl BandResampler {
                             sample_bilinear_u16_lut(raw, bw, bh, l_x, l_y, &self.lut);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// NaN-safe `ratio × ratio` box-mean downsampling for native integer-ratio GEOS grids.
+    ///
+    /// Covers the full `ratio × ratio` source footprint of each destination pixel (preventing
+    /// 2×2 bilinear aliasing for `ratio >= 3` and eliminating corner-selection asymmetry at
+    /// Space Mask boundaries for `ratio == 2`).
+    fn resample_native_downsample_box(
+        &self,
+        tile: TileRect,
+        ratio: usize,
+        scratch: &mut ResampleScratch,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let sx0 = tile.x * ratio;
+        let sy0 = tile.y * ratio;
+        let bw = tile.width * ratio;
+        let bh = tile.height * ratio;
+        debug_assert!(
+            sx0 + bw <= self.src_area.width() && sy0 + bh <= self.src_area.height(),
+            "native downsample source rect [{sx0}..{}, {sy0}..{}] exceeds {}x{}",
+            sx0 + bw,
+            sy0 + bh,
+            self.src_area.width(),
+            self.src_area.height(),
+        );
+
+        let raw_len = bw * bh;
+        scratch.raw_u16.resize(raw_len, 0);
+        self.source
+            .read_rect_raw(sx0, sy0, bw, bh, &mut scratch.raw_u16[..raw_len])?;
+        let raw = &scratch.raw_u16[..raw_len];
+
+        for ly in 0..tile.height {
+            let src_y0 = ly * ratio;
+            let dst_row = ly * tile.width;
+            for lx in 0..tile.width {
+                let src_x0 = lx * ratio;
+                let mut sum = 0.0f64;
+                let mut valid = 0usize;
+                for ky in 0..ratio {
+                    let row_off = (src_y0 + ky) * bw + src_x0;
+                    for kx in 0..ratio {
+                        let v = self.lut.calibrate_pixel(raw[row_off + kx]) as f64;
+                        if v.is_finite() {
+                            sum += v;
+                            valid += 1;
+                        }
+                    }
+                }
+                out[dst_row + lx] = if valid > 0 {
+                    (sum / valid as f64) as f32
+                } else {
+                    f32::NAN
+                };
             }
         }
         Ok(())

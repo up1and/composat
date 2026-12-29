@@ -258,3 +258,233 @@ fn test_cross_projection_resample_4326_and_lcc_minimal_io() {
     assert!(out_far.iter().all(|v| v.is_nan()));
     assert_eq!(store.stats().segments_decompressed, 0);
 }
+
+#[test]
+fn test_native_downsample_box_mean_and_nan_safety() {
+    let tmp = TempDir::new().unwrap();
+    let dst_dim = 16usize;
+    let base_cfac = 148_800u32;
+
+    // B01: 16x16 target grid.
+    let px_b01 = vec![0u16; dst_dim * dst_dim];
+    write_synth_geos_band(
+        tmp.path(),
+        "B01_COARSE.DAT",
+        1,
+        dst_dim as u16,
+        dst_dim as u16,
+        base_cfac,
+        8.5,
+        &px_b01,
+    );
+
+    // B02: 32x32 (ratio = 2), block (3, 3) has v11 = Space Mask (65534 -> NaN).
+    let d2 = dst_dim * 2;
+    let mut px_b02 = vec![100u16; d2 * d2];
+    let bx0 = 3 * 2;
+    let by0 = 3 * 2;
+    px_b02[by0 * d2 + bx0] = 100;
+    px_b02[by0 * d2 + bx0 + 1] = 200;
+    px_b02[(by0 + 1) * d2 + bx0] = 300;
+    px_b02[(by0 + 1) * d2 + bx0 + 1] = 65534;
+    write_synth_geos_band(
+        tmp.path(),
+        "B02_R2.DAT",
+        2,
+        d2 as u16,
+        d2 as u16,
+        base_cfac * 2,
+        16.5,
+        &px_b02,
+    );
+
+    // B03: 48x48 (ratio = 3), center pixel = 900 (90.0%), outer 8 = 0 (0.0%) -> mean = 10.0%.
+    let d3 = dst_dim * 3;
+    let mut px_b03 = vec![0u16; d3 * d3];
+    for dy in 0..dst_dim {
+        for dx in 0..dst_dim {
+            px_b03[(dy * 3 + 1) * d3 + (dx * 3 + 1)] = 900;
+        }
+    }
+    write_synth_geos_band(
+        tmp.path(),
+        "B03_R3.DAT",
+        3,
+        d3 as u16,
+        d3 as u16,
+        base_cfac * 3,
+        24.5,
+        &px_b03,
+    );
+
+    // B04: 64x64 (ratio = 4), inner 2x2 = 1000 (100.0%), outer 12 = 200 (20.0%) -> mean = 40.0%.
+    let d4 = dst_dim * 4;
+    let mut px_b04 = vec![200u16; d4 * d4];
+    for dy in 0..dst_dim {
+        for dx in 0..dst_dim {
+            for ky in 1..=2 {
+                for kx in 1..=2 {
+                    px_b04[(dy * 4 + ky) * d4 + (dx * 4 + kx)] = 1000;
+                }
+            }
+        }
+    }
+    // Cell (5, 4): inner 2x2 set to Space Mask (65534) -> finite outer 12 mean = 20.0%.
+    for ky in 1..=2 {
+        for kx in 1..=2 {
+            px_b04[(4 * 4 + ky) * d4 + (5 * 4 + kx)] = 65534;
+        }
+    }
+    // Cell (6, 4): all 16 pixels set to Space Mask (65534) -> NaN.
+    for ky in 0..4 {
+        for kx in 0..4 {
+            px_b04[(4 * 4 + ky) * d4 + (6 * 4 + kx)] = 65534;
+        }
+    }
+    write_synth_geos_band(
+        tmp.path(),
+        "B04_R4.DAT",
+        4,
+        d4 as u16,
+        d4 as u16,
+        base_cfac * 4,
+        32.5,
+        &px_b04,
+    );
+
+    let ds = Arc::new(HsdDataset::from_dir(tmp.path()).unwrap());
+    let store = BandStore::new(ds, BandStoreMode::auto());
+
+    let r_dst = BandResampler::new(&store, &BandKey::new("B01"), CalibMode::Nominal).unwrap();
+    let r2 = BandResampler::new(&store, &BandKey::new("B02"), CalibMode::Nominal).unwrap();
+    let r3 = BandResampler::new(&store, &BandKey::new("B03"), CalibMode::Nominal).unwrap();
+    let r4 = BandResampler::new(&store, &BandKey::new("B04"), CalibMode::Nominal).unwrap();
+
+    assert_eq!(
+        detect_strategy(r2.src_area(), r_dst.src_area()),
+        ResampleStrategy::NativeDownsample { ratio: 2 }
+    );
+    assert_eq!(
+        detect_strategy(r3.src_area(), r_dst.src_area()),
+        ResampleStrategy::NativeDownsample { ratio: 3 }
+    );
+    assert_eq!(
+        detect_strategy(r4.src_area(), r_dst.src_area()),
+        ResampleStrategy::NativeDownsample { ratio: 4 }
+    );
+
+    let full_tile = TileRect::new(0, 0, dst_dim, dst_dim);
+    let mut scratch = ResampleScratch::new();
+
+    // Ratio 4: full tile Bilinear box-mean + NaN handling.
+    let mut out4 = vec![0.0f32; full_tile.pixel_count()];
+    r4.resample_tile(
+        r_dst.src_area(),
+        full_tile,
+        ResampleMethod::Bilinear,
+        &mut scratch,
+        &mut out4,
+    )
+    .unwrap();
+    for dy in 0..dst_dim {
+        for dx in 0..dst_dim {
+            let v = out4[dy * dst_dim + dx];
+            match (dx, dy) {
+                (5, 4) => assert!(
+                    (v - 20.0).abs() < 1e-4,
+                    "ratio=4 partial-NaN cell (5,4): expected 20.0, got {v}"
+                ),
+                (6, 4) => assert!(
+                    v.is_nan(),
+                    "ratio=4 all-NaN cell (6,4): expected NaN, got {v}"
+                ),
+                _ => assert!(
+                    (v - 40.0).abs() < 1e-4,
+                    "ratio=4 cell ({dx},{dy}): expected 40.0, got {v}"
+                ),
+            }
+        }
+    }
+
+    // Ratio 4: non-zero-origin sub-tile matches exact box-mean values.
+    let sub_tile = TileRect::new(4, 3, 6, 5);
+    let mut out4_sub = vec![0.0f32; sub_tile.pixel_count()];
+    r4.resample_tile(
+        r_dst.src_area(),
+        sub_tile,
+        ResampleMethod::Bilinear,
+        &mut scratch,
+        &mut out4_sub,
+    )
+    .unwrap();
+    for ly in 0..sub_tile.height {
+        for lx in 0..sub_tile.width {
+            let dx = sub_tile.x + lx;
+            let dy = sub_tile.y + ly;
+            let v = out4_sub[ly * sub_tile.width + lx];
+            match (dx, dy) {
+                (5, 4) => assert!(
+                    (v - 20.0).abs() < 1e-4,
+                    "ratio=4 sub-tile (5,4): expected 20.0, got {v}"
+                ),
+                (6, 4) => assert!(
+                    v.is_nan(),
+                    "ratio=4 sub-tile (6,4): expected NaN, got {v}"
+                ),
+                _ => assert!(
+                    (v - 40.0).abs() < 1e-4,
+                    "ratio=4 sub-tile ({dx},{dy}): expected 40.0, got {v}"
+                ),
+            }
+        }
+    }
+
+    // Ratio 4: Nearest still point-samples inner pixel (100.0), not box-mean (40.0).
+    let mut out4_nn = vec![0.0f32; full_tile.pixel_count()];
+    r4.resample_tile(
+        r_dst.src_area(),
+        full_tile,
+        ResampleMethod::Nearest,
+        &mut scratch,
+        &mut out4_nn,
+    )
+    .unwrap();
+    assert!(
+        (out4_nn[2 * dst_dim + 2] - 100.0).abs() < 1e-4,
+        "ratio=4 nearest cell (2,2): expected 100.0, got {}",
+        out4_nn[2 * dst_dim + 2]
+    );
+
+    // Ratio 3: full tile Bilinear box-mean averages all 9 pixels -> 10.0%.
+    let mut out3 = vec![0.0f32; full_tile.pixel_count()];
+    r3.resample_tile(
+        r_dst.src_area(),
+        full_tile,
+        ResampleMethod::Bilinear,
+        &mut scratch,
+        &mut out3,
+    )
+    .unwrap();
+    for (i, &v) in out3.iter().enumerate() {
+        assert!(
+            (v - 10.0).abs() < 1e-4,
+            "ratio=3 pixel {i}: expected 10.0, got {v}"
+        );
+    }
+
+    // Ratio 2: partial NaN at bottom-right corner v11 uses symmetric finite mean (20.0%).
+    let mut out2 = vec![0.0f32; full_tile.pixel_count()];
+    r2.resample_tile(
+        r_dst.src_area(),
+        full_tile,
+        ResampleMethod::Bilinear,
+        &mut scratch,
+        &mut out2,
+    )
+    .unwrap();
+    let v_nan_edge = out2[3 * dst_dim + 3];
+    assert!(
+        (v_nan_edge - 20.0).abs() < 1e-4,
+        "ratio=2 partial-NaN cell (3,3): expected 20.0, got {v_nan_edge}"
+    );
+}
