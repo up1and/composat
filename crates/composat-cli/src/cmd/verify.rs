@@ -14,6 +14,16 @@ use composat::{BandKey, BandStoreMode, CalibMode, ResampleMethod, SatelliteDatas
 
 use super::{AreaArgs, CliResult};
 
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let v: usize = s
+        .parse()
+        .map_err(|_| format!("invalid integer '{s}' (expected >= 1)"))?;
+    if v == 0 {
+        return Err("strip_rows must be >= 1".to_string());
+    }
+    Ok(v)
+}
+
 #[derive(Args)]
 pub struct VerifyReadArgs {
     /// Path to a directory (or file) containing satellite dataset files.
@@ -25,8 +35,8 @@ pub struct VerifyReadArgs {
     /// BandStore access mode (`auto`, `streaming`, `spill`, `memory`, or `chunk_cached`).
     #[arg(long, default_value = "auto")]
     pub mode: BandStoreMode,
-    /// Rows per strip/window.
-    #[arg(long, default_value_t = 256)]
+    /// Rows per strip/window (must be >= 1).
+    #[arg(long, default_value_t = 256, value_parser = parse_positive_usize)]
     pub strip_rows: usize,
     /// Memory budget (MiB) used by memory mode or LRU budget in spill/chunk-cached mode.
     #[arg(long, default_value_t = 512)]
@@ -55,6 +65,9 @@ pub struct VerifyGeoArgs {
 }
 
 pub fn run_read(args: VerifyReadArgs) -> CliResult {
+    if args.strip_rows == 0 {
+        return Err("strip_rows must be > 0".into());
+    }
     let t0 = Instant::now();
     let ds: Arc<dyn SatelliteDataset> = Scene::open(&args.input)?.dataset_arc();
     let meta = ds.band_meta(&args.band)?.clone();
@@ -402,5 +415,44 @@ fn accumulate_stats(
             }
             *sum_val += vd;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: VerifyReadArgs,
+    }
+
+    #[test]
+    fn clap_rejects_zero_strip_rows_and_accepts_positive() {
+        assert!(Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--strip-rows", "0"]).is_err());
+        let ok = Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--strip-rows", "128"])
+            .expect("positive strip_rows should parse");
+        assert_eq!(ok.args.strip_rows, 128);
+    }
+
+    #[test]
+    fn run_read_rejects_zero_strip_rows_immediately() {
+        let args = VerifyReadArgs {
+            input: PathBuf::from("/nonexistent"),
+            band: BandKey::new("B01"),
+            mode: BandStoreMode::auto(),
+            strip_rows: 0,
+            memory_limit_mb: 512,
+            cache_dir: None,
+            repeat: false,
+        };
+        let err = run_read(args).unwrap_err();
+        assert!(
+            err.to_string().contains("strip_rows"),
+            "unexpected error: {err}"
+        );
     }
 }
