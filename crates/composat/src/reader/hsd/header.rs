@@ -262,6 +262,25 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
         compression_flag: b2[9],
     };
 
+    if data.bits_per_pixel != 16 {
+        return Err(ComposatError::InvalidHsdHeader {
+            path: path.to_path_buf(),
+            message: format!(
+                "unsupported bits_per_pixel {} in Block #2 (only 16-bit HSD is supported)",
+                data.bits_per_pixel
+            ),
+        });
+    }
+    if data.compression_flag != 0 {
+        return Err(ComposatError::InvalidHsdHeader {
+            path: path.to_path_buf(),
+            message: format!(
+                "unsupported compression_flag {} in Block #2 (only uncompressed Block #12 is supported)",
+                data.compression_flag
+            ),
+        });
+    }
+
     // --- Block #3: Projection Information (127 bytes) ---
     let mut b3 = [0u8; BLOCK3_LEN];
     read_exact_checked(reader, &mut b3, path, "Block #3")?;
@@ -416,17 +435,15 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     skip_bytes(reader, remaining, path, "Blocks #8..#11")?;
 
     // Validate expected payload byte length for 16-bit uncompressed image data.
-    if data.bits_per_pixel == 16 {
-        let expected_data_len = (data.num_cols as u64) * (data.num_lines as u64) * 2;
-        if basic.total_data_length as u64 != expected_data_len {
-            return Err(ComposatError::InvalidHeaderLength {
-                path: path.to_path_buf(),
-                message: format!(
-                    "total_data_length {} != {}x{}x2 ({})",
-                    basic.total_data_length, data.num_cols, data.num_lines, expected_data_len
-                ),
-            });
-        }
+    let expected_data_len = (data.num_cols as u64) * (data.num_lines as u64) * 2;
+    if basic.total_data_length as u64 != expected_data_len {
+        return Err(ComposatError::InvalidHeaderLength {
+            path: path.to_path_buf(),
+            message: format!(
+                "total_data_length {} != {}x{}x2 ({})",
+                basic.total_data_length, data.num_cols, data.num_lines, expected_data_len
+            ),
+        });
     }
 
     Ok(HsdHeader {

@@ -1,6 +1,60 @@
 use crate::band::{BandKey, CalibMode, CalibrationLut, CalibrationTarget, PhysicalQuantity};
 use crate::error::{Result, ComposatError};
 
+/// Return `true` when all four GOES-R ABI Planck constants are present, finite, and valid.
+pub(crate) fn has_valid_planck_constants(
+    fk1: Option<f64>,
+    fk2: Option<f64>,
+    bc1: Option<f64>,
+    bc2: Option<f64>,
+) -> bool {
+    matches!(
+        (fk1, fk2, bc1, bc2),
+        (Some(fk1), Some(fk2), Some(bc1), Some(bc2))
+            if fk1.is_finite()
+                && fk1 > 0.0
+                && fk2.is_finite()
+                && fk2 > 0.0
+                && bc1.is_finite()
+                && bc2.is_finite()
+                && bc2 != 0.0
+    )
+}
+
+fn validate_planck_constants(
+    band: &BandKey,
+    fk1: Option<f64>,
+    fk2: Option<f64>,
+    bc1: Option<f64>,
+    bc2: Option<f64>,
+) -> Result<(f64, f64, f64, f64)> {
+    let fk1 = fk1.ok_or_else(|| ComposatError::Calibration {
+        band: band.clone(),
+        message: "missing planck_fk1 for IR band".to_string(),
+    })?;
+    let fk2 = fk2.ok_or_else(|| ComposatError::Calibration {
+        band: band.clone(),
+        message: "missing planck_fk2 for IR band".to_string(),
+    })?;
+    let bc1 = bc1.ok_or_else(|| ComposatError::Calibration {
+        band: band.clone(),
+        message: "missing planck_bc1 for IR band".to_string(),
+    })?;
+    let bc2 = bc2.ok_or_else(|| ComposatError::Calibration {
+        band: band.clone(),
+        message: "missing planck_bc2 for IR band".to_string(),
+    })?;
+    if !has_valid_planck_constants(Some(fk1), Some(fk2), Some(bc1), Some(bc2)) {
+        return Err(ComposatError::Calibration {
+            band: band.clone(),
+            message: format!(
+                "invalid Planck constants (fk1={fk1}, fk2={fk2}, bc1={bc1}, bc2={bc2})"
+            ),
+        });
+    }
+    Ok((fk1, fk2, bc1, bc2))
+}
+
 /// Radiometric calibration parameters extracted from a GOES-R ABI L1b NetCDF-4 file.
 #[derive(Clone, Debug)]
 pub struct AbiCalibParams {
@@ -83,38 +137,13 @@ impl AbiCalibParams {
         };
 
         let (fk1, fk2, bc1, bc2) = if matches!(target, CalibrationTarget::Physical) && !self.is_vnir {
-            let fk1 = self.planck_fk1.ok_or_else(|| ComposatError::Calibration {
-                band: self.band.clone(),
-                message: "missing planck_fk1 for IR band".to_string(),
-            })?;
-            let fk2 = self.planck_fk2.ok_or_else(|| ComposatError::Calibration {
-                band: self.band.clone(),
-                message: "missing planck_fk2 for IR band".to_string(),
-            })?;
-            let bc1 = self.planck_bc1.ok_or_else(|| ComposatError::Calibration {
-                band: self.band.clone(),
-                message: "missing planck_bc1 for IR band".to_string(),
-            })?;
-            let bc2 = self.planck_bc2.ok_or_else(|| ComposatError::Calibration {
-                band: self.band.clone(),
-                message: "missing planck_bc2 for IR band".to_string(),
-            })?;
-            if !fk1.is_finite()
-                || fk1 <= 0.0
-                || !fk2.is_finite()
-                || fk2 <= 0.0
-                || !bc1.is_finite()
-                || !bc2.is_finite()
-                || bc2 == 0.0
-            {
-                return Err(ComposatError::Calibration {
-                    band: self.band.clone(),
-                    message: format!(
-                        "invalid Planck constants (fk1={fk1}, fk2={fk2}, bc1={bc1}, bc2={bc2})"
-                    ),
-                });
-            }
-            (fk1, fk2, bc1, bc2)
+            validate_planck_constants(
+                &self.band,
+                self.planck_fk1,
+                self.planck_fk2,
+                self.planck_bc1,
+                self.planck_bc2,
+            )?
         } else {
             (0.0, 0.0, 0.0, 1.0)
         };

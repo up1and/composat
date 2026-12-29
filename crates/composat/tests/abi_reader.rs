@@ -553,3 +553,157 @@ fn test_abi_filters_netcdf_fill_sentinels_for_calibration_scalars() {
         "expected error mentioning planck_bc1, got: {err}"
     );
 }
+
+#[test]
+fn test_abi_discovery_requires_valid_bc1_bc2_for_planck_classification() {
+    let dir = tempfile::tempdir().unwrap();
+    let width = 8usize;
+    let height = 8usize;
+    let rad_data = vec![100_i16; width * height];
+    let step_rad = 0.000056_f64;
+    let x_raw: Vec<i16> = (0..width).map(|i| i as i16).collect();
+    let y_raw: Vec<i16> = (0..height).map(|i| i as i16).collect();
+    let x_offset = -0.5 * ((width - 1) as f64) * step_rad;
+    let y_offset = 0.5 * ((height - 1) as f64) * step_rad;
+
+    let base_builder = |band_id: i32, wavelength_um: f64, scale_factor: f64, add_offset: f64, units: &str| {
+        Hdf5Builder::new()
+            .attribute(AttributeBuilder::fixed_string("platform_ID", "G19"))
+            .attribute(AttributeBuilder::fixed_string("scene_id", "Full Disk"))
+            .dataset(DatasetBuilder::typed_data("band_id", vec![1], &[band_id]).unwrap())
+            .dataset(
+                DatasetBuilder::typed_data("band_wavelength", vec![1], &[wavelength_um]).unwrap(),
+            )
+            .dataset(DatasetBuilder::typed_data("t", vec![1], &[829_065_900.0_f64]).unwrap())
+            .dataset(
+                DatasetBuilder::typed_data("x", vec![width as u64], &x_raw)
+                    .unwrap()
+                    .attribute(AttributeBuilder::scalar("scale_factor", step_rad).unwrap())
+                    .attribute(AttributeBuilder::scalar("add_offset", x_offset).unwrap())
+                    .attribute(AttributeBuilder::fixed_string("units", "rad")),
+            )
+            .dataset(
+                DatasetBuilder::typed_data("y", vec![height as u64], &y_raw)
+                    .unwrap()
+                    .attribute(AttributeBuilder::scalar("scale_factor", -step_rad).unwrap())
+                    .attribute(AttributeBuilder::scalar("add_offset", y_offset).unwrap())
+                    .attribute(AttributeBuilder::fixed_string("units", "rad")),
+            )
+            .dataset(
+                DatasetBuilder::typed_data("goes_imager_projection", vec![1], &[0_i32])
+                    .unwrap()
+                    .attribute(
+                        AttributeBuilder::scalar("longitude_of_projection_origin", -75.0_f64)
+                            .unwrap(),
+                    )
+                    .attribute(
+                        AttributeBuilder::scalar("perspective_point_height", 35_786_023.0_f64)
+                            .unwrap(),
+                    )
+                    .attribute(
+                        AttributeBuilder::scalar("semi_major_axis", 6_378_137.0_f64).unwrap(),
+                    )
+                    .attribute(
+                        AttributeBuilder::scalar("semi_minor_axis", 6_356_752.31414_f64).unwrap(),
+                    )
+                    .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", "x")),
+            )
+            .dataset(
+                DatasetBuilder::typed_data("Rad", vec![height as u64, width as u64], &rad_data)
+                    .unwrap()
+                    .attribute(AttributeBuilder::scalar("scale_factor", scale_factor).unwrap())
+                    .attribute(AttributeBuilder::scalar("add_offset", add_offset).unwrap())
+                    .attribute(AttributeBuilder::scalar("_FillValue", -1_i64).unwrap())
+                    .attribute(AttributeBuilder::vector("valid_range", &[0_i64, 4095_i64]).unwrap())
+                    .attribute(AttributeBuilder::fixed_string("_Unsigned", "true"))
+                    .attribute(AttributeBuilder::fixed_string("units", units)),
+            )
+    };
+
+    // VNIR C02 with positive fk1/fk2 but invalid bc2 = 0.0 -> still classified as VNIR.
+    let c02_zero_bc2 = dir.path().join("OR_ABI-L1b-RadF-M6C02_G19_zero_bc2.nc");
+    let bytes_zero_bc2 = base_builder(2, 0.64, 0.5, 0.0, "W m-2 sr-1 um-1")
+        .dataset(DatasetBuilder::typed_data("kappa0", vec![1], &[0.002_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[0.0755_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.0_f64]).unwrap())
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    std::fs::write(&c02_zero_bc2, bytes_zero_bc2).unwrap();
+
+    // VNIR C02 with positive fk1/fk2 and missing bc1 -> still classified as VNIR.
+    let c02_missing_bc1 = dir.path().join("OR_ABI-L1b-RadF-M6C02_G19_missing_bc1.nc");
+    let bytes_missing_bc1 = base_builder(2, 0.64, 0.5, 0.0, "W m-2 sr-1 um-1")
+        .dataset(DatasetBuilder::typed_data("kappa0", vec![1], &[0.002_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.99975_f64]).unwrap())
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    std::fs::write(&c02_missing_bc1, bytes_missing_bc1).unwrap();
+
+    for path in [&c02_zero_bc2, &c02_missing_bc1] {
+        let ds = Arc::new(AbiDataset::from_files(&[path.clone()]).unwrap());
+        let c02 = BandKey::new("C02");
+        assert_eq!(
+            ds.band_meta(&c02).unwrap().quantity,
+            PhysicalQuantity::ReflectancePercent
+        );
+        let store = BandStore::new(
+            ds,
+            BandStoreMode::ChunkCached {
+                lru_budget_bytes: 8 * 1024 * 1024,
+            },
+        );
+        let lut = store
+            .open_band(&c02)
+            .unwrap()
+            .build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)
+            .unwrap();
+        // dn = 100 -> rad = 50.0 -> refl = 50.0 * 0.002 * 100.0 = 10.0%
+        assert!((lut.calibrate_pixel(100) - 10.0).abs() < 1e-4);
+    }
+
+    // IR C13 with invalid planck_bc2 = 0.0 -> classified as IR, Radiance works, Physical errors.
+    let c13_path = dir.path().join("OR_ABI-L1b-RadF-M6C13_G19_zero_bc2.nc");
+    let c13_bytes = base_builder(13, 10.33, 0.05, -1.0, "mW m-2 sr-1 (cm-1)-1")
+        .dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[0.0755_f64]).unwrap())
+        .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.0_f64]).unwrap())
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    std::fs::write(&c13_path, c13_bytes).unwrap();
+
+    let ds = Arc::new(AbiDataset::from_files(&[c13_path]).unwrap());
+    let c13 = BandKey::new("C13");
+    assert_eq!(
+        ds.band_meta(&c13).unwrap().quantity,
+        PhysicalQuantity::BrightnessTemperatureK
+    );
+    let store = BandStore::new(
+        ds,
+        BandStoreMode::ChunkCached {
+            lru_budget_bytes: 8 * 1024 * 1024,
+        },
+    );
+    let src = store.open_band(&c13).unwrap();
+    assert!(src
+        .build_calibrator(CalibMode::Nominal, CalibrationTarget::Radiance)
+        .is_ok());
+    let err = match src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical) {
+        Ok(_) => panic!("C13 physical LUT should fail when planck_bc2 is 0.0"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("Planck"),
+        "expected error mentioning Planck, got: {err}"
+    );
+}

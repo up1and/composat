@@ -884,3 +884,268 @@ fn test_memory_bounded_failed_decompression_releases_budget() {
     assert_eq!(st_after_ok.bytes_spilled, 0);
     assert_eq!(st_after_ok.segments_decompressed, 1);
 }
+
+#[test]
+fn test_hsd_rejects_unsupported_bpp_and_compression_flag() {
+    use std::io::Cursor;
+    use composat::reader::hsd::header::parse_hsd_header;
+
+    let base = build_synthetic_hsd(&SyntheticSegment {
+        band_number: 13,
+        byte_order: ByteOrder::LittleEndian,
+        num_cols: 2,
+        num_lines: 2,
+        total_segments: 1,
+        segment_seq_no: 1,
+        first_line_no: 1,
+        extra_header_bytes: 0,
+        pixels: vec![10, 20, 30, 40],
+        central_wavelength_um: 10.4,
+        gain: -0.005,
+        offset: 18.0,
+        rad_to_albedo: 0.0,
+        cali_gain: 0.0,
+        cali_offset: 0.0,
+        coeff_update_time_mjd: 0.0,
+        c0: 0.0,
+        c1: 1.0,
+        c2: 0.0,
+    });
+
+    // Mutate Block #2 bits_per_pixel to 8.
+    let mut bad_bpp = base.clone();
+    bad_bpp[BLOCK1_LEN + 3..BLOCK1_LEN + 5].copy_from_slice(&8u16.to_le_bytes());
+    let err = parse_hsd_header(&mut Cursor::new(&bad_bpp), Path::new("bad_bpp.DAT")).unwrap_err();
+    match err {
+        ComposatError::InvalidHsdHeader { message, .. } => {
+            assert!(message.contains("bits_per_pixel"), "unexpected message: {message}");
+        }
+        other => panic!("expected InvalidHsdHeader, got {other:?}"),
+    }
+
+    // Mutate Block #2 compression_flag to 1 (gzip) and 2 (bzip2).
+    for flag in [1u8, 2u8] {
+        let mut bad_comp = base.clone();
+        bad_comp[BLOCK1_LEN + 9] = flag;
+        let err =
+            parse_hsd_header(&mut Cursor::new(&bad_comp), Path::new("bad_comp.DAT")).unwrap_err();
+        match err {
+            ComposatError::InvalidHsdHeader { message, .. } => {
+                assert!(
+                    message.contains("compression_flag"),
+                    "unexpected message for flag {flag}: {message}"
+                );
+            }
+            other => panic!("expected InvalidHsdHeader for flag {flag}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_hsd_calibration_validates_constants_and_guards_outputs() {
+    use composat::band::CalibrationTarget;
+    use composat::reader::hsd::header::{
+        BandCalibrationHeader, CalibrationInfo, IrCalibration, VnirCalibration,
+    };
+
+    let vnir_info = |gain: f64, offset: f64, rad_to_albedo: f64| CalibrationInfo {
+        band_number: 1,
+        central_wavelength_um: 0.47,
+        valid_bits_per_pixel: 11,
+        error_pixel_count: 65535,
+        outside_scan_count: 65534,
+        gain,
+        offset,
+        band_specific: BandCalibrationHeader::Vnir(VnirCalibration {
+            rad_to_albedo,
+            coeff_update_time_mjd: 0.0,
+            cali_gain: gain,
+            cali_offset: offset,
+        }),
+    };
+
+    // VNIR rejects non-finite gain/offset for both Physical and Radiance.
+    for (g, o) in [(f64::NAN, 0.0), (f64::INFINITY, 0.0), (0.1, f64::NAN)] {
+        assert!(matches!(
+            Calibrator::from_calib_info_with_target(
+                BandKey::new("B01"),
+                &vnir_info(g, o, 0.002),
+                CalibMode::Nominal,
+                CalibrationTarget::Physical
+            ),
+            Err(ComposatError::Calibration { .. })
+        ));
+        assert!(matches!(
+            Calibrator::from_calib_info_with_target(
+                BandKey::new("B01"),
+                &vnir_info(g, o, 0.002),
+                CalibMode::Nominal,
+                CalibrationTarget::Radiance
+            ),
+            Err(ComposatError::Calibration { .. })
+        ));
+    }
+
+    // VNIR rejects invalid rad_to_albedo for Physical, allows Radiance.
+    for rta in [f64::NAN, 0.0, -0.1] {
+        assert!(matches!(
+            Calibrator::from_calib_info_with_target(
+                BandKey::new("B01"),
+                &vnir_info(0.1, 0.0, rta),
+                CalibMode::Nominal,
+                CalibrationTarget::Physical
+            ),
+            Err(ComposatError::Calibration { .. })
+        ));
+        assert!(Calibrator::from_calib_info_with_target(
+            BandKey::new("B01"),
+            &vnir_info(0.1, 0.0, rta),
+            CalibMode::Nominal,
+            CalibrationTarget::Radiance
+        )
+        .is_ok());
+    }
+
+    // VNIR and Radiance f64 -> f32 overflow returns NaN rather than Inf.
+    let overflow_vnir = Calibrator::from_calib_info_with_target(
+        BandKey::new("B01"),
+        &vnir_info(1e36, 0.0, 1.0),
+        CalibMode::Nominal,
+        CalibrationTarget::Physical,
+    )
+    .unwrap();
+    assert!(overflow_vnir.calibrate_pixel_exact(1000).is_nan());
+    let overflow_rad = Calibrator::from_calib_info_with_target(
+        BandKey::new("B01"),
+        &vnir_info(1e36, 0.0, 1.0),
+        CalibMode::Nominal,
+        CalibrationTarget::Radiance,
+    )
+    .unwrap();
+    assert!(overflow_rad.calibrate_pixel_exact(1000).is_nan());
+
+    let ir_info = |gain: f64,
+                   offset: f64,
+                   c0: f64,
+                   c1: f64,
+                   c2: f64,
+                   c_light: f64,
+                   h_planck: f64,
+                   k_boltzmann: f64| CalibrationInfo {
+        band_number: 13,
+        central_wavelength_um: 10.41,
+        valid_bits_per_pixel: 12,
+        error_pixel_count: 65535,
+        outside_scan_count: 65534,
+        gain,
+        offset,
+        band_specific: BandCalibrationHeader::Ir(IrCalibration {
+            c0_rad2tb: c0,
+            c1_rad2tb: c1,
+            c2_rad2tb: c2,
+            c0_tb2rad: 0.0,
+            c1_tb2rad: 1.0,
+            c2_tb2rad: 0.0,
+            speed_of_light: c_light,
+            planck_constant: h_planck,
+            boltzmann_constant: k_boltzmann,
+        }),
+    };
+    let c0_phys = 299_792_458.0;
+    let h0_phys = 6.626_069_57e-34;
+    let k0_phys = 1.380_648_8e-23;
+
+    // IR rejects non-finite gain/offset for both targets.
+    assert!(matches!(
+        Calibrator::from_calib_info_with_target(
+            BandKey::new("B13"),
+            &ir_info(f64::NAN, 0.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
+            CalibMode::Nominal,
+            CalibrationTarget::Physical
+        ),
+        Err(ComposatError::Calibration { .. })
+    ));
+    assert!(matches!(
+        Calibrator::from_calib_info_with_target(
+            BandKey::new("B13"),
+            &ir_info(0.0, f64::INFINITY, 0.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
+            CalibMode::Nominal,
+            CalibrationTarget::Radiance
+        ),
+        Err(ComposatError::Calibration { .. })
+    ));
+
+    // IR rejects non-finite c0/c1/c2 and invalid Planck constants for Physical, allows Radiance.
+    for bad in [
+        ir_info(0.0, 10.0, f64::NAN, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, f64::INFINITY, 0.0, c0_phys, h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, f64::NEG_INFINITY, c0_phys, h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, 0.0, h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, -c0_phys, h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, f64::NAN, h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, 0.0, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, -h0_phys, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, f64::NAN, k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, 0.0),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, -k0_phys),
+        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, f64::NAN),
+    ] {
+        assert!(matches!(
+            Calibrator::from_calib_info_with_target(
+                BandKey::new("B13"),
+                &bad,
+                CalibMode::Nominal,
+                CalibrationTarget::Physical
+            ),
+            Err(ComposatError::Calibration { .. })
+        ));
+        assert!(Calibrator::from_calib_info_with_target(
+            BandKey::new("B13"),
+            &bad,
+            CalibMode::Nominal,
+            CalibrationTarget::Radiance
+        )
+        .is_ok());
+    }
+
+    // Extreme radiance causing ratio == 1.0 (ln == 0.0) returns NaN.
+    let extreme_rad_cal = Calibrator::from_calib_info_with_target(
+        BandKey::new("B13"),
+        &ir_info(0.0, 1e300, 0.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
+        CalibMode::Nominal,
+        CalibrationTarget::Physical,
+    )
+    .unwrap();
+    assert!(extreme_rad_cal.calibrate_pixel_exact(1).is_nan());
+
+    // Negative BT returns NaN.
+    let neg_bt_cal = Calibrator::from_calib_info_with_target(
+        BandKey::new("B13"),
+        &ir_info(-0.005, 18.0, -1000.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
+        CalibMode::Nominal,
+        CalibrationTarget::Physical,
+    )
+    .unwrap();
+    assert!(neg_bt_cal.calibrate_pixel_exact(2000).is_nan());
+
+    // Normal IR count matches direct Planck inversion within 1e-4 K.
+    let normal_cal = Calibrator::from_calib_info_with_target(
+        BandKey::new("B13"),
+        &ir_info(-0.005, 18.0, -0.1, 1.0005, 0.0, c0_phys, h0_phys, k0_phys),
+        CalibMode::Nominal,
+        CalibrationTarget::Physical,
+    )
+    .unwrap();
+    let rad = -0.005_f64 * 2000.0 + 18.0;
+    let rad_si = rad * 1e6;
+    let wl_m = 10.41e-6_f64;
+    let c1_p = 2.0 * h0_phys * c0_phys * c0_phys;
+    let c2_p = h0_phys * c0_phys / k0_phys;
+    let te = c2_p / (wl_m * (1.0 + c1_p / (wl_m.powi(5) * rad_si)).ln());
+    let expected_bt = -0.1 + 1.0005 * te;
+    let actual_bt = normal_cal.calibrate_pixel_exact(2000) as f64;
+    assert!(
+        (actual_bt - expected_bt).abs() < 1e-4,
+        "expected BT {expected_bt}, got {actual_bt}"
+    );
+}

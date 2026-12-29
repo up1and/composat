@@ -22,13 +22,11 @@ enum CalibratorKind {
         rad_to_albedo: f64,
     },
     Ir {
-        wavelength_m: f64,
         c0: f64,
         c1: f64,
         c2: f64,
-        c_light: f64,
-        h_planck: f64,
-        k_boltzmann: f64,
+        c1_over_wl5_um: f64,
+        c2_over_wl: f64,
     },
 }
 
@@ -65,6 +63,7 @@ impl Calibrator {
         mode: CalibMode,
         target: CalibrationTarget,
     ) -> Result<Self> {
+        let is_physical = matches!(target, CalibrationTarget::Physical);
         let (gain, offset, kind) = match &calib.band_specific {
             BandCalibrationHeader::Vnir(v) => {
                 let use_update = matches!(mode, CalibMode::Update)
@@ -77,6 +76,18 @@ impl Calibrator {
                 } else {
                     (calib.gain, calib.offset)
                 };
+                if !g.is_finite() || !o.is_finite() {
+                    return Err(ComposatError::Calibration {
+                        band,
+                        message: format!("non-finite gain/offset ({g}, {o})"),
+                    });
+                }
+                if is_physical && (!v.rad_to_albedo.is_finite() || v.rad_to_albedo <= 0.0) {
+                    return Err(ComposatError::Calibration {
+                        band,
+                        message: format!("invalid rad_to_albedo {}", v.rad_to_albedo),
+                    });
+                }
                 (
                     g,
                     o,
@@ -86,6 +97,15 @@ impl Calibrator {
                 )
             }
             BandCalibrationHeader::Ir(ir) => {
+                if !calib.gain.is_finite() || !calib.offset.is_finite() {
+                    return Err(ComposatError::Calibration {
+                        band,
+                        message: format!(
+                            "non-finite gain/offset ({}, {})",
+                            calib.gain, calib.offset
+                        ),
+                    });
+                }
                 let wavelength_m = calib.central_wavelength_um * 1e-6;
                 if !wavelength_m.is_finite() || wavelength_m <= 0.0 {
                     return Err(ComposatError::Calibration {
@@ -96,17 +116,66 @@ impl Calibrator {
                         ),
                     });
                 }
+                let (c1_over_wl5_um, c2_over_wl) = if is_physical {
+                    if !ir.c0_rad2tb.is_finite()
+                        || !ir.c1_rad2tb.is_finite()
+                        || !ir.c2_rad2tb.is_finite()
+                    {
+                        return Err(ComposatError::Calibration {
+                            band,
+                            message: format!(
+                                "non-finite IR rad2tb coefficients (c0={}, c1={}, c2={})",
+                                ir.c0_rad2tb, ir.c1_rad2tb, ir.c2_rad2tb
+                            ),
+                        });
+                    }
+                    if !ir.speed_of_light.is_finite()
+                        || ir.speed_of_light <= 0.0
+                        || !ir.planck_constant.is_finite()
+                        || ir.planck_constant <= 0.0
+                        || !ir.boltzmann_constant.is_finite()
+                        || ir.boltzmann_constant <= 0.0
+                    {
+                        return Err(ComposatError::Calibration {
+                            band,
+                            message: format!(
+                                "invalid Planck constants (c={}, h={}, k={})",
+                                ir.speed_of_light, ir.planck_constant, ir.boltzmann_constant
+                            ),
+                        });
+                    }
+                    // Precompute loop-invariant Planck terms; rad_si = rad * 1e6.
+                    let c1_planck =
+                        2.0 * ir.planck_constant * ir.speed_of_light * ir.speed_of_light;
+                    let c2_planck = ir.planck_constant * ir.speed_of_light / ir.boltzmann_constant;
+                    let wl5 = wavelength_m.powi(5);
+                    let c1_over_wl5_um = c1_planck / (wl5 * 1e6);
+                    let c2_over_wl = c2_planck / wavelength_m;
+                    if !c1_over_wl5_um.is_finite()
+                        || c1_over_wl5_um <= 0.0
+                        || !c2_over_wl.is_finite()
+                        || c2_over_wl <= 0.0
+                    {
+                        return Err(ComposatError::Calibration {
+                            band,
+                            message: format!(
+                                "invalid derived Planck terms (c1_over_wl5_um={c1_over_wl5_um}, c2_over_wl={c2_over_wl})"
+                            ),
+                        });
+                    }
+                    (c1_over_wl5_um, c2_over_wl)
+                } else {
+                    (0.0, 0.0)
+                };
                 (
                     calib.gain,
                     calib.offset,
                     CalibratorKind::Ir {
-                        wavelength_m,
                         c0: ir.c0_rad2tb,
                         c1: ir.c1_rad2tb,
                         c2: ir.c2_rad2tb,
-                        c_light: ir.speed_of_light,
-                        h_planck: ir.planck_constant,
-                        k_boltzmann: ir.boltzmann_constant,
+                        c1_over_wl5_um,
+                        c2_over_wl,
                     },
                 )
             }
@@ -165,32 +234,43 @@ impl Calibrator {
         }
         let rad = self.gain * (count as f64) + self.offset;
         if matches!(self.target, CalibrationTarget::Radiance) {
-            return if rad.is_finite() {
-                rad as f32
-            } else {
-                f32::NAN
-            };
+            let v = rad as f32;
+            return if v.is_finite() { v } else { f32::NAN };
         }
         match self.kind {
-            CalibratorKind::Vnir { rad_to_albedo } => (rad_to_albedo * rad * 100.0) as f32,
+            CalibratorKind::Vnir { rad_to_albedo } => {
+                let refl = (rad_to_albedo * rad * 100.0) as f32;
+                if refl.is_finite() {
+                    refl
+                } else {
+                    f32::NAN
+                }
+            }
             CalibratorKind::Ir {
-                wavelength_m,
                 c0,
                 c1,
                 c2,
-                c_light,
-                h_planck,
-                k_boltzmann,
+                c1_over_wl5_um,
+                c2_over_wl,
             } => {
                 if !rad.is_finite() || rad <= 0.0 {
                     return f32::NAN;
                 }
-                let rad_si = rad * 1e6; // W m^-2 sr^-1 um^-1 -> W m^-2 sr^-1 m^-1
-                let c1_planck = 2.0 * h_planck * c_light * c_light;
-                let c2_planck = h_planck * c_light / k_boltzmann;
-                let wl5 = wavelength_m.powi(5);
-                let te = c2_planck / (wavelength_m * (1.0 + c1_planck / (wl5 * rad_si)).ln());
-                (c0 + c1 * te + c2 * te * te) as f32
+                let ratio = 1.0 + c1_over_wl5_um / rad;
+                if !ratio.is_finite() || ratio <= 1.0 {
+                    return f32::NAN;
+                }
+                let denom = ratio.ln();
+                if !denom.is_finite() || denom <= 0.0 {
+                    return f32::NAN;
+                }
+                let te = c2_over_wl / denom;
+                let bt = (c0 + c1 * te + c2 * te * te) as f32;
+                if bt.is_finite() && bt > 0.0 {
+                    bt
+                } else {
+                    f32::NAN
+                }
             }
         }
     }

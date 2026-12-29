@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::band::{BandKey, BandMeta, ByteOrder, PhysicalQuantity, SensorKind};
 use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
-use crate::reader::abi::calibration::AbiCalibParams;
+use crate::reader::abi::calibration::{has_valid_planck_constants, AbiCalibParams};
 use crate::reader::abi::source::AbiBandSource;
 use crate::reader::hdf5_util::{
     attr_f64, attr_i64, attr_i64_pair, attr_string, chunk_shape_2d, h5_err,
@@ -234,8 +234,8 @@ pub fn parse_abi_band_file(path: impl AsRef<Path>) -> Result<AbiBandFile> {
     let planck_bc2 = read_valid_scalar_f64(&file, path, "planck_bc2")?;
 
     let has_valid_kappa0 = kappa0.is_some_and(|k| k.is_finite() && k > 0.0);
-    let has_valid_planck = planck_fk1.is_some_and(|v| v.is_finite() && v > 0.0)
-        && planck_fk2.is_some_and(|v| v.is_finite() && v > 0.0);
+    let has_valid_planck =
+        has_valid_planck_constants(planck_fk1, planck_fk2, planck_bc1, planck_bc2);
     let is_vnir = if has_valid_planck || rad_is_wavenumber {
         false
     } else {
