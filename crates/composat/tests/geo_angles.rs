@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use composat::geo::{
     compute_tile_angles, pixel_angles, relative_azimuth_deg, satellite_angles, solar_angles,
-    solar_position_from_mjd, GeosProjection, SatellitePosition, SolarPosition,
-    DEFAULT_ANGLE_COARSE_STEP,
+    solar_position_from_mjd, sun_earth_distance_au, GeosProjection, SatellitePosition,
+    SolarPosition, DEFAULT_ANGLE_COARSE_STEP,
 };
 use composat::resample::TileRect;
 use composat::AreaDefinition;
@@ -147,4 +147,22 @@ fn test_tile_angles_coarse_grid_accuracy_interior_subpoint_and_limb() {
             "{label}: max errs sunz={max_sunz_err:.4}, satz={max_satz_err:.4}, azi={max_azi_err:.4}"
         );
     }
+}
+
+#[test]
+fn test_sun_earth_distance_au_perihelion_aphelion_and_fallback() {
+    // 2026-01-03T17:15Z (perihelion) -> MJD ~61043.7
+    let d_peri = sun_earth_distance_au(61_043.7);
+    assert!(
+        (0.983..0.984).contains(&d_peri),
+        "perihelion distance={d_peri}"
+    );
+    // 2026-07-06T17:30Z (aphelion) -> MJD ~61227.7
+    let d_aphe = sun_earth_distance_au(61_227.7);
+    assert!(
+        (1.016..1.017).contains(&d_aphe),
+        "aphelion distance={d_aphe}"
+    );
+    assert_eq!(sun_earth_distance_au(f64::NAN), 1.0);
+    assert_eq!(sun_earth_distance_au(f64::INFINITY), 1.0);
 }

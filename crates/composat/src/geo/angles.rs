@@ -120,6 +120,29 @@ pub fn solar_position_from_mjd(mjd: f64) -> SolarPosition {
     }
 }
 
+/// Compute the Earth–Sun distance in Astronomical Units (AU) from Modified Julian Date (UTC).
+///
+/// Uses the Meeus Chapter 25 analytical ephemeris (~1e-5 AU accuracy).
+/// Returns `1.0` if `mjd` is non-finite.
+pub fn sun_earth_distance_au(mjd: f64) -> f64 {
+    if !mjd.is_finite() {
+        return 1.0;
+    }
+    let d = mjd - 51_544.5;
+    let t = d / 36_525.0;
+
+    // Mean anomaly of the Sun (degrees) and equation of center (degrees).
+    let m = (357.529_11 + t * (35_999.050_29 - t * 0.000_153_7)).rem_euclid(360.0);
+    let m_rad = m.to_radians();
+    let c = (1.914_602 - t * (0.004_817 + 0.000_014 * t)) * m_rad.sin()
+        + (0.019_993 - 0.000_101 * t) * (2.0 * m_rad).sin()
+        + 0.000_289 * (3.0 * m_rad).sin();
+
+    let e = 0.016_708_634 - t * (0.000_042_037 + 0.000_000_126_7 * t);
+    let nu_rad = (m + c).to_radians();
+    1.000_001_018 * (1.0 - e * e) / (1.0 + e * nu_rad.cos())
+}
+
 /// Compute `(sun_zenith_deg, sun_azimuth_deg)` at geodetic `(lon_deg, lat_deg)`.
 /// Azimuth is measured clockwise from North in `[0, 360)`.
 #[inline]

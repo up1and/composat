@@ -13,8 +13,8 @@ use crate::compositor::{
 use crate::enhancer::PixelFormat;
 use crate::error::{Result, ComposatError};
 use crate::geo::{
-    fill_tile_angles, solar_position_from_mjd, AreaDefinition, CrsDescriptor, SatellitePosition,
-    SolarPosition, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
+    fill_tile_angles, solar_position_from_mjd, sun_earth_distance_au, AreaDefinition,
+    CrsDescriptor, SatellitePosition, SolarPosition, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
 use crate::modifier::{RayleighBandSet, RayleighMode};
 use crate::reader::BandAccessPattern;
@@ -128,6 +128,7 @@ struct TileEvalEnv<'a> {
     enable_sharpen: bool,
     night_background: Option<&'a NightBackground>,
     nir_wavelength_um: f64,
+    sun_earth_distance_au: f64,
     format: PixelFormat,
 }
 
@@ -170,6 +171,7 @@ impl TileEvalEnv<'_> {
             tile_origin: (rect.x, rect.y),
             night_background: self.night_background,
             nir_wavelength_um: self.nir_wavelength_um,
+            sun_earth_distance_au: self.sun_earth_distance_au,
         };
 
         evaluate_composite_tile_with_context(
@@ -224,12 +226,13 @@ impl TileScheduler {
             .unwrap_or(3.885);
 
         // Resolve solar/satellite geometry once if needed by modifiers.
+        let obs_mjd = dataset.obs_time_midpoint_mjd();
         let sun_sat = if recipe.requires_angles() {
-            let mjd = dataset.obs_time_midpoint_mjd();
-            Some((solar_position_from_mjd(mjd), dataset.satellite_position()))
+            Some((solar_position_from_mjd(obs_mjd), dataset.satellite_position()))
         } else {
             None
         };
+        let sun_earth_distance_au = sun_earth_distance_au(obs_mjd);
 
         // Load Rayleigh LUTs (or analytic fallback) once before spawning workers.
         let rayleigh_bands = recipe.rayleigh_bands();
@@ -266,6 +269,7 @@ impl TileScheduler {
             enable_sharpen,
             night_background: options.night_background.as_deref(),
             nir_wavelength_um,
+            sun_earth_distance_au,
             format: options.format,
         };
 

@@ -393,6 +393,7 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
         tile_origin: (0, 0),
         night_background: Some(&bg),
         nir_wavelength_um: 3.885,
+        sun_earth_distance_au: 1.0,
     };
 
     let mut scratch = CompositeScratch::new();
@@ -441,15 +442,39 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
     use composat::CalibMode;
 
     let cfg = NirReflectanceConfig::default();
-    let warm_refl = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, cfg);
+    let warm_refl = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, 1.0, cfg);
     assert!(
         warm_refl.is_finite() && warm_refl > 5.0 && warm_refl < 30.0,
         "warm_refl={warm_refl}"
     );
-    let cold_ice = nir_reflectance_pixel(230.0, 225.0, Some(220.0), 45.0, 3.8289, cfg);
+    let cold_ice = nir_reflectance_pixel(230.0, 225.0, Some(220.0), 45.0, 3.8289, 1.0, cfg);
     assert!(cold_ice.is_finite() && cold_ice < 1.0, "cold_ice={cold_ice}");
-    assert!(nir_reflectance_pixel(290.0, 270.0, Some(255.0), 95.0, 3.8289, cfg).is_nan());
-    assert!(nir_reflectance_pixel(f32::NAN, 270.0, None, 45.0, 3.8289, cfg).is_nan());
+    assert!(nir_reflectance_pixel(290.0, 270.0, Some(255.0), 95.0, 3.8289, 1.0, cfg).is_nan());
+    assert!(nir_reflectance_pixel(f32::NAN, 270.0, None, 45.0, 3.8289, 1.0, cfg).is_nan());
+
+    // Earth–Sun distance scaling: perihelion increases solar irradiance (lower reflectance),
+    // aphelion decreases it (higher reflectance), and non-positive/non-finite falls back to 1 AU.
+    let peri_d = 0.9833_f64;
+    let aphe_d = 1.0167_f64;
+    let peri_refl = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, peri_d, cfg);
+    let aphe_refl = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, aphe_d, cfg);
+    assert!(peri_refl < warm_refl && warm_refl < aphe_refl,
+        "expected peri ({peri_refl}) < 1AU ({warm_refl}) < aphe ({aphe_refl})");
+    {
+        use composat::modifier::{planck_radiance_um, solar_irradiance_um};
+        let l_th = planck_radiance_um(3.8289, 270.0)
+            * ((270.0_f64 - 0.25 * (270.0 - 255.0)) / 270.0).powi(4);
+        let l_nir = planck_radiance_um(3.8289, 290.0);
+        let l_sun_1au = solar_irradiance_um(3.8289) * 45.0_f64.to_radians().cos() / std::f64::consts::PI;
+        let expected_peri = ((l_nir - l_th) / (l_sun_1au / (peri_d * peri_d) - l_th) * 100.0) as f32;
+        let expected_aphe = ((l_nir - l_th) / (l_sun_1au / (aphe_d * aphe_d) - l_th) * 100.0) as f32;
+        assert!((peri_refl - expected_peri).abs() < 1e-4, "peri={peri_refl}, expected={expected_peri}");
+        assert!((aphe_refl - expected_aphe).abs() < 1e-4, "aphe={aphe_refl}, expected={expected_aphe}");
+    }
+    for bad_d in [f64::NAN, 0.0, -1.0] {
+        let fallback = nir_reflectance_pixel(290.0, 270.0, Some(255.0), 45.0, 3.8289, bad_d, cfg);
+        assert!((fallback - warm_refl).abs() < 1e-6, "bad_d={bad_d}: {fallback} != {warm_refl}");
+    }
 
     // Verify CalibrationTarget::Radiance returns raw gain*count+offset instead of albedo/BT.
     let tmp = TempDir::new().unwrap();
@@ -560,6 +585,7 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
         tile_origin: (0, 0),
         night_background: None,
         nir_wavelength_um: 3.9,
+        sun_earth_distance_au: 1.0,
     };
     let mut scratch = CompositeScratch::new();
     let mut out = [0u8; 4];

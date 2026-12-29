@@ -60,6 +60,8 @@ pub struct CompositeContext<'a> {
     pub night_background: Option<&'a NightBackground>,
     /// Central wavelength (microns) of the 3.9 um NIR band (typically B07 ~ 3.83–3.89 um).
     pub nir_wavelength_um: f64,
+    /// Earth–Sun distance in Astronomical Units (AU) for 3.9 um solar irradiance scaling.
+    pub sun_earth_distance_au: f64,
 }
 
 impl Default for CompositeContext<'_> {
@@ -74,6 +76,7 @@ impl Default for CompositeContext<'_> {
             tile_origin: (0, 0),
             night_background: None,
             nir_wavelength_um: 3.885,
+            sun_earth_distance_au: 1.0,
         }
     }
 }
@@ -143,6 +146,7 @@ fn eval_channel_expr_with_context(
                 tb_co2,
                 &angles.sun_zenith[..n],
                 ctx.nir_wavelength_um,
+                ctx.sun_earth_distance_au,
                 *config,
                 out,
             );

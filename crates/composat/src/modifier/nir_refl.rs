@@ -89,6 +89,7 @@ pub fn nir_reflectance_pixel(
     tb_co2: Option<f32>,
     sun_zenith_deg: f32,
     wavelength_um: f64,
+    sun_earth_distance_au: f64,
     cfg: NirReflectanceConfig,
 ) -> f32 {
     if !tb_nir.is_finite()
@@ -120,7 +121,12 @@ pub fn nir_reflectance_pixel(
     let mu0 = (sun_zenith_deg.clamp(0.0, cfg.sunz_threshold_deg) as f64)
         .to_radians()
         .cos();
-    let l_sun = solar_irradiance_um(wavelength_um) * mu0 / std::f64::consts::PI;
+    let d_au = if sun_earth_distance_au.is_finite() && sun_earth_distance_au > 0.0 {
+        sun_earth_distance_au
+    } else {
+        1.0
+    };
+    let l_sun = solar_irradiance_um(wavelength_um) * mu0 / (std::f64::consts::PI * d_au * d_au);
     let denom = l_sun - l_th;
     if !denom.is_finite() || denom < 0.01 {
         return f32::NAN;
@@ -140,6 +146,7 @@ pub fn nir_reflectance_slice(
     tb_co2: Option<&[f32]>,
     sun_zenith: &[f32],
     wavelength_um: f64,
+    sun_earth_distance_au: f64,
     cfg: NirReflectanceConfig,
     dst: &mut [f32],
 ) {
@@ -156,6 +163,7 @@ pub fn nir_reflectance_slice(
                 Some(co2[i]),
                 sun_zenith[i],
                 wavelength_um,
+                sun_earth_distance_au,
                 cfg,
             );
         }
@@ -167,6 +175,7 @@ pub fn nir_reflectance_slice(
                 None,
                 sun_zenith[i],
                 wavelength_um,
+                sun_earth_distance_au,
                 cfg,
             );
         }
