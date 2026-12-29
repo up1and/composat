@@ -11,9 +11,10 @@ use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
 use crate::reader::fci::calibration::FciCalibParams;
 use crate::reader::fci::source::FciBandSource;
 use crate::reader::hdf5_util::{
-    attr_f64, attr_i64, attr_i64_pair, attr_string, chunk_shape_2d, h5_err, is_h5_not_found,
-    nominal_resolution_from_step_m, open_hdf5_streaming, parse_cf_geos_projection,
-    parse_u16_encoding, read_dataset_f64, read_valid_scalar_f64, Hdf5GeosProjAttrs,
+    attr_f64, attr_i64, attr_i64_pair, attr_string, chunk_shape_2d, h5_err, is_h5_fill_f64,
+    is_h5_not_found, nominal_resolution_from_step_m, open_hdf5_streaming,
+    parse_cf_geos_projection, parse_u16_encoding, read_dataset_f64, read_valid_scalar_f64,
+    Hdf5GeosProjAttrs,
 };
 use crate::reader::time::parse_ymd_hms_to_mjd;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
@@ -24,6 +25,9 @@ const FCI_EPOCH_MJD: f64 = 51_544.0;
 
 /// Astronomical unit in kilometers.
 const AU_KM: f64 = 149_597_870.7;
+
+/// Upper bound on FCI grid dimensions and 1-based row indices (far above MTG HRFI's 22,272 lines).
+const MAX_FCI_GRID_DIM: usize = 1_000_000;
 
 /// Maximum number of simultaneously open FCI chunk NetCDF-4 file handles.
 const FCI_FILE_POOL_CAPACITY: usize = 16;
@@ -141,6 +145,7 @@ pub struct FciBandEntry {
 
 struct PendingBand {
     ch_name: String,
+    product_id: String,
     dataset_path: String,
     full_width: usize,
     full_height: usize,
@@ -199,13 +204,20 @@ fn read_pos_row(file: &H5File, path: &Path, ds_path: &str) -> Result<usize> {
     let v = *vals
         .first()
         .ok_or_else(|| h5_err(path, format!("dataset '{ds_path}' is empty")))?;
-    if !v.is_finite() || v < 1.0 {
+    let attrs = ds.attributes();
+    let fill = attr_f64(&attrs, "_FillValue");
+    if is_h5_fill_f64(v, fill) || v < 1.0 || v > (MAX_FCI_GRID_DIM as f64) {
         return Err(h5_err(
             path,
-            format!("invalid row position {v} in '{ds_path}' (expected >= 1)"),
+            format!("invalid row position {v} in '{ds_path}' (expected 1..={MAX_FCI_GRID_DIM})"),
         ));
     }
     Ok(v.round() as usize)
+}
+
+/// Normalize FDHSI/HRFI product IDs so coexisting full-disk and high-resolution FCI chunks match.
+fn product_family(pid: &str) -> String {
+    pid.replace("FDHSI", "RAD").replace("HRFI", "RAD")
 }
 
 /// Cross-file metadata and observation totals accumulated while scanning FCI chunk files.
@@ -216,9 +228,8 @@ struct DatasetScan {
     max_time_sec: f64,
     min_fallback_mjd: f64,
     max_fallback_mjd: f64,
-    esd_sum: f64,
+    esd_au_sum: f64,
     esd_count: usize,
-    esd_is_km: bool,
 }
 
 impl DatasetScan {
@@ -230,9 +241,8 @@ impl DatasetScan {
             max_time_sec: f64::NEG_INFINITY,
             min_fallback_mjd: f64::INFINITY,
             max_fallback_mjd: f64::NEG_INFINITY,
-            esd_sum: 0.0,
+            esd_au_sum: 0.0,
             esd_count: 0,
-            esd_is_km: false,
         }
     }
 }
@@ -293,6 +303,7 @@ fn validate_chunk_consistency(
     existing: &PendingBand,
     path: &Path,
     ch_name: &str,
+    file_product_id: &str,
     proj: &Hdf5GeosProjAttrs,
     placement: &ChannelPlacement,
     attrs: &ChannelDatasetAttrs,
@@ -305,6 +316,14 @@ fn validate_chunk_consistency(
             ),
         )
     };
+
+    if existing.product_id != file_product_id {
+        return Err(err(
+            "product_id",
+            existing.product_id.clone(),
+            file_product_id.to_string(),
+        ));
+    }
 
     if existing.flip_y != placement.flip_y {
         return Err(err(
@@ -424,18 +443,35 @@ fn scan_file(
         .attributes()
         .map_err(|e| h5_err(path, e))?;
 
-    if totals.platform.is_none() {
-        totals.platform = Some(map_platform_name(
-            attr_string(&root_attrs, "platform").as_deref(),
-        ));
+    let file_platform = map_platform_name(attr_string(&root_attrs, "platform").as_deref());
+    if let Some(ref existing) = totals.platform {
+        if existing != &file_platform {
+            return Err(h5_err(
+                path,
+                format!(
+                    "inconsistent FCI chunk platform: expected '{existing}', got '{file_platform}'"
+                ),
+            ));
+        }
+    } else {
+        totals.platform = Some(file_platform);
     }
-    if totals.product_id.is_none() {
-        totals.product_id = Some(
-            attr_string(&root_attrs, "product_id")
-                .unwrap_or_else(|| "FCI-1C-RRAD".to_string())
-                .trim()
-                .to_string(),
-        );
+
+    let file_product_id = attr_string(&root_attrs, "product_id")
+        .unwrap_or_else(|| "FCI-1C-RRAD".to_string())
+        .trim()
+        .to_string();
+    if let Some(ref existing) = totals.product_id {
+        if product_family(existing) != product_family(&file_product_id) {
+            return Err(h5_err(
+                path,
+                format!(
+                    "inconsistent FCI chunk product_id: expected compatible with '{existing}', got '{file_product_id}'"
+                ),
+            ));
+        }
+    } else {
+        totals.product_id = Some(file_product_id.clone());
     }
 
     record_file_time(&file, path, &root_attrs, totals);
@@ -444,7 +480,7 @@ fn scan_file(
     // Projection definition from `/data/mtg_geos_projection`.
     let proj = parse_cf_geos_projection(&file, path, "data/mtg_geos_projection", SweepAxis::Y)?;
 
-    scan_band_channels(&file, path, &proj, pending)
+    scan_band_channels(&file, path, &file_product_id, &proj, pending)
 }
 
 fn record_file_time(
@@ -454,9 +490,10 @@ fn record_file_time(
     totals: &mut DatasetScan,
 ) {
     if let Ok(time_ds) = file.dataset("time") {
+        let fill = attr_f64(&time_ds.attributes(), "_FillValue");
         if let Ok(vals) = read_dataset_f64(&time_ds, path) {
             for &t in &vals {
-                if t.is_finite() && (0.0..1e30).contains(&t) {
+                if !is_h5_fill_f64(t, fill) && t >= 0.0 {
                     totals.min_time_sec = totals.min_time_sec.min(t);
                     totals.max_time_sec = totals.max_time_sec.max(t);
                 }
@@ -480,13 +517,14 @@ fn record_file_time(
 fn record_file_esd(file: &H5File, path: &Path, totals: &mut DatasetScan) {
     if let Ok(esd_ds) = file.dataset("state/celestial/earth_sun_distance") {
         let attrs = esd_ds.attributes();
-        if attr_string(&attrs, "units").is_some_and(|u| u.to_ascii_lowercase().contains("km")) {
-            totals.esd_is_km = true;
-        }
+        let fill = attr_f64(&attrs, "_FillValue");
+        let file_is_km = attr_string(&attrs, "units")
+            .is_some_and(|u| u.to_ascii_lowercase().contains("km"));
         if let Ok(vals) = read_dataset_f64(&esd_ds, path) {
             for &v in &vals {
-                if v.is_finite() && v > 0.0 && v < 1e30 {
-                    totals.esd_sum += v;
+                if !is_h5_fill_f64(v, fill) && v > 0.0 {
+                    let v_au = if file_is_km || v > 1e6 { v / AU_KM } else { v };
+                    totals.esd_au_sum += v_au;
                     totals.esd_count += 1;
                 }
             }
@@ -497,6 +535,7 @@ fn record_file_esd(file: &H5File, path: &Path, totals: &mut DatasetScan) {
 fn scan_band_channels(
     file: &H5File,
     path: &Path,
+    file_product_id: &str,
     proj: &Hdf5GeosProjAttrs,
     pending: &mut BTreeMap<(String, usize, usize), PendingBand>,
 ) -> Result<()> {
@@ -504,7 +543,7 @@ fn scan_band_channels(
     let (ch_names, _) = data_grp.member_names().map_err(|e| h5_err(path, e))?;
 
     for ch_name in ch_names {
-        scan_channel(file, path, &ch_name, proj, pending)?;
+        scan_channel(file, path, &ch_name, file_product_id, proj, pending)?;
     }
     Ok(())
 }
@@ -513,6 +552,7 @@ fn scan_channel(
     file: &H5File,
     path: &Path,
     ch_name: &str,
+    file_product_id: &str,
     proj: &Hdf5GeosProjAttrs,
     pending: &mut BTreeMap<(String, usize, usize), PendingBand>,
 ) -> Result<()> {
@@ -552,7 +592,15 @@ fn scan_channel(
     };
     if let Some(existing) = pending.get_mut(&bucket_key) {
         let ds_attrs = read_channel_dataset_attrs(path, &rad_ds, &rad_path)?;
-        validate_chunk_consistency(existing, path, ch_name, proj, &placement, &ds_attrs)?;
+        validate_chunk_consistency(
+            existing,
+            path,
+            ch_name,
+            file_product_id,
+            proj,
+            &placement,
+            &ds_attrs,
+        )?;
         existing.chunks.push(chunk);
         return Ok(());
     }
@@ -563,6 +611,7 @@ fn scan_channel(
         bucket_key,
         PendingBand {
             ch_name: ch_name.to_string(),
+            product_id: file_product_id.to_string(),
             dataset_path: rad_path,
             full_width: grid.full_width,
             full_height: grid.full_height,
@@ -613,6 +662,32 @@ fn read_chunk_rows(
     Ok((start_row_1 - 1, end_row_1))
 }
 
+fn parse_grid_extent_from_valid_range(
+    attrs: &[H5Attribute],
+    path: &Path,
+    axis: &str,
+    ch_name: &str,
+    fallback: usize,
+) -> Result<usize> {
+    let Some((lo, hi)) = attr_i64_pair(attrs, "valid_range") else {
+        return Ok(fallback);
+    };
+    if hi <= 0 || lo > hi || hi > (MAX_FCI_GRID_DIM as i64) {
+        return Err(h5_err(
+            path,
+            format!(
+                "invalid {axis} valid_range [{lo}, {hi}] for {ch_name} (expected upper bound in 1..={MAX_FCI_GRID_DIM} and lo <= hi)"
+            ),
+        ));
+    }
+    usize::try_from(hi).map_err(|_| {
+        h5_err(
+            path,
+            format!("invalid {axis} valid_range upper bound {hi} for {ch_name}"),
+        )
+    })
+}
+
 fn read_channel_grid(
     file: &H5File,
     path: &Path,
@@ -628,9 +703,8 @@ fn read_channel_grid(
     let x_scale = attr_f64(&x_attrs, "scale_factor")
         .ok_or_else(|| h5_err(path, format!("missing x scale_factor for {ch_name}")))?;
     let x_off = attr_f64(&x_attrs, "add_offset").unwrap_or(0.0);
-    let full_width = attr_i64_pair(&x_attrs, "valid_range")
-        .map(|(_, hi)| hi as usize)
-        .unwrap_or(chunk_w);
+    let full_width =
+        parse_grid_extent_from_valid_range(&x_attrs, path, "x", ch_name, chunk_w)?;
     if chunk_w != full_width {
         return Err(h5_err(
             path,
@@ -645,9 +719,21 @@ fn read_channel_grid(
     let y_scale = attr_f64(&y_attrs, "scale_factor")
         .ok_or_else(|| h5_err(path, format!("missing y scale_factor for {ch_name}")))?;
     let y_off = attr_f64(&y_attrs, "add_offset").unwrap_or(0.0);
-    let full_height = attr_i64_pair(&y_attrs, "valid_range")
-        .map(|(_, hi)| hi as usize)
-        .unwrap_or(fallback_full_height);
+    let full_height = parse_grid_extent_from_valid_range(
+        &y_attrs,
+        path,
+        "y",
+        ch_name,
+        fallback_full_height,
+    )?;
+    if fallback_full_height > full_height {
+        return Err(h5_err(
+            path,
+            format!(
+                "{rad_path} end row {fallback_full_height} exceeds full height {full_height}"
+            ),
+        ));
+    }
 
     Ok(ChannelGrid {
         full_width,
@@ -719,9 +805,16 @@ fn read_channel_dataset_attrs(
     let warm_scale_factor = attr_f64(&rad_attrs, "warm_scale_factor");
     let warm_add_offset = attr_f64(&rad_attrs, "warm_add_offset");
     let fill_value = attr_i64(&rad_attrs, "_FillValue");
-    let fill_value_u16 = fill_value
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(u16::MAX);
+    let fill_value_u16 = if signed_raw {
+        fill_value
+            .and_then(|v| i16::try_from(v).ok())
+            .map(|s| s as u16)
+            .unwrap_or(i16::MIN as u16)
+    } else {
+        fill_value
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(u16::MAX)
+    };
     let valid_range = attr_i64_pair(&rad_attrs, "valid_range");
     let valid_cold_range = attr_i64_pair(&rad_attrs, "valid_cold_range");
 
@@ -860,12 +953,7 @@ fn midpoint_mjd_from_totals(totals: &DatasetScan) -> Option<f64> {
 
 fn resolve_earth_sun_distance_au(totals: &DatasetScan) -> f64 {
     if totals.esd_count > 0 {
-        let mean = totals.esd_sum / (totals.esd_count as f64);
-        if totals.esd_is_km || mean > 1e6 {
-            mean / AU_KM
-        } else {
-            mean
-        }
+        totals.esd_au_sum / (totals.esd_count as f64)
     } else {
         1.0
     }

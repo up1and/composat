@@ -148,6 +148,21 @@ pub(crate) fn read_dataset_i32(ds: &H5Dataset, path: &Path) -> Result<Vec<i32>> 
     )
 }
 
+/// Return `true` when `val` is non-finite, exceeds the NetCDF-4 float fill sentinel
+/// (`|val| >= 1e30`), or matches an optional finite `_FillValue` attribute.
+#[inline]
+pub(crate) fn is_h5_fill_f64(val: f64, fill: Option<f64>) -> bool {
+    if !val.is_finite() || val.abs() >= NC_FLOAT_FILL_THRESHOLD {
+        return true;
+    }
+    if let Some(f) = fill {
+        if f.is_finite() && (val == f || (f != 0.0 && ((val - f) / f).abs() < 1e-6)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Read an optional scalar dataset widened to `f64`, filtering out `_FillValue` matches
 /// as well as non-finite values and NetCDF-4 float fill sentinels (`|v| >= 1e30`).
 pub(crate) fn read_valid_scalar_f64(file: &H5File, path: &Path, name: &str) -> Result<Option<f64>> {
@@ -160,15 +175,9 @@ pub(crate) fn read_valid_scalar_f64(file: &H5File, path: &Path, name: &str) -> R
     let Some(&val) = vals.first() else {
         return Ok(None);
     };
-    if !val.is_finite() || val.abs() >= NC_FLOAT_FILL_THRESHOLD {
-        return Ok(None);
-    }
     let attrs = ds.attributes();
-    if let Some(fill) = attr_f64(&attrs, "_FillValue") {
-        if fill.is_finite() && (val == fill || (fill != 0.0 && ((val - fill) / fill).abs() < 1e-6))
-        {
-            return Ok(None);
-        }
+    if is_h5_fill_f64(val, attr_f64(&attrs, "_FillValue")) {
+        return Ok(None);
     }
     Ok(Some(val))
 }

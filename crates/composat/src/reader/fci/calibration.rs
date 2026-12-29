@@ -176,17 +176,21 @@ impl FciCalibParams {
                     }
                 }
 
-                let use_warm = match (valid_cold_range, warm_scale, warm_offset) {
-                    (Some((_, cmax)), Some(ws), Some(wa))
-                        if dn > cmax && ws.is_finite() && ws != 0.0 && wa.is_finite() =>
-                    {
-                        Some((ws, wa))
+                let rad_wn = if let Some((_, cmax)) = valid_cold_range {
+                    if dn > cmax {
+                        match (warm_scale, warm_offset) {
+                            (Some(ws), Some(wa))
+                                if ws.is_finite() && ws != 0.0 && wa.is_finite() =>
+                            {
+                                ws * (dn as f64) + wa
+                            }
+                            _ => return f32::NAN,
+                        }
+                    } else {
+                        scale_factor * (dn as f64) + add_offset
                     }
-                    _ => None,
-                };
-                let rad_wn = match use_warm {
-                    Some((ws, wa)) => ws * (dn as f64) + wa,
-                    None => scale_factor * (dn as f64) + add_offset,
+                } else {
+                    scale_factor * (dn as f64) + add_offset
                 };
 
                 if matches!(target, CalibrationTarget::Radiance) {
