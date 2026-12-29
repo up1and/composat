@@ -822,3 +822,203 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
     assert_eq!(out_ndvi[2], quantize_unit_to_u8(12.0 / 100.0));
     assert_eq!(out_ndvi[3], 255);
 }
+
+#[test]
+fn test_external_guide_channel_applies_sunz_and_available_rayleigh() {
+    use composat::compositor::{
+        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
+    };
+    use composat::enhancer::quantize_unit_to_u8;
+    use composat::geo::TileAngles;
+    use composat::modifier::RayleighSource;
+    use std::sync::Arc;
+
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.ext_sunz]
+type = "true_color"
+modifiers = ["sunz_corrected"]
+red   = { band = "B03" }
+green = { band = "B02" }
+blue  = { band = "B01" }
+sharpen = { enabled = true, high_res_band = "B04", min_low_res_refl = 1.0, max_ratio = 2.0 }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+
+[composites.ext_rayleigh_applied]
+type = "true_color"
+modifiers = ["sunz_corrected", "rayleigh_corrected"]
+red   = { band = "B03" }
+green = { kind = "hybrid_green", base = "B02", nir = "B04", fraction = 0.15 }
+blue  = { band = "B01" }
+sharpen = { enabled = true, high_res_band = "B02", max_ratio = 2.0 }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+
+[composites.ext_rayleigh_missing]
+type = "true_color"
+modifiers = ["sunz_corrected", "rayleigh_corrected"]
+red   = { band = "B03" }
+green = { kind = "hybrid_green", base = "B02", nir = "B04", fraction = 0.15 }
+blue  = { band = "B01" }
+sharpen = { enabled = true, high_res_band = "B04", min_low_res_refl = 1.0, max_ratio = 2.0 }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+"#,
+    )
+    .unwrap();
+
+    let mut scratch = CompositeScratch::new();
+
+    // Part A: External guide B04 receives SunZ normalization so min_low_res_refl uses the same
+    // SunZ-corrected scale (raw mean 0.75 < 1.0 would skip; SunZ mean 1.5 > 1.0 sharpens).
+    let angles_60 = TileAngles {
+        width: 2,
+        height: 2,
+        sun_zenith: vec![60.0; 4],
+        sat_zenith: vec![0.0; 4],
+        relative_azimuth: vec![0.0; 4],
+        latitude: vec![0.0; 4],
+    };
+    let ctx_sunz = CompositeContext {
+        tile_width: 2,
+        tile_height: 2,
+        angles: Some(&angles_60),
+        rayleigh: None,
+        enable_sharpen: true,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.9,
+        sun_earth_distance_au: 1.0,
+    };
+    let rgb_20 = [20.0f32; 4];
+    let b04_dim = [0.6f32, 0.9, 0.6, 0.9];
+    let mut map_a = BandTileMap::new();
+    map_a.insert(BandKey::new("B01"), &rgb_20);
+    map_a.insert(BandKey::new("B02"), &rgb_20);
+    map_a.insert(BandKey::new("B03"), &rgb_20);
+    map_a.insert(BandKey::new("B04"), &b04_dim);
+
+    let mut out_a = [0u8; 16];
+    evaluate_composite_tile_with_context(
+        reg.get("ext_sunz").unwrap(),
+        &map_a,
+        ctx_sunz,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out_a,
+    )
+    .unwrap();
+    // SunZ-corrected RGB = 40.0; B04 ratios = [0.8, 1.2, 0.8, 1.2] -> [32.0, 48.0, 32.0, 48.0].
+    for (px, expected) in [32.0f32, 48.0, 32.0, 48.0].into_iter().enumerate() {
+        let q = quantize_unit_to_u8(expected / 100.0);
+        assert_eq!(out_a[px * 4], q, "px={px} R");
+        assert_eq!(out_a[px * 4 + 1], q, "px={px} G");
+        assert_eq!(out_a[px * 4 + 2], q, "px={px} B");
+        assert_eq!(out_a[px * 4 + 3], 255, "px={px} A");
+    }
+
+    // Build RayleighBandSet with constant LUT 0.0 for B01/B03 and 10.0 for B02 (no B04).
+    let make_const_lut = |band: &str, val: f32| {
+        RayleighSource::Lut(Arc::new(
+            RayleighLut::new(
+                "us-standard",
+                "ahi",
+                band,
+                0,
+                vec![1.0, 2.0],
+                vec![1.0, 2.0],
+                vec![0.0, 180.0],
+                vec![val; 8],
+            )
+            .unwrap(),
+        ))
+    };
+    let mut ray_set = RayleighBandSet::new();
+    ray_set.insert(BandKey::new("B01"), make_const_lut("B01", 0.0));
+    ray_set.insert(BandKey::new("B02"), make_const_lut("B02", 10.0));
+    ray_set.insert(BandKey::new("B03"), make_const_lut("B03", 0.0));
+
+    // Part B1: External guide B02 has a Rayleigh source in ctx.rayleigh, so Rayleigh is subtracted.
+    let angles_0 = TileAngles {
+        width: 2,
+        height: 2,
+        sun_zenith: vec![0.0; 4],
+        sat_zenith: vec![0.0; 4],
+        relative_azimuth: vec![0.0; 4],
+        latitude: vec![0.0; 4],
+    };
+    let ctx_b1 = CompositeContext {
+        tile_width: 2,
+        tile_height: 2,
+        angles: Some(&angles_0),
+        rayleigh: Some(&ray_set),
+        enable_sharpen: true,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.9,
+        sun_earth_distance_au: 1.0,
+    };
+    let rb_16 = [16.0f32; 4];
+    let b02_var = [14.0f32, 22.0, 14.0, 22.0];
+    let mut map_b1 = BandTileMap::new();
+    map_b1.insert(BandKey::new("B01"), &rb_16);
+    map_b1.insert(BandKey::new("B02"), &b02_var);
+    map_b1.insert(BandKey::new("B03"), &rb_16);
+    map_b1.insert(BandKey::new("B04"), &rgb_20);
+
+    let mut out_b1 = [0u8; 16];
+    evaluate_composite_tile_with_context(
+        reg.get("ext_rayleigh_applied").unwrap(),
+        &map_b1,
+        ctx_b1,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out_b1,
+    )
+    .unwrap();
+    // B02 - 10.0 = [4, 12, 4, 12], mean = 8 -> ratios = [0.5, 1.5, 0.5, 1.5].
+    // R/B = 16 * ratio -> [8.0, 24.0, 8.0, 24.0] (raw B02 would give ~12.44 / 19.56).
+    for (px, expected_rb) in [8.0f32, 24.0, 8.0, 24.0].into_iter().enumerate() {
+        let q = quantize_unit_to_u8(expected_rb / 100.0);
+        assert_eq!(out_b1[px * 4], q, "px={px} R");
+        assert_eq!(out_b1[px * 4 + 2], q, "px={px} B");
+    }
+
+    // Part B2: External guide B04 has no Rayleigh source in ctx.rayleigh; succeeds and still applies SunZ.
+    let ctx_b2 = CompositeContext {
+        tile_width: 2,
+        tile_height: 2,
+        angles: Some(&angles_60),
+        rayleigh: Some(&ray_set),
+        enable_sharpen: true,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.9,
+        sun_earth_distance_au: 1.0,
+    };
+    let rb_10 = [10.0f32; 4];
+    let mut map_b2 = BandTileMap::new();
+    map_b2.insert(BandKey::new("B01"), &rb_10);
+    map_b2.insert(BandKey::new("B02"), &rb_10);
+    map_b2.insert(BandKey::new("B03"), &rb_10);
+    map_b2.insert(BandKey::new("B04"), &b04_dim);
+
+    let mut out_b2 = [0u8; 16];
+    evaluate_composite_tile_with_context(
+        reg.get("ext_rayleigh_missing").unwrap(),
+        &map_b2,
+        ctx_b2,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out_b2,
+    )
+    .unwrap();
+    // SunZ-corrected R/B = 20.0; B04 SunZ ratios = [0.8, 1.2, 0.8, 1.2] -> [16.0, 24.0, 16.0, 24.0].
+    for (px, expected_rb) in [16.0f32, 24.0, 16.0, 24.0].into_iter().enumerate() {
+        let q = quantize_unit_to_u8(expected_rb / 100.0);
+        assert_eq!(out_b2[px * 4], q, "px={px} R");
+        assert_eq!(out_b2[px * 4 + 2], q, "px={px} B");
+    }
+}

@@ -24,6 +24,18 @@ fn solar_modifiers_match(a: &[ModifierKind], b: &[ModifierKind]) -> bool {
         && has_mod(a, ModifierKind::SunzReduced) == has_mod(b, ModifierKind::SunzReduced)
 }
 
+#[inline]
+fn any_channel_has_mod(spec: &TrueColorSpec, target: ModifierKind) -> bool {
+    has_mod(&spec.red.modifiers, target)
+        || has_mod(&spec.blue.modifiers, target)
+        || match &spec.green {
+            TrueColorGreenSpec::Single(ch) => has_mod(&ch.modifiers, target),
+            TrueColorGreenSpec::HybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
+            | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => has_mod(modifiers, target),
+        }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_solar_modifiers(
     raw: &[f32],
@@ -111,21 +123,12 @@ pub(super) fn eval_true_color_planes(
         ctx.angles
     };
 
-    let any_rayleigh = has_mod(&spec.red.modifiers, ModifierKind::RayleighCorrected)
-        || has_mod(&spec.blue.modifiers, ModifierKind::RayleighCorrected)
-        || match &spec.green {
-            TrueColorGreenSpec::Single(ch) => has_mod(&ch.modifiers, ModifierKind::RayleighCorrected),
-            TrueColorGreenSpec::HybridGreen { modifiers, .. }
-            | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
-            | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => {
-                has_mod(modifiers, ModifierKind::RayleighCorrected)
-            }
-        };
+    let any_rayleigh = any_channel_has_mod(spec, ModifierKind::RayleighCorrected);
 
     eval_red_plane(spec, bands, ctx, angles, any_rayleigh, pixel_count, scratch)?;
     eval_blue_plane(spec, bands, ctx, angles, pixel_count, scratch)?;
     eval_green_plane(spec, bands, ctx, angles, pixel_count, scratch)?;
-    eval_true_color_sharpen(spec, bands, ctx, pixel_count, scratch)?;
+    eval_true_color_sharpen(spec, bands, ctx, angles, pixel_count, scratch)?;
 
     Ok(())
 }
@@ -524,6 +527,7 @@ fn eval_true_color_sharpen(
     spec: &TrueColorSpec,
     bands: &BandTileMap<'_>,
     ctx: CompositeContext<'_>,
+    angles: Option<&TileAngles>,
     pixel_count: usize,
     scratch: &mut CompositeScratch,
 ) -> Result<()> {
@@ -577,7 +581,60 @@ fn eval_true_color_sharpen(
                 &spec.sharpen,
             ),
             GuideChannel::External => {
-                let guide = require_band_plane(bands, guide_band, pixel_count)?;
+                let raw_guide = require_band_plane(bands, guide_band, pixel_count)?;
+                let any_sunz = any_channel_has_mod(spec, ModifierKind::SunzCorrected);
+                let any_rayleigh = any_channel_has_mod(spec, ModifierKind::RayleighCorrected);
+                let any_sunz_reduced = any_channel_has_mod(spec, ModifierKind::SunzReduced);
+                // Apply Rayleigh only when ctx.rayleigh provides a source for guide_band so
+                // NIR/panchromatic external guide bands without Rayleigh LUTs still get SunZ.
+                let guide_ray_src = if any_rayleigh {
+                    ctx.rayleigh.and_then(|set| set.get(guide_band))
+                } else {
+                    None
+                };
+                let guide: &[f32] = if any_sunz || guide_ray_src.is_some() || any_sunz_reduced {
+                    let ang = angles.expect("validated above");
+                    if any_sunz {
+                        sunz_correct_slice(
+                            raw_guide,
+                            &ang.sun_zenith[..pixel_count],
+                            spec.sunz,
+                            &mut scratch.tmp[..pixel_count],
+                        );
+                    } else {
+                        scratch.tmp[..pixel_count].copy_from_slice(raw_guide);
+                    }
+                    if let Some(ray_src) = guide_ray_src {
+                        scratch.aux_nir.resize(pixel_count, 0.0);
+                        rayleigh_correct_slice(
+                            &scratch.tmp[..pixel_count],
+                            Some(&scratch.aux_red_sunz[..pixel_count]),
+                            ang,
+                            ray_src,
+                            spec.rayleigh,
+                            &mut scratch.aux_nir[..pixel_count],
+                        );
+                        if any_sunz_reduced {
+                            sunz_reduce_in_place(
+                                &mut scratch.aux_nir[..pixel_count],
+                                &ang.sun_zenith[..pixel_count],
+                                spec.sunz_reducer,
+                            );
+                        }
+                        &scratch.aux_nir[..pixel_count]
+                    } else {
+                        if any_sunz_reduced {
+                            sunz_reduce_in_place(
+                                &mut scratch.tmp[..pixel_count],
+                                &ang.sun_zenith[..pixel_count],
+                                spec.sunz_reducer,
+                            );
+                        }
+                        &scratch.tmp[..pixel_count]
+                    }
+                } else {
+                    raw_guide
+                };
                 apply_ratio_sharpen(
                     guide,
                     &mut scratch.guide_low[..lw * lh],
