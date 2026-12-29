@@ -597,3 +597,122 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
     assert_eq!(out[2], quantize_unit_to_u8(12.0 / 100.0));
     assert_eq!(out[3], 255);
 }
+
+#[test]
+fn test_day_night_twilight_single_side_nan_preserves_valid_side() {
+    use composat::compositor::{
+        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
+    };
+    use composat::enhancer::quantize_unit_to_u8;
+    use composat::geo::TileAngles;
+
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.dn_nan_test]
+type = "day_night"
+lim_low = 78.0
+lim_high = 88.0
+red   = { band = "B03" }
+green = { band = "B02" }
+blue  = { band = "B01" }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+
+[composites.dn_nan_test.night]
+kind = "night_ir_alpha"
+red   = { expr = "B13", min = 0.0, max = 100.0 }
+green = { expr = "B14", min = 0.0, max = 100.0 }
+blue  = { expr = "B15", min = 0.0, max = 100.0 }
+alpha = { expr = "B07", min = 0.0, max = 1.0 }
+"#,
+    )
+    .unwrap();
+    let spec = reg.get("dn_nan_test").unwrap();
+
+    // 6 pixels:
+    // 0: twilight (SZA=80, w~0.80), day=NaN,   night=valid -> full night RGB
+    // 1: twilight (SZA=86, w~0.20), day=valid, night=NaN   -> full day RGB
+    // 2: twilight (SZA=83, 0<w<1),  day=valid, night=valid -> weighted blend
+    // 3: twilight (SZA=83),         day=NaN,   night=NaN   -> transparent
+    // 4: pure day (SZA=40, w=1.0),  day=NaN,   night=valid -> transparent
+    // 5: pure night (SZA=110, w=0), day=valid, night=NaN   -> transparent
+    let nan = f32::NAN;
+    let b01 = [nan, 40.0, 40.0, nan, nan, 40.0];
+    let b02 = [nan, 60.0, 60.0, nan, nan, 60.0];
+    let b03 = [nan, 80.0, 80.0, nan, nan, 80.0];
+    let b07 = [1.0, nan, 1.0, nan, 1.0, nan];
+    let b13 = [20.0, nan, 20.0, nan, 20.0, nan];
+    let b14 = [40.0, nan, 40.0, nan, 40.0, nan];
+    let b15 = [80.0, nan, 80.0, nan, 80.0, nan];
+
+    let mut map = BandTileMap::new();
+    map.insert(BandKey::new("B01"), &b01);
+    map.insert(BandKey::new("B02"), &b02);
+    map.insert(BandKey::new("B03"), &b03);
+    map.insert(BandKey::new("B07"), &b07);
+    map.insert(BandKey::new("B13"), &b13);
+    map.insert(BandKey::new("B14"), &b14);
+    map.insert(BandKey::new("B15"), &b15);
+
+    let angles = TileAngles {
+        width: 6,
+        height: 1,
+        sun_zenith: vec![80.0, 86.0, 83.0, 83.0, 40.0, 110.0],
+        sat_zenith: vec![0.0; 6],
+        relative_azimuth: vec![0.0; 6],
+        latitude: vec![0.0; 6],
+    };
+    let ctx = CompositeContext {
+        tile_width: 6,
+        tile_height: 1,
+        angles: Some(&angles),
+        rayleigh: None,
+        enable_sharpen: false,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.9,
+        sun_earth_distance_au: 1.0,
+    };
+
+    let mut scratch = CompositeScratch::new();
+    let mut out = vec![0u8; 6 * 4];
+    evaluate_composite_tile_with_context(
+        spec,
+        &map,
+        ctx,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out,
+    )
+    .unwrap();
+
+    let day_rgb = [
+        quantize_unit_to_u8(0.8),
+        quantize_unit_to_u8(0.6),
+        quantize_unit_to_u8(0.4),
+        255,
+    ];
+    let night_rgb = [
+        quantize_unit_to_u8(0.2),
+        quantize_unit_to_u8(0.4),
+        quantize_unit_to_u8(0.8),
+        255,
+    ];
+    assert_eq!(&out[0..4], &night_rgb, "twilight day-NaN must output full night RGB");
+    assert_eq!(&out[4..8], &day_rgb, "twilight night-NaN must output full day RGB");
+
+    let cos_low = 78.0f32.to_radians().cos();
+    let cos_high = 88.0f32.to_radians().cos();
+    let w = ((83.0f32.to_radians().cos() - cos_high) / (cos_low - cos_high)).clamp(0.0, 1.0);
+    let blend_rgb = [
+        quantize_unit_to_u8(0.8 * w + 0.2 * (1.0 - w)),
+        quantize_unit_to_u8(0.6 * w + 0.4 * (1.0 - w)),
+        quantize_unit_to_u8(0.4 * w + 0.8 * (1.0 - w)),
+        255,
+    ];
+    assert_eq!(&out[8..12], &blend_rgb, "twilight valid pair must blend by weight");
+    assert_eq!(&out[12..16], &[0, 0, 0, 0], "twilight both-NaN must stay transparent");
+    assert_eq!(&out[16..20], &[0, 0, 0, 0], "pure day with day-NaN must stay transparent");
+    assert_eq!(&out[20..24], &[0, 0, 0, 0], "pure night with night-NaN must stay transparent");
+}

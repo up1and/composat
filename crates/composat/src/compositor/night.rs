@@ -192,12 +192,20 @@ pub(super) fn eval_day_night_tile(
             continue;
         }
 
-        let (d0, d1, d2) = if day_ok { (dr, dg, db) } else { (0.0, 0.0, 0.0) };
-        let (n0, n1, n2) = if night_ok { (nr, ng, nb) } else { (0.0, 0.0, 0.0) };
-        let omw = 1.0 - w;
-        scratch.r[i] = d0 * w + n0 * omw;
-        scratch.g[i] = d1 * w + n1 * omw;
-        scratch.b[i] = d2 * w + n2 * omw;
+        if day_ok && night_ok {
+            let omw = 1.0 - w;
+            scratch.r[i] = dr * w + nr * omw;
+            scratch.g[i] = dg * w + ng * omw;
+            scratch.b[i] = db * w + nb * omw;
+        } else if day_ok {
+            scratch.r[i] = dr;
+            scratch.g[i] = dg;
+            scratch.b[i] = db;
+        } else {
+            scratch.r[i] = nr;
+            scratch.g[i] = ng;
+            scratch.b[i] = nb;
+        }
     }
 
     encode_unit_rgb_tile(
