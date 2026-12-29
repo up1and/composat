@@ -807,3 +807,80 @@ fn test_segments_for_bbox() {
         Err(ComposatError::InvalidArea(_))
     ));
 }
+
+#[test]
+fn test_memory_bounded_failed_decompression_releases_budget() {
+    let dir = TempDir::new().unwrap();
+    let width = 16usize;
+    let lines_per_seg = 4usize;
+    let total_segs = 2u8;
+    let seg_bytes = width * lines_per_seg * 2;
+
+    let mut seg2_expected = Vec::with_capacity(width * lines_per_seg);
+    for seg in 1..=total_segs {
+        let first_line = ((seg as usize - 1) * lines_per_seg + 1) as u16;
+        let seg_pixels: Vec<u16> = (0..width * lines_per_seg)
+            .map(|i| (seg as u16) * 1000 + i as u16)
+            .collect();
+        if seg == 2 {
+            seg2_expected.extend_from_slice(&seg_pixels);
+        }
+        let raw = build_synthetic_hsd(&SyntheticSegment {
+            band_number: 13,
+            byte_order: ByteOrder::LittleEndian,
+            num_cols: width as u16,
+            num_lines: lines_per_seg as u16,
+            total_segments: total_segs,
+            segment_seq_no: seg,
+            first_line_no: first_line,
+            extra_header_bytes: 0,
+            pixels: seg_pixels,
+            central_wavelength_um: 10.4,
+            gain: -0.005,
+            offset: 18.0,
+            rad_to_albedo: 0.0,
+            cali_gain: 0.0,
+            cali_offset: 0.0,
+            coeff_update_time_mjd: 0.0,
+            c0: 0.0,
+            c1: 1.0,
+            c2: 0.0,
+        });
+        let p = dir.path().join(format!("B13_S{:02}02.DAT.bz2", seg));
+        write_hsd(&p, &raw, true);
+    }
+
+    let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
+    let b13 = BandKey::new("B13");
+
+    // Corrupt segment 1 after discovery so decompression fails at read time.
+    std::fs::write(dir.path().join("B13_S0102.DAT.bz2"), b"corrupt bz2 payload").unwrap();
+
+    // Budget fits strictly one segment.
+    let store = BandStore::new(
+        ds,
+        BandStoreMode::MemoryBounded {
+            max_memory_bytes: seg_bytes,
+            spill_dir: None,
+        },
+    );
+
+    let mut buf = vec![0u16; width * lines_per_seg];
+    assert!(store.read_row_range(&b13, 0, lines_per_seg, &mut buf).is_err());
+    assert!(store.read_row_range(&b13, 0, lines_per_seg, &mut buf).is_err());
+
+    let st_after_failures = store.stats();
+    assert_eq!(st_after_failures.bytes_in_memory, 0);
+    assert_eq!(st_after_failures.bytes_spilled, 0);
+    assert_eq!(st_after_failures.segments_decompressed, 0);
+
+    store
+        .read_row_range(&b13, lines_per_seg, lines_per_seg, &mut buf)
+        .unwrap();
+    assert_eq!(buf, seg2_expected);
+
+    let st_after_ok = store.stats();
+    assert_eq!(st_after_ok.bytes_in_memory, seg_bytes as u64);
+    assert_eq!(st_after_ok.bytes_spilled, 0);
+    assert_eq!(st_after_ok.segments_decompressed, 1);
+}

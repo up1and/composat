@@ -199,6 +199,33 @@ pub struct AtomicStoreStats {
     lru_misses: AtomicU64,
 }
 
+/// RAII guard for a byte reservation against [`AtomicStoreStats`].
+///
+/// Dropping this guard without calling [`commit`](Self::commit) automatically releases the
+/// reserved bytes back to `bytes_in_memory`.
+#[must_use = "dropping a MemoryReservation releases the reserved memory budget unless commit() is called"]
+pub struct MemoryReservation<'a> {
+    stats: &'a AtomicStoreStats,
+    bytes: usize,
+}
+
+impl MemoryReservation<'_> {
+    /// Commit the reservation so the reserved bytes remain accounted for in `bytes_in_memory`.
+    #[inline]
+    pub fn commit(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for MemoryReservation<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.stats.release_memory(self.bytes);
+        }
+    }
+}
+
 impl AtomicStoreStats {
     #[inline]
     pub fn record_segment_decompressed(&self) {
@@ -211,15 +238,20 @@ impl AtomicStoreStats {
     }
 
     /// Attempt to reserve `bytes` against `limit_bytes` for in-memory segment storage.
+    ///
+    /// Returns an RAII [`MemoryReservation`] guard that releases the reservation on drop unless
+    /// [`MemoryReservation::commit`] is called.
     #[inline]
-    pub fn try_reserve_memory(&self, bytes: usize, limit_bytes: usize) -> bool {
+    pub fn try_reserve_memory(
+        &self,
+        bytes: usize,
+        limit_bytes: usize,
+    ) -> Option<MemoryReservation<'_>> {
         let mut cur = self.bytes_in_memory.load(Ordering::Relaxed);
         loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
+            let next = cur.checked_add(bytes)?;
             if next > limit_bytes {
-                return false;
+                return None;
             }
             match self.bytes_in_memory.compare_exchange_weak(
                 cur,
@@ -227,7 +259,25 @@ impl AtomicStoreStats {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return Some(MemoryReservation { stats: self, bytes }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Release `bytes` previously reserved in `bytes_in_memory`, saturating at zero.
+    #[inline]
+    pub fn release_memory(&self, bytes: usize) {
+        let mut cur = self.bytes_in_memory.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.bytes_in_memory.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
                 Err(actual) => cur = actual,
             }
         }
@@ -632,5 +682,31 @@ mod tests {
             .expect("cached hit");
         assert!(hit2);
         assert_eq!(data2[0], 42);
+    }
+
+    #[test]
+    fn memory_reservation_releases_on_drop_and_keeps_on_commit() {
+        let stats = AtomicStoreStats::default();
+
+        let guard = stats
+            .try_reserve_memory(1024, 1024)
+            .expect("initial reservation should succeed");
+        assert_eq!(stats.snapshot().bytes_in_memory, 1024);
+        assert!(stats.try_reserve_memory(1, 1024).is_none());
+
+        drop(guard);
+        assert_eq!(stats.snapshot().bytes_in_memory, 0);
+
+        {
+            let guard = stats
+                .try_reserve_memory(1024, 1024)
+                .expect("re-reservation after drop should succeed");
+            guard.commit();
+        }
+        assert_eq!(stats.snapshot().bytes_in_memory, 1024);
+        assert!(stats.try_reserve_memory(1, 1024).is_none());
+
+        stats.release_memory(2048);
+        assert_eq!(stats.snapshot().bytes_in_memory, 0);
     }
 }

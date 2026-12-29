@@ -153,9 +153,10 @@ impl HsdBandSource {
             spill_dir,
         } = &self.mode
         {
-            if self.stats.try_reserve_memory(data_bytes, *max_memory_bytes) {
+            if let Some(reservation) = self.stats.try_reserve_memory(data_bytes, *max_memory_bytes) {
                 let data =
                     decompress_segment_to_memory(&seg.path, data_offset, byte_order, width * lines)?;
+                reservation.commit();
                 self.stats.record_segment_decompressed();
                 return Ok(SegmentBacking::InMemory { data });
             }
