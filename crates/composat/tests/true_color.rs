@@ -716,3 +716,109 @@ alpha = { expr = "B07", min = 0.0, max = 1.0 }
     assert_eq!(&out[16..20], &[0, 0, 0, 0], "pure day with day-NaN must stay transparent");
     assert_eq!(&out[20..24], &[0, 0, 0, 0], "pure night with night-NaN must stay transparent");
 }
+
+#[test]
+fn test_green_variants_respect_own_modifiers_when_sharing_red_blue_bands() {
+    use composat::compositor::{
+        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
+    };
+    use composat::enhancer::quantize_unit_to_u8;
+    use composat::geo::TileAngles;
+
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    reg.load_toml_str(
+        r#"
+[composites.syn_mod_diff]
+type = "true_color"
+red   = { band = "C02", modifiers = ["sunz_corrected"] }
+green = { kind = "synthetic_green", red = "C02", nir = "C03", blue = "C01", weights = [0.45, 0.10, 0.45], modifiers = [] }
+blue  = { band = "C01", modifiers = ["sunz_corrected"] }
+sharpen = { enabled = false, high_res_band = "C02" }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+
+[composites.ndvi_mod_diff]
+type = "true_color"
+red   = { band = "B03", modifiers = ["sunz_corrected"] }
+green = { kind = "ndvi_hybrid_green", base = "B02", red = "B03", nir = "B04", ndvi_min = 0.0, ndvi_max = 1.0, limits = [0.0, 1.0], strength = 1.0, modifiers = [] }
+blue  = { band = "B01", modifiers = [] }
+sharpen = { enabled = false, high_res_band = "B03" }
+enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
+"#,
+    )
+    .unwrap();
+
+    // sun_zenith = 60 deg -> cos(60) = 0.5, so sunz_corrected doubles reflectance.
+    let angles = TileAngles {
+        width: 1,
+        height: 1,
+        sun_zenith: vec![60.0],
+        sat_zenith: vec![0.0],
+        relative_azimuth: vec![0.0],
+        latitude: vec![0.0],
+    };
+    let ctx = CompositeContext {
+        tile_width: 1,
+        tile_height: 1,
+        angles: Some(&angles),
+        rayleigh: None,
+        enable_sharpen: false,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.9,
+        sun_earth_distance_au: 1.0,
+    };
+    let mut scratch = CompositeScratch::new();
+
+    // Part A: synthetic_green with modifiers=[] must NOT reuse sunz-corrected C02/C01.
+    // R = 40.0, B = 32.0, G = 0.45*20 + 0.10*50 + 0.45*16 = 21.2 (not 37.4).
+    let c01 = [16.0f32];
+    let c02 = [20.0f32];
+    let c03 = [50.0f32];
+    let mut syn_map = BandTileMap::new();
+    syn_map.insert(BandKey::new("C01"), &c01);
+    syn_map.insert(BandKey::new("C02"), &c02);
+    syn_map.insert(BandKey::new("C03"), &c03);
+
+    let mut out_syn = [0u8; 4];
+    evaluate_composite_tile_with_context(
+        reg.get("syn_mod_diff").unwrap(),
+        &syn_map,
+        ctx,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out_syn,
+    )
+    .unwrap();
+    assert_eq!(out_syn[0], quantize_unit_to_u8(40.0 / 100.0));
+    assert_eq!(out_syn[1], quantize_unit_to_u8(21.2 / 100.0));
+    assert_eq!(out_syn[2], quantize_unit_to_u8(32.0 / 100.0));
+    assert_eq!(out_syn[3], 255);
+
+    // Part B: ndvi_hybrid_green with modifiers=[] must NOT reuse sunz-corrected B03.
+    // Uncorrected NDVI = (60 - 20) / (60 + 20) = 0.5 -> G = 0.5*20 + 0.5*60 = 40.0 (not 28.0).
+    let b01 = [12.0f32];
+    let b02 = [20.0f32];
+    let b03 = [20.0f32];
+    let b04 = [60.0f32];
+    let mut ndvi_map = BandTileMap::new();
+    ndvi_map.insert(BandKey::new("B01"), &b01);
+    ndvi_map.insert(BandKey::new("B02"), &b02);
+    ndvi_map.insert(BandKey::new("B03"), &b03);
+    ndvi_map.insert(BandKey::new("B04"), &b04);
+
+    let mut out_ndvi = [0u8; 4];
+    evaluate_composite_tile_with_context(
+        reg.get("ndvi_mod_diff").unwrap(),
+        &ndvi_map,
+        ctx,
+        PixelFormat::Rgba8,
+        &mut scratch,
+        &mut out_ndvi,
+    )
+    .unwrap();
+    assert_eq!(out_ndvi[0], quantize_unit_to_u8(40.0 / 100.0));
+    assert_eq!(out_ndvi[1], quantize_unit_to_u8(40.0 / 100.0));
+    assert_eq!(out_ndvi[2], quantize_unit_to_u8(12.0 / 100.0));
+    assert_eq!(out_ndvi[3], 255);
+}

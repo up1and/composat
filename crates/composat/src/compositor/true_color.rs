@@ -16,6 +16,14 @@ enum RayleighAttenuationRef<'a> {
     External(&'a [f32]),
 }
 
+#[inline]
+fn solar_modifiers_match(a: &[ModifierKind], b: &[ModifierKind]) -> bool {
+    has_mod(a, ModifierKind::SunzCorrected) == has_mod(b, ModifierKind::SunzCorrected)
+        && has_mod(a, ModifierKind::RayleighCorrected)
+            == has_mod(b, ModifierKind::RayleighCorrected)
+        && has_mod(a, ModifierKind::SunzReduced) == has_mod(b, ModifierKind::SunzReduced)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_solar_modifiers(
     raw: &[f32],
@@ -385,10 +393,11 @@ fn eval_ndvi_hybrid_green(
         &mut scratch.aux_nir[..pixel_count],
     );
 
-    // Reuse corrected red plane when `red == spec.red.band`, otherwise compute separately.
-    let red_plane: &[f32] = if red == &spec.red.band {
-        &scratch.r[..pixel_count]
-    } else {
+    // Reuse corrected red plane when `red == spec.red.band` and effective modifiers match.
+    let red_plane: &[f32] =
+        if red == &spec.red.band && solar_modifiers_match(modifiers, &spec.red.modifiers) {
+            &scratch.r[..pixel_count]
+        } else {
         let raw_ndvi_red = require_band_plane(bands, red, pixel_count)?;
         scratch.aux_ndvi_red.resize(pixel_count, 0.0);
         apply_solar_modifiers(
@@ -452,10 +461,11 @@ fn eval_synthetic_green(
     pixel_count: usize,
     scratch: &mut CompositeScratch,
 ) -> Result<()> {
-    // Reuse already-corrected red & blue planes when matching `spec.red`/`spec.blue`.
-    let red_plane: &[f32] = if red == &spec.red.band {
-        &scratch.r[..pixel_count]
-    } else {
+    // Reuse already-corrected red & blue planes when matching `spec.red`/`spec.blue` and modifiers.
+    let red_plane: &[f32] =
+        if red == &spec.red.band && solar_modifiers_match(modifiers, &spec.red.modifiers) {
+            &scratch.r[..pixel_count]
+        } else {
         let raw_syn_red = require_band_plane(bands, red, pixel_count)?;
         scratch.aux_ndvi_red.resize(pixel_count, 0.0);
         apply_solar_modifiers(
@@ -472,9 +482,10 @@ fn eval_synthetic_green(
         &scratch.aux_ndvi_red[..pixel_count]
     };
 
-    let blue_plane: &[f32] = if blue == &spec.blue.band {
-        &scratch.b[..pixel_count]
-    } else {
+    let blue_plane: &[f32] =
+        if blue == &spec.blue.band && solar_modifiers_match(modifiers, &spec.blue.modifiers) {
+            &scratch.b[..pixel_count]
+        } else {
         let raw_syn_blue = require_band_plane(bands, blue, pixel_count)?;
         scratch.aux_syn_blue.resize(pixel_count, 0.0);
         apply_solar_modifiers(
