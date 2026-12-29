@@ -267,6 +267,15 @@ impl ResampleScratch {
     }
 }
 
+/// Maximum source window pixel count for a single contiguous `read_rect_raw` call
+/// in `BandResampler::resample_tile_with_map` (4 Mi pixels = 8 MiB `u16` buffer).
+/// Larger/sparser bounding boxes fall back to bounded source-block reads.
+const MAX_SINGLE_READ_PIXELS: usize = 4 * 1024 * 1024;
+
+/// Source block edge length (pixels) for bounded fallback reads in `resample_tile_with_map`.
+/// Each block read covers at most `(SOURCE_BLOCK_SIZE + 1)^2` pixels (~526 KiB `u16`).
+const SOURCE_BLOCK_SIZE: usize = 512;
+
 /// Low-memory band resampler reading minimal source windows from a `BandSource`
 /// and calibrating inline via `CalibrationLut`.
 pub struct BandResampler {
@@ -388,6 +397,17 @@ impl BandResampler {
             out.fill(f32::NAN);
             return Ok(());
         };
+
+        if bounds.pixel_count() > MAX_SINGLE_READ_PIXELS {
+            return self.resample_tile_with_map_blocked(
+                map,
+                bounds,
+                method,
+                SOURCE_BLOCK_SIZE,
+                scratch,
+                out,
+            );
+        }
 
         let raw_len = bounds.pixel_count();
         scratch.raw_u16.resize(raw_len, 0);
@@ -608,6 +628,131 @@ impl BandResampler {
         }
         Ok(())
     }
+
+    /// Fallback for large/sparse inverse-projection bounding boxes.
+    ///
+    /// Groups valid destination pixels by `block_size × block_size` source block so each
+    /// `read_rect_raw` call and `scratch.raw_u16` allocation stays bounded by
+    /// `(block_size + 1)^2` pixels while skipping empty interior blocks completely.
+    fn resample_tile_with_map_blocked(
+        &self,
+        map: &TileCoordMap,
+        bounds: TileRect,
+        method: ResampleMethod,
+        block_size: usize,
+        scratch: &mut ResampleScratch,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let bw = bounds.width;
+        let bh = bounds.height;
+        let nbx = bw.div_ceil(block_size);
+        let max_x_i = (bw - 1) as isize;
+        let max_y_i = (bh - 1) as isize;
+        let max_x_f = (bw - 1) as f64;
+        let max_y_f = (bh - 1) as f64;
+
+        out.fill(f32::NAN);
+
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        for i in 0..map.local_cols.len() {
+            let lc = map.local_cols[i];
+            if lc.is_nan() {
+                continue;
+            }
+            let ll = map.local_lines[i];
+            let (sx, sy) = match method {
+                ResampleMethod::Nearest => (
+                    (lc.round() as isize).clamp(0, max_x_i) as usize,
+                    (ll.round() as isize).clamp(0, max_y_i) as usize,
+                ),
+                ResampleMethod::Bilinear => (
+                    (lc as f64).clamp(0.0, max_x_f).floor() as usize,
+                    (ll as f64).clamp(0.0, max_y_f).floor() as usize,
+                ),
+            };
+            let bid = (sy / block_size) * nbx + (sx / block_size);
+            entries.push((bid, i));
+        }
+
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        entries.sort_unstable_by_key(|&(bid, _)| bid);
+
+        let mut start = 0;
+        while start < entries.len() {
+            let bid = entries[start].0;
+            let mut end = start + 1;
+            while end < entries.len() && entries[end].0 == bid {
+                end += 1;
+            }
+            let run = &entries[start..end];
+
+            let mut min_x = usize::MAX;
+            let mut min_y = usize::MAX;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            for &(_, idx) in run {
+                let lc = map.local_cols[idx];
+                let ll = map.local_lines[idx];
+                let (x0, y0, x1, y1) = match method {
+                    ResampleMethod::Nearest => {
+                        let ix = (lc.round() as isize).clamp(0, max_x_i) as usize;
+                        let iy = (ll.round() as isize).clamp(0, max_y_i) as usize;
+                        (ix, iy, ix, iy)
+                    }
+                    ResampleMethod::Bilinear => {
+                        let ix0 = (lc as f64).clamp(0.0, max_x_f).floor() as usize;
+                        let iy0 = (ll as f64).clamp(0.0, max_y_f).floor() as usize;
+                        (ix0, iy0, (ix0 + 1).min(bw - 1), (iy0 + 1).min(bh - 1))
+                    }
+                };
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+            }
+
+            let rw = max_x - min_x + 1;
+            let rh = max_y - min_y + 1;
+            let raw_len = rw * rh;
+            scratch.raw_u16.resize(raw_len, 0);
+            self.source.read_rect_raw(
+                bounds.x + min_x,
+                bounds.y + min_y,
+                rw,
+                rh,
+                &mut scratch.raw_u16[..raw_len],
+            )?;
+            let raw = &scratch.raw_u16[..raw_len];
+
+            match method {
+                ResampleMethod::Nearest => {
+                    for &(_, idx) in run {
+                        let ix = (map.local_cols[idx].round() as isize).clamp(0, max_x_i) as usize
+                            - min_x;
+                        let iy = (map.local_lines[idx].round() as isize).clamp(0, max_y_i) as usize
+                            - min_y;
+                        out[idx] = self.lut.calibrate_pixel(raw[iy * rw + ix]);
+                    }
+                }
+                ResampleMethod::Bilinear => {
+                    let ox = min_x as f64;
+                    let oy = min_y as f64;
+                    for &(_, idx) in run {
+                        let cx = (map.local_cols[idx] as f64).clamp(0.0, max_x_f) - ox;
+                        let cy = (map.local_lines[idx] as f64).clamp(0.0, max_y_f) - oy;
+                        out[idx] = sample_bilinear_u16_lut(raw, rw, rh, cx, cy, &self.lut);
+                    }
+                }
+            }
+
+            start = end;
+        }
+
+        Ok(())
+    }
 }
 
 fn validate_tile_in_area(tile: TileRect, area: &AreaDefinition) -> Result<()> {
@@ -696,5 +841,259 @@ fn sample_bilinear_u16_lut(
         (v_sum / w_sum) as f32
     } else {
         f32::NAN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::band::{BandMeta, PhysicalQuantity};
+
+    struct MockBandSource {
+        meta: BandMeta,
+        reads: Mutex<Vec<TileRect>>,
+    }
+
+    impl MockBandSource {
+        fn new(width: usize, height: usize) -> Self {
+            let area = AreaDefinition::from_proj4(
+                "mock",
+                "EPSG:4326",
+                width,
+                height,
+                [0.0, 0.0, width as f64, height as f64],
+            )
+            .unwrap();
+            let meta = BandMeta {
+                key: BandKey::new("B01"),
+                area,
+                central_wavelength_um: 0.64,
+                nominal_resolution_m: 1000,
+                quantity: PhysicalQuantity::ReflectancePercent,
+            };
+            Self {
+                meta,
+                reads: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn pixel_dn(sx: usize, sy: usize) -> u16 {
+            // Periodic Space Mask pixels to exercise NaN-safe interpolation across blocks.
+            if (sx + sy * 3) % 17 == 0 {
+                65534
+            } else {
+                ((sx * 7 + sy * 13) % 1000) as u16
+            }
+        }
+
+        fn take_reads(&self) -> Vec<TileRect> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+    }
+
+    impl BandSource for MockBandSource {
+        fn meta(&self) -> &BandMeta {
+            &self.meta
+        }
+
+        fn read_rect_raw(
+            &self,
+            x: usize,
+            y: usize,
+            w: usize,
+            h: usize,
+            dst: &mut [u16],
+        ) -> Result<()> {
+            self.reads.lock().unwrap().push(TileRect::new(x, y, w, h));
+            for ly in 0..h {
+                for lx in 0..w {
+                    dst[ly * w + lx] = Self::pixel_dn(x + lx, y + ly);
+                }
+            }
+            Ok(())
+        }
+
+        fn build_calibrator(
+            &self,
+            _mode: CalibMode,
+            _target: CalibrationTarget,
+        ) -> Result<CalibrationLut> {
+            Ok(CalibrationLut::from_fn(
+                self.meta.key.clone(),
+                self.meta.quantity,
+                |c| if c == 65534 { f32::NAN } else { c as f32 * 0.1 },
+            ))
+        }
+    }
+
+    fn make_resampler(width: usize, height: usize) -> (Arc<MockBandSource>, BandResampler) {
+        let src = Arc::new(MockBandSource::new(width, height));
+        let lut = src
+            .build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)
+            .unwrap();
+        let resampler = BandResampler {
+            source: Arc::clone(&src) as Arc<dyn BandSource>,
+            band: src.meta.key.clone(),
+            src_area: src.meta.area.clone(),
+            lut,
+        };
+        (src, resampler)
+    }
+
+    #[test]
+    fn blocked_fallback_matches_single_read_bit_exact() {
+        let (_src, resampler) = make_resampler(256, 256);
+        let samples: &[(f32, f32)] = &[
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (31.7, 15.2),
+            (32.0, 31.9),
+            (31.99, 32.01),
+            (63.5, 63.5),
+            (f32::NAN, f32::NAN),
+            (127.3, 200.8),
+            (191.6, 31.4),
+            (254.6, 254.8),
+            (255.0, 255.0),
+            (0.0, 255.0),
+            (255.0, 0.0),
+            (f32::NAN, f32::NAN),
+            (17.0, 0.0), // Space Mask hit
+            (16.6, 0.2), // Adjacent to Space Mask
+        ];
+        let tile = TileRect::new(0, 0, 4, 4);
+        assert_eq!(samples.len(), tile.pixel_count());
+        let map = TileCoordMap {
+            tile,
+            src_bounds: Some(TileRect::new(0, 0, 256, 256)),
+            local_cols: samples.iter().map(|&(c, _)| c).collect(),
+            local_lines: samples.iter().map(|&(_, l)| l).collect(),
+        };
+
+        for method in [ResampleMethod::Nearest, ResampleMethod::Bilinear] {
+            let mut scratch_single = ResampleScratch::new();
+            let mut scratch_blocked = ResampleScratch::new();
+            let mut out_single = vec![0.0f32; tile.pixel_count()];
+            let mut out_blocked = vec![0.0f32; tile.pixel_count()];
+
+            resampler
+                .resample_tile_with_map(&map, method, &mut scratch_single, &mut out_single)
+                .unwrap();
+            resampler
+                .resample_tile_with_map_blocked(
+                    &map,
+                    map.src_bounds.unwrap(),
+                    method,
+                    32,
+                    &mut scratch_blocked,
+                    &mut out_blocked,
+                )
+                .unwrap();
+
+            for (i, (&a, &b)) in out_single.iter().zip(out_blocked.iter()).enumerate() {
+                assert!(
+                    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits(),
+                    "method={method:?} idx={i}: single={a} ({:#x}) vs blocked={b} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_sparse_bounds_uses_bounded_blocked_reads() {
+        let dim = 4096usize;
+        assert!(dim * dim > MAX_SINGLE_READ_PIXELS);
+        let (src, resampler) = make_resampler(dim, dim);
+        let samples: &[(f32, f32)] = &[
+            (0.25, 0.75),
+            (4094.6, 4094.2),
+            (f32::NAN, f32::NAN),
+            (4095.0, 0.0),
+            (0.0, 4095.0),
+            (f32::NAN, f32::NAN),
+        ];
+        let tile = TileRect::new(0, 0, 3, 2);
+        let bounds = TileRect::new(0, 0, dim, dim);
+        let map = TileCoordMap {
+            tile,
+            src_bounds: Some(bounds),
+            local_cols: samples.iter().map(|&(c, _)| c).collect(),
+            local_lines: samples.iter().map(|&(_, l)| l).collect(),
+        };
+
+        let max_block_buf = (SOURCE_BLOCK_SIZE + 1) * (SOURCE_BLOCK_SIZE + 1);
+        for method in [ResampleMethod::Bilinear, ResampleMethod::Nearest] {
+            let _ = src.take_reads();
+            let mut scratch = ResampleScratch::new();
+            let mut out = vec![0.0f32; tile.pixel_count()];
+            resampler
+                .resample_tile_with_map(&map, method, &mut scratch, &mut out)
+                .unwrap();
+
+            let reads = src.take_reads();
+            assert_eq!(reads.len(), 4, "expected 4 corner block reads for {method:?}");
+            for r in &reads {
+                assert!(
+                    r.width <= SOURCE_BLOCK_SIZE + 1 && r.height <= SOURCE_BLOCK_SIZE + 1,
+                    "oversized block read {r:?}"
+                );
+                assert!(
+                    r.pixel_count() <= 4,
+                    "expected isolated corner read <= 4 px, got {r:?}"
+                );
+            }
+            assert!(
+                scratch.raw_u16.capacity() <= max_block_buf,
+                "scratch buffer grew beyond bound: {} > {max_block_buf}",
+                scratch.raw_u16.capacity()
+            );
+
+            for (i, &(lc, ll)) in samples.iter().enumerate() {
+                if lc.is_nan() {
+                    assert!(out[i].is_nan(), "slot {i} expected NaN, got {}", out[i]);
+                } else {
+                    let expected = match method {
+                        ResampleMethod::Nearest => {
+                            let ix = (lc.round() as isize).clamp(0, (dim - 1) as isize) as usize;
+                            let iy = (ll.round() as isize).clamp(0, (dim - 1) as isize) as usize;
+                            resampler.lut.calibrate_pixel(MockBandSource::pixel_dn(ix, iy))
+                        }
+                        ResampleMethod::Bilinear => {
+                            let ix0 = (lc as f64).floor() as usize;
+                            let iy0 = (ll as f64).floor() as usize;
+                            let ix1 = (ix0 + 1).min(dim - 1);
+                            let iy1 = (iy0 + 1).min(dim - 1);
+                            let rw = ix1 - ix0 + 1;
+                            let rh = iy1 - iy0 + 1;
+                            let mut mini = vec![0u16; rw * rh];
+                            for ly in 0..rh {
+                                for lx in 0..rw {
+                                    mini[ly * rw + lx] =
+                                        MockBandSource::pixel_dn(ix0 + lx, iy0 + ly);
+                                }
+                            }
+                            sample_bilinear_u16_lut(
+                                &mini,
+                                rw,
+                                rh,
+                                lc as f64 - ix0 as f64,
+                                ll as f64 - iy0 as f64,
+                                &resampler.lut,
+                            )
+                        }
+                    };
+                    assert!(
+                        (out[i].is_nan() && expected.is_nan())
+                            || out[i].to_bits() == expected.to_bits(),
+                        "method={method:?} slot {i}: got {}, expected {expected}",
+                        out[i]
+                    );
+                }
+            }
+        }
     }
 }
