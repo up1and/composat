@@ -256,10 +256,160 @@ struct ChannelPlacement {
     flip_y: bool,
 }
 
+struct ChannelDatasetAttrs {
+    byte_order: ByteOrder,
+    signed_raw: bool,
+    scale_factor: f64,
+    add_offset: f64,
+    warm_scale_factor: Option<f64>,
+    warm_add_offset: Option<f64>,
+    fill_value: Option<i64>,
+    fill_value_u16: u16,
+    valid_range: Option<(i64, i64)>,
+    valid_cold_range: Option<(i64, i64)>,
+}
+
 struct ChannelCalibration {
     calib: FciCalibParams,
     byte_order: ByteOrder,
     fill_value_u16: u16,
+}
+
+#[inline]
+fn f64_approx_eq(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
+}
+
+#[inline]
+fn opt_f64_approx_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => f64_approx_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn validate_chunk_consistency(
+    existing: &PendingBand,
+    path: &Path,
+    ch_name: &str,
+    proj: &Hdf5GeosProjAttrs,
+    placement: &ChannelPlacement,
+    attrs: &ChannelDatasetAttrs,
+) -> Result<()> {
+    let err = |field: &str, expected: String, got: String| -> ComposatError {
+        h5_err(
+            path,
+            format!(
+                "inconsistent FCI chunk for channel '{ch_name}': {field} mismatch (expected {expected}, got {got})"
+            ),
+        )
+    };
+
+    if existing.flip_y != placement.flip_y {
+        return Err(err(
+            "flip_y",
+            existing.flip_y.to_string(),
+            placement.flip_y.to_string(),
+        ));
+    }
+    for (field, a, b) in [
+        ("x0_rad", existing.x0_rad, placement.x0_rad),
+        ("y0_rad", existing.y0_rad, placement.y0_rad),
+        ("dx_rad", existing.dx_rad, placement.dx_rad),
+        ("dy_rad", existing.dy_rad, placement.dy_rad),
+    ] {
+        if !f64_approx_eq(a, b) {
+            return Err(err(field, a.to_string(), b.to_string()));
+        }
+    }
+
+    if existing.sweep != proj.sweep {
+        return Err(err(
+            "sweep",
+            format!("{:?}", existing.sweep),
+            format!("{:?}", proj.sweep),
+        ));
+    }
+    for (field, a, b) in [
+        ("sub_lon_deg", existing.sub_lon_deg, proj.sub_lon_deg),
+        ("r_s_km", existing.r_s_km, proj.r_s_km),
+        ("r_eq_km", existing.r_eq_km, proj.r_eq_km),
+        ("r_pol_km", existing.r_pol_km, proj.r_pol_km),
+    ] {
+        if !f64_approx_eq(a, b) {
+            return Err(err(field, a.to_string(), b.to_string()));
+        }
+    }
+
+    if existing.byte_order != attrs.byte_order {
+        return Err(err(
+            "byte_order",
+            format!("{:?}", existing.byte_order),
+            format!("{:?}", attrs.byte_order),
+        ));
+    }
+    if existing.calib.signed_raw != attrs.signed_raw {
+        return Err(err(
+            "signed_raw",
+            existing.calib.signed_raw.to_string(),
+            attrs.signed_raw.to_string(),
+        ));
+    }
+    for (field, a, b) in [
+        ("scale_factor", existing.calib.scale_factor, attrs.scale_factor),
+        ("add_offset", existing.calib.add_offset, attrs.add_offset),
+    ] {
+        if !f64_approx_eq(a, b) {
+            return Err(err(field, a.to_string(), b.to_string()));
+        }
+    }
+    for (field, a, b) in [
+        (
+            "warm_scale_factor",
+            existing.calib.warm_scale_factor,
+            attrs.warm_scale_factor,
+        ),
+        (
+            "warm_add_offset",
+            existing.calib.warm_add_offset,
+            attrs.warm_add_offset,
+        ),
+    ] {
+        if !opt_f64_approx_eq(a, b) {
+            return Err(err(field, format!("{a:?}"), format!("{b:?}")));
+        }
+    }
+    if existing.calib.fill_value != attrs.fill_value {
+        return Err(err(
+            "fill_value",
+            format!("{:?}", existing.calib.fill_value),
+            format!("{:?}", attrs.fill_value),
+        ));
+    }
+    if existing.fill_value_u16 != attrs.fill_value_u16 {
+        return Err(err(
+            "fill_value_u16",
+            existing.fill_value_u16.to_string(),
+            attrs.fill_value_u16.to_string(),
+        ));
+    }
+    if existing.calib.valid_range != attrs.valid_range {
+        return Err(err(
+            "valid_range",
+            format!("{:?}", existing.calib.valid_range),
+            format!("{:?}", attrs.valid_range),
+        ));
+    }
+    if existing.calib.valid_cold_range != attrs.valid_cold_range {
+        return Err(err(
+            "valid_cold_range",
+            format!("{:?}", existing.calib.valid_cold_range),
+            format!("{:?}", attrs.valid_cold_range),
+        ));
+    }
+
+    Ok(())
 }
 
 fn scan_file(
@@ -391,6 +541,7 @@ fn scan_channel(
     let grid = read_channel_grid(file, path, ch_name, &rad_path, chunk_w, row_end_0)?;
 
     let bucket_key = (ch_name.to_string(), grid.full_width, grid.full_height);
+    let placement = channel_placement(&grid, path, ch_name)?;
     let chunk = FciBandChunk {
         path: path.to_path_buf(),
         row_start_0,
@@ -400,11 +551,12 @@ fn scan_channel(
         chunk_shape,
     };
     if let Some(existing) = pending.get_mut(&bucket_key) {
+        let ds_attrs = read_channel_dataset_attrs(path, &rad_ds, &rad_path)?;
+        validate_chunk_consistency(existing, path, ch_name, proj, &placement, &ds_attrs)?;
         existing.chunks.push(chunk);
         return Ok(());
     }
 
-    let placement = channel_placement(&grid, path, ch_name)?;
     let calibration = read_channel_calibration(file, path, ch_name, &rad_ds, &rad_path)?;
 
     pending.insert(
@@ -551,13 +703,13 @@ fn channel_placement(grid: &ChannelGrid, path: &Path, ch_name: &str) -> Result<C
     })
 }
 
-fn read_channel_calibration(
-    file: &H5File,
+/// Lightweight metadata read directly from `effective_radiance`'s HDF5 dtype and attributes
+/// (no extra HDF5 dataset reads), shared by initial band setup and subsequent chunk validation.
+fn read_channel_dataset_attrs(
     path: &Path,
-    ch_name: &str,
     rad_ds: &H5Dataset,
     rad_path: &str,
-) -> Result<ChannelCalibration> {
+) -> Result<ChannelDatasetAttrs> {
     let rad_dt = rad_ds.dtype();
     let rad_attrs = rad_ds.attributes();
     let (byte_order, signed_raw) = parse_u16_encoding(path, rad_dt, &rad_attrs, rad_path)?;
@@ -572,6 +724,29 @@ fn read_channel_calibration(
         .unwrap_or(u16::MAX);
     let valid_range = attr_i64_pair(&rad_attrs, "valid_range");
     let valid_cold_range = attr_i64_pair(&rad_attrs, "valid_cold_range");
+
+    Ok(ChannelDatasetAttrs {
+        byte_order,
+        signed_raw,
+        scale_factor,
+        add_offset,
+        warm_scale_factor,
+        warm_add_offset,
+        fill_value,
+        fill_value_u16,
+        valid_range,
+        valid_cold_range,
+    })
+}
+
+fn read_channel_calibration(
+    file: &H5File,
+    path: &Path,
+    ch_name: &str,
+    rad_ds: &H5Dataset,
+    rad_path: &str,
+) -> Result<ChannelCalibration> {
+    let ds_attrs = read_channel_dataset_attrs(path, rad_ds, rad_path)?;
 
     let prefix = format!("data/{ch_name}/measured");
     let solar_irradiance = read_valid_scalar_f64(
@@ -635,14 +810,14 @@ fn read_channel_calibration(
         band: BandKey::new(ch_name),
         is_vnir,
         central_wavelength_um,
-        scale_factor,
-        add_offset,
-        warm_scale_factor,
-        warm_add_offset,
-        fill_value,
-        valid_range,
-        valid_cold_range,
-        signed_raw,
+        scale_factor: ds_attrs.scale_factor,
+        add_offset: ds_attrs.add_offset,
+        warm_scale_factor: ds_attrs.warm_scale_factor,
+        warm_add_offset: ds_attrs.warm_add_offset,
+        fill_value: ds_attrs.fill_value,
+        valid_range: ds_attrs.valid_range,
+        valid_cold_range: ds_attrs.valid_cold_range,
+        signed_raw: ds_attrs.signed_raw,
         radiance_unit_conversion,
         solar_irradiance,
         earth_sun_distance_au: 1.0,
@@ -655,8 +830,8 @@ fn read_channel_calibration(
 
     Ok(ChannelCalibration {
         calib,
-        byte_order,
-        fill_value_u16,
+        byte_order: ds_attrs.byte_order,
+        fill_value_u16: ds_attrs.fill_value_u16,
     })
 }
 
