@@ -485,10 +485,19 @@ impl RayleighSource {
 /// Smooth cloud attenuation weight reducing Rayleigh subtraction over bright clouds (`> threshold_pct`).
 #[inline]
 pub fn cloud_attenuation_weight(redband_pct: f32, threshold_pct: f32) -> f32 {
-    if !redband_pct.is_finite() || redband_pct <= threshold_pct || threshold_pct >= 100.0 {
+    if !redband_pct.is_finite()
+        || !threshold_pct.is_finite()
+        || redband_pct <= threshold_pct
+        || threshold_pct >= 100.0
+    {
         1.0
     } else {
-        (1.0 - (redband_pct - threshold_pct) / (100.0 - threshold_pct)).clamp(0.0, 1.0)
+        let w = 1.0 - (redband_pct - threshold_pct) / (100.0 - threshold_pct);
+        if w.is_finite() {
+            w.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -497,14 +506,23 @@ pub fn cloud_attenuation_weight(redband_pct: f32, threshold_pct: f32) -> f32 {
 pub fn high_zenith_reduction(sun_zenith_deg: f32, cfg: RayleighConfig) -> f32 {
     if !sun_zenith_deg.is_finite() {
         0.0
-    } else if cfg.reduce_strength <= 0.0 || sun_zenith_deg <= cfg.reduce_lim_low_deg {
+    } else if !cfg.reduce_strength.is_finite()
+        || !cfg.reduce_lim_low_deg.is_finite()
+        || !cfg.reduce_lim_high_deg.is_finite()
+        || cfg.reduce_strength <= 0.0
+        || sun_zenith_deg <= cfg.reduce_lim_low_deg
+    {
         1.0
     } else if cfg.reduce_lim_high_deg <= cfg.reduce_lim_low_deg {
         (1.0 - cfg.reduce_strength).clamp(0.0, 1.0)
     } else {
         let frac = (sun_zenith_deg - cfg.reduce_lim_low_deg)
             / (cfg.reduce_lim_high_deg - cfg.reduce_lim_low_deg);
-        (1.0 - cfg.reduce_strength * frac).clamp(0.0, 1.0)
+        if frac.is_finite() {
+            (1.0 - cfg.reduce_strength * frac).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 }
 

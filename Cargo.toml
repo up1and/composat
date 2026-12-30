@@ -19,6 +19,7 @@ readme = "README.md"
 bzip2 = "0.6"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 crossbeam-channel = "0.5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hdf5-reader = { version = "0.13", default-features = false }
@@ -28,6 +29,7 @@ mzstd = "0.2"
 netcdf-reader = { version = "0.13", default-features = false, features = ["netcdf4"] }
 png = "0.18"
 proj4rs = "0.1"
+proptest = "1"
 quick_cache = "0.6"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

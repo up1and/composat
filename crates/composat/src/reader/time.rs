@@ -100,4 +100,21 @@ mod tests {
             assert_eq!(mjd_to_utc_string(bad_mjd), "invalid");
         }
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_parse_and_format_roundtrip(
+            year in 1970_i64..=2100_i64,
+            month in 1_u32..=12_u32,
+            day in 1_u32..=28_u32,
+            hour in 0_u32..24_u32,
+            min in 0_u32..60_u32,
+            sec in 0_u32..60_u32,
+        ) {
+            let stamp = format!("{year:04}{month:02}{day:02}{hour:02}{min:02}{sec:02}");
+            let expected = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z");
+            let mjd = parse_ymd_hms_to_mjd(&stamp).expect("valid date must parse");
+            proptest::prop_assert_eq!(mjd_to_utc_string(mjd), expected);
+        }
+    }
 }

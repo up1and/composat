@@ -34,4 +34,14 @@ tracing.workspace = true
 weezl.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 netcdf-reader.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[[bench]]
+name = "pipeline"
+harness = false
