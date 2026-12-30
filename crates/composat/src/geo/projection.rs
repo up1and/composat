@@ -56,7 +56,17 @@ pub fn wrap_lon_180(lon_deg: f64) -> f64 {
     }
 }
 
-const WGS84_SEMI_MAJOR_M: f64 = 6_378_137.0;
+/// Preserve `-180.0` for forward projection west edges while wrapping out-of-range longitudes.
+#[inline]
+fn normalize_forward_lon(lon_deg: f64) -> f64 {
+    if (-180.0..=180.0).contains(&lon_deg) {
+        lon_deg
+    } else {
+        wrap_lon_180(lon_deg)
+    }
+}
+
+pub(crate) const WGS84_SEMI_MAJOR_M: f64 = 6_378_137.0;
 const WEB_MERCATOR_MAX_LAT_DEG: f64 = 85.051_128_779_806_6;
 const WGS84_PROJ4: &str = "+proj=longlat +datum=WGS84 +no_defs";
 const EPSG_3857_PROJ4: &str =
@@ -202,12 +212,12 @@ impl Projection for Proj4Projection {
             return None;
         }
         match &self.kind {
-            Proj4Kind::GeographicWgs84 { .. } => Some((wrap_lon_180(lon_deg), lat_deg)),
+            Proj4Kind::GeographicWgs84 { .. } => Some((normalize_forward_lon(lon_deg), lat_deg)),
             Proj4Kind::WebMercator { .. } => {
                 if lat_deg.abs() > WEB_MERCATOR_MAX_LAT_DEG {
                     return None;
                 }
-                let lon_rad = wrap_lon_180(lon_deg).to_radians();
+                let lon_rad = normalize_forward_lon(lon_deg).to_radians();
                 let lat_rad = lat_deg.to_radians();
                 let x = WGS84_SEMI_MAJOR_M * lon_rad;
                 let y = WGS84_SEMI_MAJOR_M
@@ -223,7 +233,10 @@ impl Projection for Proj4Projection {
                 is_geographic,
                 ..
             } => {
-                let mut pt = (wrap_lon_180(lon_deg).to_radians(), lat_deg.to_radians());
+                let mut pt = (
+                    normalize_forward_lon(lon_deg).to_radians(),
+                    lat_deg.to_radians(),
+                );
                 proj4rs::transform::transform(wgs84, proj, &mut pt).ok()?;
                 let (x, y) = if *is_geographic {
                     (pt.0.to_degrees(), pt.1.to_degrees())

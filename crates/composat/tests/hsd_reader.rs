@@ -764,6 +764,14 @@ fn test_segments_for_bbox() {
     let antimeridian = segments_for_bbox(SensorKind::Ahi, [160.0, -10.0, 200.0, 10.0]).unwrap();
     assert!(!antimeridian.is_empty());
     assert!(antimeridian.contains(&5) && antimeridian.contains(&6));
+    assert_eq!(
+        segments_for_bbox(SensorKind::Ahi, [160.0, -10.0, -160.0, 10.0]).unwrap(),
+        antimeridian
+    );
+    assert_eq!(
+        segments_for_bbox(SensorKind::Ahi, [160.0, 0.0, 150.0, 55.0]).unwrap(),
+        vec![1, 2, 3, 4, 5]
+    );
 
     assert!(segments_for_bbox(SensorKind::Ahi, [0.0, 35.0, 30.0, 60.0])
         .unwrap()
@@ -775,6 +783,14 @@ fn test_segments_for_bbox() {
     ));
     assert!(matches!(
         segments_for_bbox(SensorKind::Ahi, [10.0, 0.0, 10.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [180.0, 0.0, -180.0, 10.0]),
+        Err(ComposatError::InvalidArea(_))
+    ));
+    assert!(matches!(
+        segments_for_bbox(SensorKind::Ahi, [200.0, 0.0, 170.0, 10.0]),
         Err(ComposatError::InvalidArea(_))
     ));
     assert!(matches!(

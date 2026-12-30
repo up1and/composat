@@ -391,3 +391,107 @@ fn test_proj4_rejects_invalid_ellipsoid_flattening_and_axis_params() {
         "+proj=longlat +ellps=WGS84 +R=6371000 must not take GeographicWgs84 fast path"
     );
 }
+
+#[test]
+fn test_antimeridian_lonlat_bbox_and_west_boundary() {
+    use composat::geo::{project_lonlat_bbox, SweepAxis};
+    use composat::ComposatError;
+
+    let assert_roundtrip = |area: &AreaDefinition, tol_deg: f64| {
+        let (max_c, max_l) = ((area.width() - 1) as f64, (area.height() - 1) as f64);
+        for (lon, lat) in [(175.0, 5.0), (-175.0, -5.0)] {
+            let (col, line) = area.lonlat_to_pixel(lon, lat).unwrap();
+            assert!(col > 0.0 && col < max_c && line > 0.0 && line < max_l);
+            let (lon2, lat2) = area.pixel_to_lonlat(col, line).unwrap();
+            assert!(ang_diff_deg(lon2, lon) < tol_deg && (lat2 - lat).abs() < tol_deg);
+        }
+    };
+
+    let wrap = [170.0, -20.0, -170.0, 20.0];
+    let ext = [170.0, -20.0, 190.0, 20.0];
+    let west = [-180.0, 0.0, -170.0, 10.0];
+
+    // EPSG:4326 equivalence, edges, round-trip, and -180.0 west edge preservation.
+    let a4326 = AreaDefinition::from_lonlat_bbox("fiji", "EPSG:4326", wrap, 20, 40).unwrap();
+    let a4326_ext = AreaDefinition::from_lonlat_bbox("ext", "EPSG:4326", ext, 20, 40).unwrap();
+    assert_eq!(a4326.extent(), ext);
+    assert_eq!(a4326.extent(), a4326_ext.extent());
+    for (col, exp_lon) in [(-0.5, 170.0), (9.5, 180.0), (19.5, -170.0)] {
+        assert!(ang_diff_deg(a4326.pixel_to_lonlat(col, 19.5).unwrap().0, exp_lon) < 1e-9);
+    }
+    assert_roundtrip(&a4326, 1e-9);
+    assert_eq!(
+        AreaDefinition::from_lonlat_bbox("west", "EPSG:4326", west, 10, 10)
+            .unwrap()
+            .extent(),
+        west
+    );
+
+    // EPSG:3857 continuous extent, resolution sizing, round-trip, and -180.0 west edge.
+    let wm = AreaDefinition::from_lonlat_bbox("wm", "EPSG:3857", wrap, 100, 100).unwrap();
+    assert!(wm.extent()[2] > 20_037_508.0);
+    assert!(((wm.extent()[2] - wm.extent()[0]) - 2_226_389.816).abs() < 1.0);
+    let wm_res = AreaDefinition::from_lonlat_bbox_resolution("wm_res", "EPSG:3857", wrap, 10_000.0)
+        .unwrap();
+    assert!((220..=226).contains(&wm_res.width()));
+    assert_roundtrip(&wm, 1e-6);
+    let wm_west = AreaDefinition::from_lonlat_bbox("wm_west", "EPSG:3857", west, 10, 10)
+        .unwrap()
+        .extent();
+    assert!((wm_west[0] + 20_037_508.343).abs() < 1.0 && (wm_west[2] + 18_924_313.435).abs() < 1.0);
+
+    // GeosProjection equivalence.
+    let geos = GeosProjection::from_cgms(
+        140.7, 42_164.0, 6_378.137, 6_356.752_3, 20_466_275, 20_466_275, 2750.5, 2750.5,
+        SweepAxis::Y,
+    )
+    .unwrap();
+    assert_eq!(project_lonlat_bbox(&geos, wrap).unwrap(), project_lonlat_bbox(&geos, ext).unwrap());
+
+    // Pacific-centered Mercator, LCC, and polar stereographic projections.
+    for (proj_str, bbox) in [
+        ("+proj=merc +lon_0=180 +datum=WGS84 +units=m +no_defs", wrap),
+        (
+            "+proj=lcc +lat_1=30 +lat_2=60 +lat_0=45 +lon_0=180 +datum=WGS84 +units=m +no_defs",
+            [170.0, 30.0, -170.0, 60.0],
+        ),
+        ("+proj=stere +lat_0=90 +lon_0=0 +datum=WGS84 +units=m +no_defs", [170.0, 65.0, -170.0, 80.0]),
+    ] {
+        let area = AreaDefinition::from_lonlat_bbox("pac", proj_str, bbox, 64, 64).unwrap();
+        let width_m = area.extent()[2] - area.extent()[0];
+        assert!(width_m > 0.0 && width_m < 2_500_000.0, "proj='{proj_str}' width_m={width_m}");
+        for (lon, lat) in [(bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3])] {
+            let (col, line) = area.lonlat_to_pixel(lon, lat).unwrap();
+            assert!((-0.51..=63.51).contains(&col) && (-0.51..=63.51).contains(&line));
+        }
+    }
+
+    // Non-WGS84 geographic Proj4 unwrapping and round-trip.
+    let grs80 = AreaDefinition::from_lonlat_bbox(
+        "grs80",
+        "+proj=longlat +ellps=GRS80 +no_defs",
+        wrap,
+        40,
+        40,
+    )
+    .unwrap();
+    for (got, want) in grs80.extent().into_iter().zip(ext) {
+        assert!((got - want).abs() < 1e-6);
+    }
+    assert_roundtrip(&grs80, 1e-6);
+
+    // Cut-meridian rejection and invalid bboxes.
+    let merc_cut =
+        Proj4Projection::from_proj4("+proj=merc +lon_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+    assert!(matches!(project_lonlat_bbox(&merc_cut, wrap), Err(ComposatError::InvalidArea(_))));
+    let wgs84 = Proj4Projection::from_proj4("EPSG:4326").unwrap();
+    for bad in [
+        [10.0, 0.0, 10.0, 10.0],
+        [180.0, 0.0, -180.0, 10.0],
+        [200.0, 0.0, 170.0, 10.0],
+        [-100.0, 0.0, 300.0, 10.0],
+        [-190.0, 0.0, 10.0, 10.0],
+    ] {
+        assert!(matches!(project_lonlat_bbox(&wgs84, bad), Err(ComposatError::InvalidArea(_))));
+    }
+}

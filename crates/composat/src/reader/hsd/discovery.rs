@@ -462,8 +462,10 @@ pub(crate) fn ahi_segments_for_bbox(bbox_deg: [f64; 4]) -> Result<Vec<u8>> {
         lons.push(lon_min + t * (lon_max - lon_min));
         lats.push(lat_min + t * (lat_max - lat_min));
     }
-    if lon_min < 140.7 && 140.7 < lon_max {
-        lons.push(140.7);
+    for sub_lon in [140.7, 140.7 + 360.0] {
+        if lon_min < sub_lon && sub_lon < lon_max {
+            lons.push(sub_lon);
+        }
     }
     if lat_min < 0.0 && 0.0 < lat_max {
         lats.push(0.0);

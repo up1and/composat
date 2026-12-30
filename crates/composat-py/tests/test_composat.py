@@ -128,8 +128,17 @@ class ComposatBindingTest(unittest.TestCase):
             composat.segments_for_bbox("ahi", [75.0, 0.0, 160.0, 55.0]),
             [1, 2, 3, 4, 5],
         )
-        with self.assertRaises(composat.ComposatError):
-            composat.segments_for_bbox("ahi", [160.0, 0.0, 75.0, 55.0])
+        self.assertEqual(
+            composat.segments_for_bbox("ahi", [160.0, -10.0, -160.0, 10.0]),
+            composat.segments_for_bbox("ahi", [160.0, -10.0, 200.0, 10.0]),
+        )
+        for bad in (
+            [160.0, 0.0, 160.0, 55.0],
+            [180.0, 0.0, -180.0, 55.0],
+            [200.0, 0.0, 170.0, 55.0],
+        ):
+            with self.assertRaises(composat.ComposatError):
+                composat.segments_for_bbox("ahi", bad)
         with self.assertRaises(composat.ComposatError):
             composat.segments_for_bbox("fci", [-20.0, -20.0, 20.0, 20.0])
         with self.assertRaises(composat.ComposatError):
@@ -173,6 +182,9 @@ class ComposatBindingTest(unittest.TestCase):
         self.assertEqual(area.extent, [100.0, 10.0, 140.0, 40.0])
         self.assertAlmostEqual(area.pixel_size[0], 1.0)
         self.assertAlmostEqual(area.pixel_size[1], 1.0)
+
+        fiji = composat.AreaDefinition.from_lonlat_bbox("fiji", "EPSG:4326", [170.0, -20.0, -170.0, 20.0], 20, 40)
+        self.assertEqual(fiji.extent, [170.0, -20.0, 190.0, 20.0])
 
         area_res = composat.AreaDefinition.from_lonlat_bbox_resolution("res", "EPSG:4326", [100.0, 10.0, 101.0, 11.0], 11132.0)
         self.assertEqual((area_res.width, area_res.height), (10, 10))
