@@ -294,10 +294,12 @@ pub fn fill_tile_angles(
     for cy in 0..(ny - 1) {
         let y0 = ys[cy];
         let y1 = ys[cy + 1];
+        let y_end = if cy + 1 == ny - 1 { y1 + 1 } else { y1 };
         let dy_inv = 1.0 / ((y1 - y0) as f64);
         for cx in 0..(nx - 1) {
             let x0 = xs[cx];
             let x1 = xs[cx + 1];
+            let x_end = if cx + 1 == nx - 1 { x1 + 1 } else { x1 };
             let dx_inv = 1.0 / ((x1 - x0) as f64);
 
             let c00 = grid[cy * nx + cx];
@@ -328,11 +330,11 @@ pub fn fill_tile_angles(
                 let (s01, v01, a01, l01) = c01.unwrap();
                 let (s11, v11, a11, l11) = c11.unwrap();
 
-                for ly in y0..=y1 {
+                for ly in y0..y_end {
                     let wy = ((ly - y0) as f64) * dy_inv;
                     let w0y = 1.0 - wy;
                     let row_off = ly * w;
-                    for lx in x0..=x1 {
+                    for lx in x0..x_end {
                         let wx = ((lx - x0) as f64) * dx_inv;
                         let w0x = 1.0 - wx;
                         let w00 = w0x * w0y;
@@ -349,10 +351,10 @@ pub fn fill_tile_angles(
                 }
             } else {
                 // Exact per-pixel fallback for limb, space mask, or zenith-singularity cells.
-                for ly in y0..=y1 {
+                for ly in y0..y_end {
                     let py = (tile.y + ly) as f64;
                     let row_off = ly * w;
-                    for lx in x0..=x1 {
+                    for lx in x0..x_end {
                         let px = (tile.x + lx) as f64;
                         let idx = row_off + lx;
                         match area.pixel_to_lonlat(px, py) {

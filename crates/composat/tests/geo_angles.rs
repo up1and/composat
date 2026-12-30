@@ -166,3 +166,81 @@ fn test_sun_earth_distance_au_perihelion_aphelion_and_fallback() {
     assert_eq!(sun_earth_distance_au(f64::NAN), 1.0);
     assert_eq!(sun_earth_distance_au(f64::INFINITY), 1.0);
 }
+
+#[test]
+fn test_fill_tile_angles_covers_all_pixels_without_sentinels() {
+    use composat::geo::{fill_tile_angles, TileAngles};
+
+    let proj = composat::reader::hsd::ProjectionInfo {
+        sub_lon: 140.7,
+        cfac: 20_466_275,
+        lfac: 20_466_275,
+        coff: 2750.5,
+        loff: 2750.5,
+        distance_from_earth_center: 42164.0,
+        earth_equatorial_radius: 6378.137,
+        earth_polar_radius: 6356.7523,
+        req2_rpol2_by_req2: 0.00669438444,
+        rpol2_by_req2: 0.993305616,
+        req2_by_rpol2: 1.006739501,
+        coefficient_for_sd: 1737122264.0,
+        resampling_types: 1,
+        resampling_size: 4,
+    };
+    let geos = GeosProjection::from_hsd_projection(&proj).unwrap();
+    let extent = geos.band_extent(5500, 5500, 0);
+    let area = AreaDefinition::new("himawari_2km", Arc::new(geos.clone()), 5500, 5500, extent)
+        .unwrap();
+    let sun = solar_position_from_mjd(61399.09746527778);
+    let sat = SatellitePosition::from_geos(&geos);
+
+    let sentinel = -999.0f32;
+    let shapes = [(17, 23), (32, 32), (65, 49), (2, 2), (1, 5), (5, 1)];
+    for (tw, th) in shapes {
+        // Test both an interior origin (bilinear cells) and a limb origin (fallback cells).
+        for (label, ox, oy) in [("interior", 1500, 1500), ("limb", 100, 2500)] {
+            let tile = TileRect::new(ox, oy, tw, th);
+            let n = tile.pixel_count();
+            let mut out = TileAngles {
+                width: tw,
+                height: th,
+                sun_zenith: vec![sentinel; n],
+                sat_zenith: vec![sentinel; n],
+                relative_azimuth: vec![sentinel; n],
+                latitude: vec![sentinel; n],
+            };
+            fill_tile_angles(&area, tile, sun, sat, 8, &mut out);
+
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let idx = ly * tw + lx;
+                    assert_ne!(out.sun_zenith[idx], sentinel, "{label} {tw}x{th} ({lx},{ly}) sunz");
+                    assert_ne!(out.sat_zenith[idx], sentinel, "{label} {tw}x{th} ({lx},{ly}) satz");
+                    assert_ne!(out.relative_azimuth[idx], sentinel, "{label} {tw}x{th} ({lx},{ly}) azi");
+                    assert_ne!(out.latitude[idx], sentinel, "{label} {tw}x{th} ({lx},{ly}) lat");
+
+                    let exact = area
+                        .pixel_to_lonlat((tile.x + lx) as f64, (tile.y + ly) as f64)
+                        .map(|(lon, lat)| (pixel_angles(lon, lat, sun, sat), lat));
+                    match exact {
+                        None => {
+                            assert!(out.sun_zenith[idx].is_nan());
+                            assert!(out.sat_zenith[idx].is_nan());
+                            assert!(out.relative_azimuth[idx].is_nan());
+                            assert!(out.latitude[idx].is_nan());
+                        }
+                        Some((ex, lat)) => {
+                            assert!((out.sun_zenith[idx] as f64 - ex.sun_zenith).abs() < 0.05);
+                            assert!((out.sat_zenith[idx] as f64 - ex.sat_zenith).abs() < 0.05);
+                            assert!(
+                                (out.relative_azimuth[idx] as f64 - ex.relative_azimuth).abs()
+                                    < 0.05
+                            );
+                            assert!((out.latitude[idx] as f64 - lat).abs() < 0.05);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

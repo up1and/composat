@@ -321,30 +321,19 @@ impl GeoTiffEncoder {
                 "invalid image dimensions {width}x{height}"
             )));
         }
-        let block_count = match layout {
-            TiffLayout::Tiled {
-                tile_width,
-                tile_height,
-            } => {
-                if tile_width == 0 || tile_height == 0 || tile_width % 16 != 0 || tile_height % 16 != 0
-                {
-                    return Err(ComposatError::Writer(format!(
-                        "tile size must be non-zero multiples of 16, got {tile_width}x{tile_height}"
-                    )));
-                }
-                let tiles_x = width.div_ceil(tile_width);
-                let tiles_y = height.div_ceil(tile_height);
-                tiles_x * tiles_y
+        if let TiffLayout::Tiled {
+            tile_width,
+            tile_height,
+        } = layout
+        {
+            if tile_width == 0 || tile_height == 0 || tile_width % 16 != 0 || tile_height % 16 != 0
+            {
+                return Err(ComposatError::Writer(format!(
+                    "tile size must be non-zero multiples of 16, got {tile_width}x{tile_height}"
+                )));
             }
-            TiffLayout::Stripped { rows_per_strip } => {
-                if rows_per_strip == 0 {
-                    return Err(ComposatError::Writer(
-                        "rows_per_strip must be > 0".to_string(),
-                    ));
-                }
-                height.div_ceil(rows_per_strip)
-            }
-        };
+        }
+        let block_count = layout.block_count("GeoTIFF", width, height)?;
 
         let bigtiff = resolve_bigtiff(width, height, format, bigtiff_mode, bigtiff_threshold_bytes);
 
@@ -399,7 +388,14 @@ impl GeoTiffEncoder {
         }
         let spp = self.format.samples_per_pixel();
         let bpp = self.format.bytes_per_pixel();
-        let expected_in = w * h * bpp;
+        let expected_in = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| {
+                ComposatError::Writer(format!(
+                    "GeoTIFF block byte size overflow for {w}x{h}x{bpp}"
+                ))
+            })?;
         if raw_bytes.len() != expected_in {
             return Err(ComposatError::Writer(format!(
                 "block byte length {} != {w}x{h}x{bpp} ({expected_in})",
@@ -663,4 +659,68 @@ pub(crate) fn compress_block(codec: Compression, input: &[u8], out: &mut Vec<u8>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_geotiff_meta() -> GeoTiffMetadata {
+        GeoTiffMetadata {
+            pixel_scale: [1.0, 1.0, 0.0],
+            tiepoint: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            geo_key_directory: Vec::new(),
+            geo_double_params: Vec::new(),
+            geo_ascii_params: None,
+        }
+    }
+
+    #[test]
+    fn create_rejects_tile_count_overflow() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("overflow.tif");
+        let err = GeoTiffEncoder::create(
+            &path,
+            usize::MAX,
+            usize::MAX,
+            TiffLayout::Tiled {
+                tile_width: 16,
+                tile_height: 16,
+            },
+            Compression::None,
+            PixelFormat::Rgba8,
+            BigTiffMode::Auto,
+            BIGTIFF_AUTO_THRESHOLD_BYTES,
+            test_geotiff_meta(),
+        )
+        .err()
+        .expect("expected tile count overflow error");
+        assert!(matches!(err, ComposatError::Writer(_)), "unexpected err: {err:?}");
+        assert!(err.to_string().contains("overflow"), "{err}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn write_block_rejects_byte_size_overflow() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("block_overflow.tif");
+        let mut enc = GeoTiffEncoder::create(
+            &path,
+            16,
+            16,
+            TiffLayout::Tiled {
+                tile_width: 16,
+                tile_height: 16,
+            },
+            Compression::None,
+            PixelFormat::Rgba8,
+            BigTiffMode::Auto,
+            BIGTIFF_AUTO_THRESHOLD_BYTES,
+            test_geotiff_meta(),
+        )
+        .unwrap();
+        let err = enc.write_block(0, &[], usize::MAX, 2).unwrap_err();
+        assert!(matches!(err, ComposatError::Writer(_)), "unexpected err: {err:?}");
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
 }

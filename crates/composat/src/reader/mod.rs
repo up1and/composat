@@ -126,7 +126,9 @@ pub(crate) fn validate_read_rect(
             height,
         });
     }
-    let expected_len = w * h;
+    let expected_len = w.checked_mul(h).ok_or_else(|| {
+        ComposatError::Store(format!("read_rect_raw dimensions overflow: {w}x{h}"))
+    })?;
     if dst_len != expected_len {
         return Err(ComposatError::Store(format!(
             "destination buffer length {dst_len} does not match {w}x{h} ({expected_len})"
@@ -171,5 +173,30 @@ pub fn segments_for_bbox(sensor: SensorKind, bbox_deg: [f64; 4]) -> Result<Vec<u
         SensorKind::Fci | SensorKind::Agri => Err(ComposatError::InvalidArea(format!(
             "segments_for_bbox is not yet implemented for sensor {sensor} (currently supported: AHI)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_read_rect_rejects_dimension_overflow() {
+        let err = validate_read_rect(
+            &BandStoreMode::ChunkCached {
+                lru_budget_bytes: 0,
+            },
+            &BandKey::new("B13"),
+            usize::MAX,
+            usize::MAX,
+            0,
+            0,
+            usize::MAX,
+            2,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ComposatError::Store(_)), "unexpected err: {err:?}");
+        assert!(err.to_string().contains("overflow"), "{err}");
     }
 }

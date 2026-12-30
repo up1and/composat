@@ -583,47 +583,122 @@ impl BandResampler {
         scratch: &mut ResampleScratch,
         out: &mut [f32],
     ) -> Result<()> {
-        let sx0 = tile.x * ratio;
-        let sy0 = tile.y * ratio;
-        let bw = tile.width * ratio;
-        let bh = tile.height * ratio;
-        debug_assert!(
-            sx0 + bw <= self.src_area.width() && sy0 + bh <= self.src_area.height(),
-            "native downsample source rect [{sx0}..{}, {sy0}..{}] exceeds {}x{}",
-            sx0 + bw,
-            sy0 + bh,
-            self.src_area.width(),
-            self.src_area.height(),
-        );
+        self.resample_native_downsample_box_with_limit(
+            tile,
+            ratio,
+            MAX_SINGLE_READ_PIXELS,
+            scratch,
+            out,
+        )
+    }
 
-        let raw_len = bw * bh;
-        scratch.raw_u16.resize(raw_len, 0);
-        self.source
-            .read_rect_raw(sx0, sy0, bw, bh, &mut scratch.raw_u16[..raw_len])?;
-        let raw = &scratch.raw_u16[..raw_len];
+    fn resample_native_downsample_box_with_limit(
+        &self,
+        tile: TileRect,
+        ratio: usize,
+        max_read_pixels: usize,
+        scratch: &mut ResampleScratch,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if ratio == 0 {
+            return Err(ComposatError::Resample(
+                "native downsample ratio must be > 0".to_string(),
+            ));
+        }
+        let sx0 = tile.x.checked_mul(ratio).ok_or_else(|| {
+            ComposatError::Resample(format!(
+                "native downsample source x overflow: {} * {ratio}",
+                tile.x
+            ))
+        })?;
+        let sy0 = tile.y.checked_mul(ratio).ok_or_else(|| {
+            ComposatError::Resample(format!(
+                "native downsample source y overflow: {} * {ratio}",
+                tile.y
+            ))
+        })?;
+        let bw = tile.width.checked_mul(ratio).ok_or_else(|| {
+            ComposatError::Resample(format!(
+                "native downsample source width overflow: {} * {ratio}",
+                tile.width
+            ))
+        })?;
+        let bh = tile.height.checked_mul(ratio).ok_or_else(|| {
+            ComposatError::Resample(format!(
+                "native downsample source height overflow: {} * {ratio}",
+                tile.height
+            ))
+        })?;
+        if sx0.checked_add(bw).is_none_or(|end| end > self.src_area.width())
+            || sy0.checked_add(bh).is_none_or(|end| end > self.src_area.height())
+        {
+            return Err(ComposatError::Resample(format!(
+                "native downsample source rect [{sx0}..+{bw}, {sy0}..+{bh}] exceeds {}x{}",
+                self.src_area.width(),
+                self.src_area.height(),
+            )));
+        }
+        let px_footprint = ratio.checked_mul(ratio).ok_or_else(|| {
+            ComposatError::Resample(format!("native downsample ratio overflow: {ratio}x{ratio}"))
+        })?;
 
-        for ly in 0..tile.height {
-            let src_y0 = ly * ratio;
-            let dst_row = ly * tile.width;
-            for lx in 0..tile.width {
-                let src_x0 = lx * ratio;
-                let mut sum = 0.0f64;
-                let mut valid = 0usize;
-                for ky in 0..ratio {
-                    let row_off = (src_y0 + ky) * bw + src_x0;
-                    for kx in 0..ratio {
-                        let v = self.lut.calibrate_pixel(raw[row_off + kx]) as f64;
-                        if v.is_finite() {
-                            sum += v;
-                            valid += 1;
+        let max_px = max_read_pixels.max(1);
+        let (chunk_dst_w, chunk_dst_h) = match bw.checked_mul(ratio) {
+            Some(row_src_px) if row_src_px > 0 && row_src_px <= max_px => (
+                tile.width,
+                (max_px / row_src_px).max(1).min(tile.height),
+            ),
+            _ => (1.max(max_px / px_footprint).min(tile.width), 1),
+        };
+
+        for dy0 in (0..tile.height).step_by(chunk_dst_h) {
+            let cur_dh = (tile.height - dy0).min(chunk_dst_h);
+            let cur_bh = cur_dh * ratio;
+            let cur_sy = sy0 + dy0 * ratio;
+            for dx0 in (0..tile.width).step_by(chunk_dst_w) {
+                let cur_dw = (tile.width - dx0).min(chunk_dst_w);
+                let cur_bw = cur_dw * ratio;
+                let cur_sx = sx0 + dx0 * ratio;
+                let cur_len = cur_bw.checked_mul(cur_bh).ok_or_else(|| {
+                    ComposatError::Resample(format!(
+                        "native downsample chunk size overflow: {cur_bw}x{cur_bh}"
+                    ))
+                })?;
+
+                scratch.raw_u16.resize(cur_len, 0);
+                self.source.read_rect_raw(
+                    cur_sx,
+                    cur_sy,
+                    cur_bw,
+                    cur_bh,
+                    &mut scratch.raw_u16[..cur_len],
+                )?;
+                let raw = &scratch.raw_u16[..cur_len];
+
+                for ly in 0..cur_dh {
+                    let src_y0 = ly * ratio;
+                    let dst_row = (dy0 + ly) * tile.width + dx0;
+                    for lx in 0..cur_dw {
+                        let src_x0 = lx * ratio;
+                        let mut sum = 0.0f64;
+                        let mut valid = 0usize;
+                        for ky in 0..ratio {
+                            let row_off = (src_y0 + ky) * cur_bw + src_x0;
+                            for kx in 0..ratio {
+                                let v = self.lut.calibrate_pixel(raw[row_off + kx]) as f64;
+                                if v.is_finite() {
+                                    sum += v;
+                                    valid += 1;
+                                }
+                            }
                         }
+                        out[dst_row + lx] = if valid > 0 {
+                            (sum / valid as f64) as f32
+                        } else {
+                            f32::NAN
+                        };
                     }
                 }
-                out[dst_row + lx] = if valid > 0 {
-                    (sum / valid as f64) as f32
-                } else {
-                    f32::NAN
-                };
             }
         }
         Ok(())
@@ -1095,5 +1170,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_downsample_box_chunked_matches_single_read_bit_exact() {
+        let ratio = 4usize;
+        let dim = 128usize;
+        let (src, resampler) = make_resampler(dim, dim);
+        let tile = TileRect::new(0, 0, dim / ratio, dim / ratio);
+        let n = tile.pixel_count();
+
+        let _ = src.take_reads();
+        let mut scratch_full = ResampleScratch::new();
+        let mut out_full = vec![0.0f32; n];
+        resampler
+            .resample_native_downsample_box_with_limit(
+                tile,
+                ratio,
+                MAX_SINGLE_READ_PIXELS,
+                &mut scratch_full,
+                &mut out_full,
+            )
+            .unwrap();
+        let full_reads = src.take_reads();
+        assert_eq!(full_reads.len(), 1);
+
+        // (a) Row-chunking limit: one destination row = 128 * 4 = 512 src px -> 2 rows per chunk = 1024 px.
+        let row_limit = 1024usize;
+        let mut scratch_row = ResampleScratch::new();
+        let mut out_row = vec![0.0f32; n];
+        resampler
+            .resample_native_downsample_box_with_limit(
+                tile,
+                ratio,
+                row_limit,
+                &mut scratch_row,
+                &mut out_row,
+            )
+            .unwrap();
+        let row_reads = src.take_reads();
+        assert!(row_reads.len() > 1);
+        for r in &row_reads {
+            assert!(r.pixel_count() <= row_limit, "oversized row read {r:?}");
+        }
+        assert!(
+            scratch_row.raw_u16.capacity() <= row_limit,
+            "row scratch exceeded limit: {}",
+            scratch_row.raw_u16.capacity()
+        );
+
+        // (b) Row + col chunking limit: smaller than 1 full row (512 px), fits 5 dst cols (5 * 16 = 80 <= 90).
+        let rc_limit = 90usize;
+        let mut scratch_rc = ResampleScratch::new();
+        let mut out_rc = vec![0.0f32; n];
+        resampler
+            .resample_native_downsample_box_with_limit(
+                tile,
+                ratio,
+                rc_limit,
+                &mut scratch_rc,
+                &mut out_rc,
+            )
+            .unwrap();
+        let rc_reads = src.take_reads();
+        assert!(rc_reads.len() > row_reads.len());
+        for r in &rc_reads {
+            assert!(r.pixel_count() <= rc_limit, "oversized rc read {r:?}");
+        }
+        assert!(
+            scratch_rc.raw_u16.capacity() <= rc_limit,
+            "rc scratch exceeded limit: {}",
+            scratch_rc.raw_u16.capacity()
+        );
+
+        for (label, got) in [("row", &out_row), ("row_col", &out_rc)] {
+            for (i, (&exp, &act)) in out_full.iter().zip(got.iter()).enumerate() {
+                assert!(
+                    (exp.is_nan() && act.is_nan()) || exp.to_bits() == act.to_bits(),
+                    "{label} mismatch at idx {i}: exp={exp} act={act}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_downsample_box_rejects_overflow_and_oob() {
+        let (_src, resampler) = make_resampler(64, 64);
+        let mut scratch = ResampleScratch::new();
+        let mut out = vec![0.0f32; 16];
+
+        assert!(matches!(
+            resampler.resample_native_downsample_box(
+                TileRect::new(0, 0, 4, 4),
+                0,
+                &mut scratch,
+                &mut out,
+            ),
+            Err(ComposatError::Resample(_))
+        ));
+        assert!(matches!(
+            resampler.resample_native_downsample_box(
+                TileRect::new(0, 0, 4, 4),
+                usize::MAX,
+                &mut scratch,
+                &mut out,
+            ),
+            Err(ComposatError::Resample(_))
+        ));
+        assert!(matches!(
+            resampler.resample_native_downsample_box(
+                TileRect::new(15, 0, 4, 4),
+                4,
+                &mut scratch,
+                &mut out,
+            ),
+            Err(ComposatError::Resample(_))
+        ));
     }
 }

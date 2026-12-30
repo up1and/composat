@@ -413,7 +413,12 @@ pub(crate) fn read_h5_u16_region(
     w: usize,
     dst: &mut [u16],
 ) -> Result<()> {
-    let expected = h * w;
+    let expected = h.checked_mul(w).ok_or_else(|| {
+        h5_err(
+            path,
+            format!("{var_name} region dimensions overflow: {h}x{w}"),
+        )
+    })?;
     if dst.len() != expected {
         return Err(h5_err(
             path,
@@ -423,16 +428,22 @@ pub(crate) fn read_h5_u16_region(
             ),
         ));
     }
+    let y_end = y.checked_add(h).ok_or_else(|| {
+        h5_err(path, format!("{var_name} row slice end overflow: {y}+{h}"))
+    })?;
+    let x_end = x.checked_add(w).ok_or_else(|| {
+        h5_err(path, format!("{var_name} col slice end overflow: {x}+{w}"))
+    })?;
     let selection = SliceInfo {
         selections: vec![
             SliceInfoElem::Slice {
                 start: y as u64,
-                end: (y + h) as u64,
+                end: y_end as u64,
                 step: 1,
             },
             SliceInfoElem::Slice {
                 start: x as u64,
-                end: (x + w) as u64,
+                end: x_end as u64,
                 step: 1,
             },
         ],
@@ -485,6 +496,19 @@ pub(crate) struct ChunkedCacheParams<'a> {
     pub stats: &'a AtomicStoreStats,
 }
 
+fn checked_chunk_block_idx(cy: usize, num_cx: usize, cx: usize) -> Result<u32> {
+    let linear = cy
+        .checked_mul(num_cx)
+        .and_then(|v| v.checked_add(cx))
+        .ok_or_else(|| {
+            ComposatError::Store(format!(
+                "HDF5 chunk index overflow: cy={cy}, num_cx={num_cx}, cx={cx}"
+            ))
+        })?;
+    u32::try_from(linear)
+        .map_err(|_| ComposatError::Store(format!("HDF5 chunk index {linear} exceeds u32::MAX")))
+}
+
 /// Read rows `[local_y0..local_y1)` and columns `[x..x+w)` through `SharedBlockCache`,
 /// invoking `read_region` lazily on cache misses and mapping dataset rows via `map_dst_row`.
 #[allow(clippy::too_many_arguments)]
@@ -498,6 +522,9 @@ pub(crate) fn read_chunked_u16_cached(
     map_dst_row: impl Fn(usize) -> usize,
     read_region: impl Fn(usize, usize, usize, usize, &mut [u16]) -> Result<()>,
 ) -> Result<()> {
+    if local_y0 >= local_y1 || w == 0 {
+        return Ok(());
+    }
     let (ch, cw) = params.chunk_shape;
     let end_x = x + w;
     let num_cx = params.dataset_width.div_ceil(cw);
@@ -521,11 +548,14 @@ pub(crate) fn read_chunked_u16_cached(
             let key = BlockCacheKey {
                 band_slot: params.band_slot,
                 part_idx: params.part_idx,
-                block_idx: (cy * num_cx + cx) as u32,
+                block_idx: checked_chunk_block_idx(cy, num_cx, cx)?,
             };
 
             let (chunk_data, hit) = params.cache.get_or_load(key, || {
-                let mut decoded = vec![0u16; cur_h * cur_w];
+                let chunk_len = cur_h.checked_mul(cur_w).ok_or_else(|| {
+                    ComposatError::Store(format!("HDF5 chunk size overflow: {cur_h}x{cur_w}"))
+                })?;
+                let mut decoded = vec![0u16; chunk_len];
                 read_region(chunk_y0, chunk_x0, cur_h, cur_w, &mut decoded)?;
                 params.stats.record_segment_decompressed();
                 Ok(decoded.into())
@@ -550,4 +580,29 @@ pub(crate) fn read_chunked_u16_cached(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_chunk_block_idx_validates_bounds() {
+        assert_eq!(checked_chunk_block_idx(3, 10, 4).unwrap(), 34);
+        assert!(matches!(
+            checked_chunk_block_idx(usize::MAX, 2, 0),
+            Err(ComposatError::Store(_))
+        ));
+        assert!(matches!(
+            checked_chunk_block_idx(1, usize::MAX, 1),
+            Err(ComposatError::Store(_))
+        ));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let err = checked_chunk_block_idx(1, (u32::MAX as usize) + 1, 0).unwrap_err();
+            assert!(matches!(err, ComposatError::Store(_)), "unexpected err: {err:?}");
+            assert!(err.to_string().contains("u32::MAX"), "{err}");
+        }
+    }
 }
