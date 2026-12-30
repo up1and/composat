@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use hdf5_reader::error::Error as H5Error;
 use hdf5_reader::{
@@ -15,6 +16,9 @@ use crate::store::{AtomicStoreStats, BlockCacheKey, SharedBlockCache};
 /// (e.g. `NC_FILL_FLOAT = 9.96920997e+36`).
 const NC_FLOAT_FILL_THRESHOLD: f64 = 1e30;
 
+/// Maximum decoded selection bytes allowed in a single `hdf5-reader` read call (512 MiB).
+pub(crate) const MAX_HDF5_READ_BYTES: usize = 512 * 1024 * 1024;
+
 /// Open an HDF5/NetCDF-4 file in range-backed mode with `hdf5-reader`'s internal chunk cache
 /// disabled (which also disables its 32 MiB hot-dataset copy) so decoded `u16` chunks live
 /// exclusively in `composat`'s global `SharedBlockCache` while per-dataset B-tree index LRU caches
@@ -22,7 +26,8 @@ const NC_FLOAT_FILL_THRESHOLD: f64 = 1e30;
 pub(crate) fn open_hdf5_streaming(path: &Path) -> Result<H5File> {
     let opts = H5OpenOptions::default()
         .with_chunk_cache_bytes(0)
-        .with_chunk_cache_slots(1);
+        .with_chunk_cache_slots(1)
+        .with_max_read_bytes(MAX_HDF5_READ_BYTES);
     H5File::open_with_options(path, opts).map_err(|e| h5_err(path, e))
 }
 
@@ -369,9 +374,16 @@ impl H5Type for RawU16 {
                 byte_order,
                 ..
             } => {
-                let total_bytes = count.checked_mul(2)?;
+                let Some(total_bytes) = count.checked_mul(2) else {
+                    return Some(Err(H5Error::InvalidData(format!(
+                        "RawU16 decode byte length overflow for count {count}"
+                    ))));
+                };
                 if raw.len() < total_bytes {
-                    return None;
+                    return Some(Err(H5Error::InvalidData(format!(
+                        "RawU16 buffer truncated: got {} bytes, expected {total_bytes}",
+                        raw.len()
+                    ))));
                 }
                 let bytes = &raw[..total_bytes];
                 let values = match *byte_order {
@@ -396,38 +408,41 @@ impl H5Type for RawU16 {
         }
     }
 
-    fn native_copy_compatible(_dtype: &Datatype) -> bool {
-        false
+    fn native_copy_compatible(dtype: &Datatype) -> bool {
+        match dtype {
+            Datatype::FixedPoint {
+                size: 2,
+                byte_order,
+                ..
+            } => {
+                #[cfg(target_endian = "little")]
+                {
+                    *byte_order == H5ByteOrder::LittleEndian
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    *byte_order == H5ByteOrder::BigEndian
+                }
+            }
+            _ => false,
+        }
     }
 }
 
-/// Read a 2D `[y..y+h, x..x+w]` window from an HDF5 16-bit dataset and decode into native `u16`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn read_h5_u16_region(
-    dataset: &H5Dataset,
+fn build_2d_slice_info(
     path: &Path,
     var_name: &str,
     y: usize,
     x: usize,
     h: usize,
     w: usize,
-    dst: &mut [u16],
-) -> Result<()> {
+) -> Result<(usize, SliceInfo)> {
     let expected = h.checked_mul(w).ok_or_else(|| {
         h5_err(
             path,
             format!("{var_name} region dimensions overflow: {h}x{w}"),
         )
     })?;
-    if dst.len() != expected {
-        return Err(h5_err(
-            path,
-            format!(
-                "{var_name} destination length {} does not match requested {h}x{w} ({expected})",
-                dst.len()
-            ),
-        ));
-    }
     let y_end = y.checked_add(h).ok_or_else(|| {
         h5_err(path, format!("{var_name} row slice end overflow: {y}+{h}"))
     })?;
@@ -448,6 +463,31 @@ pub(crate) fn read_h5_u16_region(
             },
         ],
     };
+    Ok((expected, selection))
+}
+
+/// Read a 2D `[y..y+h, x..x+w]` window from an HDF5 16-bit dataset and decode into native `u16`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_h5_u16_region(
+    dataset: &H5Dataset,
+    path: &Path,
+    var_name: &str,
+    y: usize,
+    x: usize,
+    h: usize,
+    w: usize,
+    dst: &mut [u16],
+) -> Result<()> {
+    let (expected, selection) = build_2d_slice_info(path, var_name, y, x, h, w)?;
+    if dst.len() != expected {
+        return Err(h5_err(
+            path,
+            format!(
+                "{var_name} destination length {} does not match requested {h}x{w} ({expected})",
+                dst.len()
+            ),
+        ));
+    }
     let arr = dataset
         .read_slice::<RawU16>(&selection)
         .map_err(|e| h5_err(path, e))?;
@@ -460,10 +500,50 @@ pub(crate) fn read_h5_u16_region(
             ),
         ));
     }
-    for (d, s) in dst.iter_mut().zip(arr.iter()) {
-        *d = s.0;
+    if let Some(slice) = arr.as_slice() {
+        for (d, s) in dst.iter_mut().zip(slice.iter()) {
+            *d = s.0;
+        }
+    } else {
+        for (d, s) in dst.iter_mut().zip(arr.iter()) {
+            *d = s.0;
+        }
     }
     Ok(())
+}
+
+/// Read a 2D `[y..y+h, x..x+w]` window from an HDF5 16-bit dataset directly into `Arc<[u16]>`.
+/// Avoids an extra caller-side `vec![0u16; h * w]` allocation when populating `SharedBlockCache`.
+pub(crate) fn read_h5_u16_region_arc(
+    dataset: &H5Dataset,
+    path: &Path,
+    var_name: &str,
+    y: usize,
+    x: usize,
+    h: usize,
+    w: usize,
+) -> Result<Arc<[u16]>> {
+    let (expected, selection) = build_2d_slice_info(path, var_name, y, x, h, w)?;
+    let arr = dataset
+        .read_slice::<RawU16>(&selection)
+        .map_err(|e| h5_err(path, e))?;
+    if arr.len() != expected {
+        return Err(h5_err(
+            path,
+            format!(
+                "{var_name} read_slice({y},{x},{h},{w}) returned {} elements, expected {expected}",
+                arr.len()
+            ),
+        ));
+    }
+    if arr.is_standard_layout() {
+        let (raw_vec, offset) = arr.into_raw_vec_and_offset();
+        let off = offset.unwrap_or(0);
+        let slice = &raw_vec[off..off + expected];
+        Ok(slice.iter().map(|s| s.0).collect())
+    } else {
+        Ok(arr.iter().map(|s| s.0).collect())
+    }
 }
 
 /// Return `Some((ch, cw))` when caching is enabled and a single decoded chunk fits within the budget.
@@ -520,7 +600,7 @@ pub(crate) fn read_chunked_u16_cached(
     w: usize,
     dst: &mut [u16],
     map_dst_row: impl Fn(usize) -> usize,
-    read_region: impl Fn(usize, usize, usize, usize, &mut [u16]) -> Result<()>,
+    read_region: impl Fn(usize, usize, usize, usize) -> Result<Arc<[u16]>>,
 ) -> Result<()> {
     if local_y0 >= local_y1 || w == 0 {
         return Ok(());
@@ -555,10 +635,15 @@ pub(crate) fn read_chunked_u16_cached(
                 let chunk_len = cur_h.checked_mul(cur_w).ok_or_else(|| {
                     ComposatError::Store(format!("HDF5 chunk size overflow: {cur_h}x{cur_w}"))
                 })?;
-                let mut decoded = vec![0u16; chunk_len];
-                read_region(chunk_y0, chunk_x0, cur_h, cur_w, &mut decoded)?;
+                let decoded = read_region(chunk_y0, chunk_x0, cur_h, cur_w)?;
+                if decoded.len() != chunk_len {
+                    return Err(ComposatError::Store(format!(
+                        "HDF5 chunk length {} does not match {cur_h}x{cur_w} ({chunk_len})",
+                        decoded.len()
+                    )));
+                }
                 params.stats.record_segment_decompressed();
-                Ok(decoded.into())
+                Ok(decoded)
             })?;
             if hit {
                 params.stats.record_lru_hit();
@@ -604,5 +689,87 @@ mod tests {
             assert!(matches!(err, ComposatError::Store(_)), "unexpected err: {err:?}");
             assert!(err.to_string().contains("u32::MAX"), "{err}");
         }
+    }
+
+    #[test]
+    fn raw_u16_native_copy_compatible_checks_size_and_endianness() {
+        let (native, opposite) = if cfg!(target_endian = "little") {
+            (H5ByteOrder::LittleEndian, H5ByteOrder::BigEndian)
+        } else {
+            (H5ByteOrder::BigEndian, H5ByteOrder::LittleEndian)
+        };
+        assert!(RawU16::native_copy_compatible(&Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            byte_order: native,
+        }));
+        assert!(RawU16::native_copy_compatible(&Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            byte_order: native,
+        }));
+        assert!(!RawU16::native_copy_compatible(&Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            byte_order: opposite,
+        }));
+        assert!(!RawU16::native_copy_compatible(&Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            byte_order: native,
+        }));
+        assert!(!RawU16::native_copy_compatible(&Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            byte_order: native,
+        }));
+        assert!(!RawU16::native_copy_compatible(&Datatype::FloatingPoint {
+            size: 4,
+            byte_order: native,
+        }));
+    }
+
+    #[test]
+    fn raw_u16_decode_vec_decodes_and_fails_fast_on_malformed_buffers() {
+        let le_dt = Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            byte_order: H5ByteOrder::LittleEndian,
+        };
+        let be_dt = Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            byte_order: H5ByteOrder::BigEndian,
+        };
+
+        let le_bytes = [0x34, 0x12, 0xcd, 0xab];
+        let decoded_le: Vec<u16> = RawU16::decode_vec(&le_bytes, &le_dt, 2)
+            .expect("Some")
+            .expect("Ok")
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(decoded_le, vec![0x1234, 0xabcd]);
+
+        let be_bytes = [0x12, 0x34, 0xab, 0xcd];
+        let decoded_be: Vec<u16> = RawU16::decode_vec(&be_bytes, &be_dt, 2)
+            .expect("Some")
+            .expect("Ok")
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(decoded_be, vec![0x1234, 0xabcd]);
+
+        let overflow = RawU16::decode_vec(&le_bytes, &le_dt, usize::MAX);
+        assert!(
+            matches!(overflow, Some(Err(H5Error::InvalidData(_)))),
+            "expected InvalidData on overflow"
+        );
+
+        let truncated = RawU16::decode_vec(&[0x34, 0x12, 0xcd], &le_dt, 2);
+        assert!(
+            matches!(truncated, Some(Err(H5Error::InvalidData(_)))),
+            "expected InvalidData on truncated buffer"
+        );
     }
 }

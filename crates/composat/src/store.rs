@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use quick_cache::sync::{Cache as QuickCache, DefaultLifecycle, GuardResult};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::band::BandKey;
 use crate::error::{ComposatError, Result};
-use crate::reader::{BandSource, RowStripStream, SatelliteDataset};
+use crate::reader::{BandAccessPattern, BandSource, RowStripStream, SatelliteDataset};
 
 /// Default block height (in rows) for random-access LRU caching of sequential segments.
 pub const CACHE_BLOCK_ROWS: usize = 64;
@@ -446,41 +446,80 @@ impl BandStoreContext {
     }
 }
 
+struct BandSlot {
+    slot: u32,
+    source: OnceLock<Arc<dyn BandSource>>,
+    init_lock: Mutex<()>,
+}
+
+/// Split a `MemoryBounded` total budget into `(in_memory_budget, lru_budget)` such that
+/// `in_memory_budget + lru_budget == max_memory_bytes`.
+pub(crate) fn memory_bounded_budgets(
+    access_pattern: BandAccessPattern,
+    max_memory_bytes: usize,
+) -> (usize, usize) {
+    match access_pattern {
+        BandAccessPattern::RandomChunks => (0, max_memory_bytes),
+        BandAccessPattern::SequentialSegments => {
+            let lru = (max_memory_bytes / 4).min(DEFAULT_LRU_BUDGET_BYTES);
+            (max_memory_bytes.saturating_sub(lru), lru)
+        }
+    }
+}
+
 /// Sensor-agnostic low-memory band store coordinating `BandSource` lifetimes,
 /// global LRU block caching, and runtime I/O statistics.
 pub struct BandStore {
     dataset: Arc<dyn SatelliteDataset>,
     mode: BandStoreMode,
-    band_slots: HashMap<BandKey, u32>,
-    sources: RwLock<HashMap<BandKey, Arc<dyn BandSource>>>,
+    effective_mode: BandStoreMode,
+    bands: HashMap<BandKey, BandSlot>,
     cache: Arc<SharedBlockCache>,
     stats: Arc<AtomicStoreStats>,
 }
 
 impl BandStore {
     pub fn new(dataset: Arc<dyn SatelliteDataset>, mode: BandStoreMode) -> Self {
-        let mut band_slots = HashMap::new();
+        let mut bands = HashMap::new();
         for (idx, band) in dataset.available_bands().into_iter().enumerate() {
-            band_slots.insert(band, idx as u32);
+            bands.insert(
+                band,
+                BandSlot {
+                    slot: idx as u32,
+                    source: OnceLock::new(),
+                    init_lock: Mutex::new(()),
+                },
+            );
         }
-        let lru_budget = match &mode {
-            BandStoreMode::NativeStreaming => 0,
+        let (effective_mode, lru_budget) = match &mode {
+            BandStoreMode::NativeStreaming => (mode.clone(), 0),
             BandStoreMode::Auto {
                 lru_budget_bytes, ..
             }
             | BandStoreMode::SpillBacked {
                 lru_budget_bytes, ..
             }
-            | BandStoreMode::ChunkCached { lru_budget_bytes } => *lru_budget_bytes,
+            | BandStoreMode::ChunkCached { lru_budget_bytes } => (mode.clone(), *lru_budget_bytes),
             BandStoreMode::MemoryBounded {
-                max_memory_bytes, ..
-            } => (*max_memory_bytes / 4).min(DEFAULT_LRU_BUDGET_BYTES),
+                max_memory_bytes,
+                spill_dir,
+            } => {
+                let (in_memory_budget, lru_budget) =
+                    memory_bounded_budgets(dataset.access_pattern(), *max_memory_bytes);
+                (
+                    BandStoreMode::MemoryBounded {
+                        max_memory_bytes: in_memory_budget,
+                        spill_dir: spill_dir.clone(),
+                    },
+                    lru_budget,
+                )
+            }
         };
         Self {
             dataset,
             mode,
-            band_slots,
-            sources: RwLock::new(HashMap::new()),
+            effective_mode,
+            bands,
             cache: Arc::new(SharedBlockCache::new(lru_budget)),
             stats: Arc::new(AtomicStoreStats::default()),
         }
@@ -508,32 +547,32 @@ impl BandStore {
 
     /// Lazily open and retain a `BandSource` handle so repeated accesses across
     /// tiles and composites share the exact same backing state.
+    ///
+    /// Uses a lock-free `OnceLock` fast path and per-band single-flight initialization
+    /// so opening distinct bands concurrently never serializes on a global lock.
     pub fn open_band(&self, band: &BandKey) -> Result<Arc<dyn BandSource>> {
-        if let Ok(guard) = self.sources.read() {
-            if let Some(src) = guard.get(band) {
-                return Ok(Arc::clone(src));
-            }
-        }
-        let band_slot = self
-            .band_slots
+        let entry = self
+            .bands
             .get(band)
-            .copied()
             .ok_or_else(|| ComposatError::BandNotFound(band.clone()))?;
-        let mut guard = self
-            .sources
-            .write()
-            .map_err(|_| ComposatError::Store("band sources lock poisoned".to_string()))?;
-        if let Some(src) = guard.get(band) {
+        if let Some(src) = entry.source.get() {
+            return Ok(Arc::clone(src));
+        }
+        let _guard = entry
+            .init_lock
+            .lock()
+            .map_err(|_| ComposatError::Store("band init lock poisoned".to_string()))?;
+        if let Some(src) = entry.source.get() {
             return Ok(Arc::clone(src));
         }
         let ctx = BandStoreContext::new(
-            self.mode.clone(),
-            band_slot,
+            self.effective_mode.clone(),
+            entry.slot,
             Arc::clone(&self.cache),
             Arc::clone(&self.stats),
         );
         let src = self.dataset.open_band(band, &ctx)?;
-        guard.insert(band.clone(), Arc::clone(&src));
+        let _ = entry.source.set(Arc::clone(&src));
         Ok(src)
     }
 
@@ -708,5 +747,253 @@ mod tests {
 
         stats.release_memory(2048);
         assert_eq!(stats.snapshot().bytes_in_memory, 0);
+    }
+
+    #[test]
+    fn memory_bounded_budgets_never_exceed_total() {
+        let totals = [
+            0usize,
+            128,
+            171,
+            512 * 1024 * 1024,
+            2usize.saturating_mul(1024 * 1024 * 1024),
+            4usize.saturating_mul(1024 * 1024 * 1024),
+        ];
+        for total in totals {
+            let (seq_mem, seq_lru) =
+                memory_bounded_budgets(BandAccessPattern::SequentialSegments, total);
+            assert_eq!(seq_mem + seq_lru, total, "seq total={total}");
+            assert!(seq_lru <= DEFAULT_LRU_BUDGET_BYTES);
+
+            let (rnd_mem, rnd_lru) =
+                memory_bounded_budgets(BandAccessPattern::RandomChunks, total);
+            assert_eq!(rnd_mem + rnd_lru, total, "rnd total={total}");
+            assert_eq!(rnd_mem, 0);
+            assert_eq!(rnd_lru, total);
+        }
+
+        // Verify BandStore wires the split budgets into cache and effective_mode while keeping mode().
+        let ds = Arc::new(MockDataset::new(
+            BandAccessPattern::SequentialSegments,
+            &["B01"],
+            None,
+        ));
+        let total = 1024usize;
+        let store = BandStore::new(
+            ds,
+            BandStoreMode::MemoryBounded {
+                max_memory_bytes: total,
+                spill_dir: None,
+            },
+        );
+        assert_eq!(
+            store.mode(),
+            &BandStoreMode::MemoryBounded {
+                max_memory_bytes: total,
+                spill_dir: None,
+            }
+        );
+        assert_eq!(store.cache.budget_bytes(), 256);
+        assert_eq!(
+            store.effective_mode,
+            BandStoreMode::MemoryBounded {
+                max_memory_bytes: 768,
+                spill_dir: None,
+            }
+        );
+    }
+
+    struct MockBandSource {
+        meta: crate::band::BandMeta,
+    }
+
+    impl BandSource for MockBandSource {
+        fn meta(&self) -> &crate::band::BandMeta {
+            &self.meta
+        }
+
+        fn read_rect_raw(
+            &self,
+            _x: usize,
+            _y: usize,
+            _w: usize,
+            _h: usize,
+            _dst: &mut [u16],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn build_calibrator(
+            &self,
+            _mode: crate::band::CalibMode,
+            _target: crate::band::CalibrationTarget,
+        ) -> Result<crate::band::CalibrationLut> {
+            Ok(crate::band::CalibrationLut::from_fn(
+                self.meta.key.clone(),
+                self.meta.quantity,
+                |c| c as f32,
+            ))
+        }
+    }
+
+    struct MockDataset {
+        pattern: BandAccessPattern,
+        bands: Vec<crate::band::BandMeta>,
+        barrier: Option<Arc<std::sync::Barrier>>,
+        open_calls: Mutex<HashMap<BandKey, usize>>,
+        fail_once: Mutex<Option<BandKey>>,
+    }
+
+    impl MockDataset {
+        fn new(
+            pattern: BandAccessPattern,
+            names: &[&str],
+            barrier: Option<Arc<std::sync::Barrier>>,
+        ) -> Self {
+            let area = crate::geo::AreaDefinition::from_lonlat_bbox(
+                "mock",
+                "EPSG:4326",
+                [0.0, 0.0, 10.0, 10.0],
+                4,
+                4,
+            )
+            .unwrap();
+            let bands = names
+                .iter()
+                .map(|n| crate::band::BandMeta {
+                    key: BandKey::new(*n),
+                    area: area.clone(),
+                    central_wavelength_um: 10.4,
+                    nominal_resolution_m: 2000,
+                    quantity: crate::band::PhysicalQuantity::BrightnessTemperatureK,
+                })
+                .collect();
+            Self {
+                pattern,
+                bands,
+                barrier,
+                open_calls: Mutex::new(HashMap::new()),
+                fail_once: Mutex::new(None),
+            }
+        }
+    }
+
+    impl SatelliteDataset for MockDataset {
+        fn sensor(&self) -> crate::band::SensorKind {
+            crate::band::SensorKind::Ahi
+        }
+
+        fn platform(&self) -> &str {
+            "mock"
+        }
+
+        fn obs_time_midpoint_mjd(&self) -> f64 {
+            60_000.0
+        }
+
+        fn satellite_position(&self) -> crate::geo::SatellitePosition {
+            crate::geo::SatellitePosition {
+                lon_deg: 140.7,
+                lat_deg: 0.0,
+                r_s_km: 42_164.0,
+                r_eq_km: 6_378.137,
+                r_pol_km: 6_356.752_3,
+            }
+        }
+
+        fn available_bands(&self) -> Vec<BandKey> {
+            self.bands.iter().map(|m| m.key.clone()).collect()
+        }
+
+        fn band_meta(&self, band: &BandKey) -> Result<&crate::band::BandMeta> {
+            self.bands
+                .iter()
+                .find(|m| &m.key == band)
+                .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
+        }
+
+        fn access_pattern(&self) -> BandAccessPattern {
+            self.pattern
+        }
+
+        fn open_band(
+            &self,
+            band: &BandKey,
+            _store_ctx: &BandStoreContext,
+        ) -> Result<Arc<dyn BandSource>> {
+            {
+                let mut counts = self.open_calls.lock().unwrap();
+                *counts.entry(band.clone()).or_insert(0) += 1;
+            }
+            let should_fail = {
+                let mut guard = self.fail_once.lock().unwrap();
+                if guard.as_ref() == Some(band) {
+                    guard.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                return Err(ComposatError::Store("transient open error".to_string()));
+            }
+            if (band.as_str() == "B01" || band.as_str() == "B02") && self.barrier.is_some() {
+                self.barrier.as_ref().unwrap().wait();
+            }
+            if band.as_str() == "B03" {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let meta = self.band_meta(band)?.clone();
+            Ok(Arc::new(MockBandSource { meta }))
+        }
+    }
+
+    #[test]
+    fn open_band_runs_different_bands_concurrently_and_deduplicates_same_band() {
+        let ds = Arc::new(MockDataset::new(
+            BandAccessPattern::RandomChunks,
+            &["B01", "B02", "B03", "B04"],
+            Some(Arc::new(std::sync::Barrier::new(2))),
+        ));
+        *ds.fail_once.lock().unwrap() = Some(BandKey::new("B04"));
+        let store = Arc::new(BandStore::new(
+            Arc::clone(&ds) as Arc<dyn SatelliteDataset>,
+            BandStoreMode::ChunkCached {
+                lru_budget_bytes: 0,
+            },
+        ));
+
+        // 1. Opening B01 and B02 concurrently MUST enter dataset.open_band simultaneously
+        //    (would deadlock if a global lock were held across open_band).
+        let s1 = Arc::clone(&store);
+        let s2 = Arc::clone(&store);
+        let t1 = std::thread::spawn(move || s1.open_band(&BandKey::new("B01")).unwrap());
+        let t2 = std::thread::spawn(move || s2.open_band(&BandKey::new("B02")).unwrap());
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // 2. Concurrent opens of the same band (B03) execute open_band exactly once.
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let s = Arc::clone(&store);
+                std::thread::spawn(move || s.open_band(&BandKey::new("B03")).unwrap())
+            })
+            .collect();
+        let srcs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for src in &srcs[1..] {
+            assert!(Arc::ptr_eq(&srcs[0], src));
+        }
+        assert_eq!(ds.open_calls.lock().unwrap().get(&BandKey::new("B03")), Some(&1));
+
+        // 3. Failed open_band does not poison the slot; retry succeeds.
+        assert!(store.open_band(&BandKey::new("B04")).is_err());
+        assert!(store.open_band(&BandKey::new("B04")).is_ok());
+        assert_eq!(ds.open_calls.lock().unwrap().get(&BandKey::new("B04")), Some(&2));
+
+        // 4. Unknown band returns BandNotFound.
+        assert!(matches!(
+            store.open_band(&BandKey::new("B99")),
+            Err(ComposatError::BandNotFound(_))
+        ));
     }
 }

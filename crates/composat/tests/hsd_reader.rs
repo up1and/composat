@@ -856,11 +856,11 @@ fn test_memory_bounded_failed_decompression_releases_budget() {
     // Corrupt segment 1 after discovery so decompression fails at read time.
     std::fs::write(dir.path().join("B13_S0102.DAT.bz2"), b"corrupt bz2 payload").unwrap();
 
-    // Budget fits strictly one segment.
+    // Budget fits strictly one segment in the 75% in-memory share (25% reserved for LRU).
     let store = BandStore::new(
         ds,
         BandStoreMode::MemoryBounded {
-            max_memory_bytes: seg_bytes,
+            max_memory_bytes: (seg_bytes * 4).div_ceil(3),
             spill_dir: None,
         },
     );

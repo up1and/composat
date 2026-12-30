@@ -9,7 +9,7 @@ use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::discovery::AbiBandFile;
 use crate::reader::hdf5_util::{
     chunk_fits_cache, h5_err, open_hdf5_streaming, read_chunked_u16_cached, read_h5_u16_region,
-    ChunkedCacheParams,
+    read_h5_u16_region_arc, ChunkedCacheParams,
 };
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
@@ -54,6 +54,10 @@ impl AbiBandSource {
     ) -> Result<()> {
         read_h5_u16_region(&self.rad_dataset, &self.path, "Rad", y, x, h, w, dst)
     }
+
+    fn read_region_arc(&self, y: usize, x: usize, h: usize, w: usize) -> Result<Arc<[u16]>> {
+        read_h5_u16_region_arc(&self.rad_dataset, &self.path, "Rad", y, x, h, w)
+    }
 }
 
 impl BandSource for AbiBandSource {
@@ -96,7 +100,7 @@ impl BandSource for AbiBandSource {
             w,
             dst,
             |row| row - y,
-            |ry, rx, rh, rw, buf| self.read_region_decoded(ry, rx, rh, rw, buf),
+            |ry, rx, rh, rw| self.read_region_arc(ry, rx, rh, rw),
         )
     }
 

@@ -5,7 +5,8 @@ use crate::band::{BandMeta, CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::Result;
 use crate::reader::fci::discovery::{FciBandEntry, FciFilePool};
 use crate::reader::hdf5_util::{
-    chunk_fits_cache, h5_err, read_chunked_u16_cached, read_h5_u16_region, ChunkedCacheParams,
+    chunk_fits_cache, h5_err, read_chunked_u16_cached, read_h5_u16_region, read_h5_u16_region_arc,
+    ChunkedCacheParams,
 };
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
@@ -61,6 +62,21 @@ impl FciBandSource {
             w,
             dst,
         )
+    }
+
+    fn read_region_arc(
+        &self,
+        path: &Path,
+        local_y: usize,
+        x: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<Arc<[u16]>> {
+        let file = self.file_pool.get_or_open(path)?;
+        let ds = file
+            .dataset(&self.entry.dataset_path)
+            .map_err(|e| h5_err(path, e))?;
+        read_h5_u16_region_arc(&ds, path, &self.entry.dataset_path, local_y, x, h, w)
     }
 }
 
@@ -151,9 +167,7 @@ impl BandSource for FciBandSource {
                             yf - y
                         }
                     },
-                    |ry, rx, rh, rw, buf| {
-                        self.read_region_decoded(&chunk.path, ry, rx, rh, rw, buf)
-                    },
+                    |ry, rx, rh, rw| self.read_region_arc(&chunk.path, ry, rx, rh, rw),
                 )?;
             } else {
                 let read_h = local_y1 - local_y0;
