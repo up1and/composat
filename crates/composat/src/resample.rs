@@ -128,6 +128,7 @@ pub struct TileCoordMap {
     src_bounds: Option<TileRect>,
     local_cols: Vec<f32>,
     local_lines: Vec<f32>,
+    valid_count: usize,
 }
 
 impl TileCoordMap {
@@ -147,6 +148,7 @@ impl TileCoordMap {
                 src_bounds: None,
                 local_cols: Vec::new(),
                 local_lines: Vec::new(),
+                valid_count: 0,
             });
         }
 
@@ -163,7 +165,7 @@ impl TileCoordMap {
         let mut min_sy = usize::MAX;
         let mut max_sx = 0usize;
         let mut max_sy = 0usize;
-        let mut any_valid = false;
+        let mut valid_count = 0usize;
 
         for ly in 0..tile.height {
             let py = (tile.y + ly) as f64;
@@ -210,16 +212,17 @@ impl TileCoordMap {
                 min_sy = min_sy.min(iy0);
                 max_sx = max_sx.max(ix1);
                 max_sy = max_sy.max(iy1);
-                any_valid = true;
+                valid_count += 1;
             }
         }
 
-        if !any_valid {
+        if valid_count == 0 {
             return Ok(Self {
                 tile,
                 src_bounds: None,
                 local_cols: vec![f32::NAN; n],
                 local_lines: vec![f32::NAN; n],
+                valid_count: 0,
             });
         }
 
@@ -241,6 +244,7 @@ impl TileCoordMap {
             src_bounds: Some(bounds),
             local_cols,
             local_lines,
+            valid_count,
         })
     }
 
@@ -259,6 +263,8 @@ impl TileCoordMap {
 #[derive(Clone, Debug, Default)]
 pub struct ResampleScratch {
     raw_u16: Vec<u16>,
+    cal_f32: Vec<f32>,
+    blocked_coords: Vec<(usize, usize)>,
 }
 
 impl ResampleScratch {
@@ -438,19 +444,40 @@ impl BandResampler {
                 }
             }
             ResampleMethod::Bilinear => {
-                for i in 0..expected {
-                    let lc = map.local_cols[i];
-                    if lc.is_nan() {
-                        out[i] = f32::NAN;
-                    } else {
-                        out[i] = sample_bilinear_u16_lut(
-                            raw,
-                            bw,
-                            bh,
-                            lc as f64,
-                            map.local_lines[i] as f64,
-                            &self.lut,
-                        );
+                if raw_len <= map.valid_count.saturating_mul(2) {
+                    scratch.cal_f32.resize(raw_len, 0.0);
+                    self.lut
+                        .calibrate_slice(raw, &mut scratch.cal_f32[..raw_len]);
+                    let cal = &scratch.cal_f32[..raw_len];
+                    for i in 0..expected {
+                        let lc = map.local_cols[i];
+                        if lc.is_nan() {
+                            out[i] = f32::NAN;
+                        } else {
+                            out[i] = sample_bilinear_f32(
+                                cal,
+                                bw,
+                                bh,
+                                lc as f64,
+                                map.local_lines[i] as f64,
+                            );
+                        }
+                    }
+                } else {
+                    for i in 0..expected {
+                        let lc = map.local_cols[i];
+                        if lc.is_nan() {
+                            out[i] = f32::NAN;
+                        } else {
+                            out[i] = sample_bilinear_u16_lut(
+                                raw,
+                                bw,
+                                bh,
+                                lc as f64,
+                                map.local_lines[i] as f64,
+                                &self.lut,
+                            );
+                        }
                     }
                 }
             }
@@ -526,7 +553,9 @@ impl BandResampler {
 
         let bw = sx1 - sx0 + 1;
         let bh = sy1 - sy0 + 1;
-        let raw_len = bw * bh;
+        let raw_len = bw.checked_mul(bh).ok_or_else(|| {
+            ComposatError::Resample(format!("native ratio source window overflow: {bw}x{bh}"))
+        })?;
         scratch.raw_u16.resize(raw_len, 0);
         self.source
             .read_rect_raw(sx0, sy0, bw, bh, &mut scratch.raw_u16[..raw_len])?;
@@ -555,15 +584,35 @@ impl BandResampler {
                 }
             }
             ResampleMethod::Bilinear => {
+                scratch.cal_f32.resize(raw_len, 0.0);
+                self.lut
+                    .calibrate_slice(raw, &mut scratch.cal_f32[..raw_len]);
+                let cal = &scratch.cal_f32[..raw_len];
+                let max_x = (bw - 1) as f64;
+                let max_y = (bh - 1) as f64;
                 let ox = sx0 as f64;
                 let oy = sy0 as f64;
                 for ly in 0..tile.height {
-                    let l_y = map_coord(tile.y + ly, max_sy) - oy;
+                    let cy = (map_coord(tile.y + ly, max_sy) - oy).clamp(0.0, max_y);
+                    let y0 = cy.floor() as usize;
+                    let y1 = (y0 + 1).min(bh - 1);
+                    let wy = cy - (y0 as f64);
+                    let row0 = y0 * bw;
+                    let row1 = y1 * bw;
                     let dst_row = ly * tile.width;
                     for lx in 0..tile.width {
-                        let l_x = map_coord(tile.x + lx, max_sx) - ox;
-                        out[dst_row + lx] =
-                            sample_bilinear_u16_lut(raw, bw, bh, l_x, l_y, &self.lut);
+                        let cx = (map_coord(tile.x + lx, max_sx) - ox).clamp(0.0, max_x);
+                        let x0 = cx.floor() as usize;
+                        let x1 = (x0 + 1).min(bw - 1);
+                        let wx = cx - (x0 as f64);
+                        out[dst_row + lx] = interpolate_bilinear_f32(
+                            cal[row0 + x0],
+                            cal[row0 + x1],
+                            cal[row1 + x0],
+                            cal[row1 + x1],
+                            wx,
+                            wy,
+                        );
                     }
                 }
             }
@@ -728,7 +777,7 @@ impl BandResampler {
 
         out.fill(f32::NAN);
 
-        let mut entries: Vec<(usize, usize)> = Vec::new();
+        scratch.blocked_coords.clear();
         for i in 0..map.local_cols.len() {
             let lc = map.local_cols[i];
             if lc.is_nan() {
@@ -746,14 +795,15 @@ impl BandResampler {
                 ),
             };
             let bid = (sy / block_size) * nbx + (sx / block_size);
-            entries.push((bid, i));
+            scratch.blocked_coords.push((bid, i));
         }
 
-        if entries.is_empty() {
+        if scratch.blocked_coords.is_empty() {
             return Ok(());
         }
 
-        entries.sort_unstable_by_key(|&(bid, _)| bid);
+        scratch.blocked_coords.sort_unstable_by_key(|&(bid, _)| bid);
+        let entries = &scratch.blocked_coords;
 
         let mut start = 0;
         while start < entries.len() {
@@ -815,10 +865,22 @@ impl BandResampler {
                 ResampleMethod::Bilinear => {
                     let ox = min_x as f64;
                     let oy = min_y as f64;
-                    for &(_, idx) in run {
-                        let cx = (map.local_cols[idx] as f64).clamp(0.0, max_x_f) - ox;
-                        let cy = (map.local_lines[idx] as f64).clamp(0.0, max_y_f) - oy;
-                        out[idx] = sample_bilinear_u16_lut(raw, rw, rh, cx, cy, &self.lut);
+                    if raw_len <= run.len().saturating_mul(2) {
+                        scratch.cal_f32.resize(raw_len, 0.0);
+                        self.lut
+                            .calibrate_slice(raw, &mut scratch.cal_f32[..raw_len]);
+                        let cal = &scratch.cal_f32[..raw_len];
+                        for &(_, idx) in run {
+                            let cx = (map.local_cols[idx] as f64).clamp(0.0, max_x_f) - ox;
+                            let cy = (map.local_lines[idx] as f64).clamp(0.0, max_y_f) - oy;
+                            out[idx] = sample_bilinear_f32(cal, rw, rh, cx, cy);
+                        }
+                    } else {
+                        for &(_, idx) in run {
+                            let cx = (map.local_cols[idx] as f64).clamp(0.0, max_x_f) - ox;
+                            let cy = (map.local_lines[idx] as f64).clamp(0.0, max_y_f) - oy;
+                            out[idx] = sample_bilinear_u16_lut(raw, rw, rh, cx, cy, &self.lut);
+                        }
                     }
                 }
             }
@@ -854,36 +916,24 @@ fn validate_tile_in_area(tile: TileRect, area: &AreaDefinition) -> Result<()> {
     Ok(())
 }
 
-/// NaN-safe bilinear sample over a local raw `u16` window using inline `CalibrationLut`.
+/// NaN-safe bilinear interpolation from four pre-calibrated corner samples.
 ///
 /// When all 4 neighbors are finite, computes standard bilinear interpolation.
 /// At Space Mask / error boundaries, preserves `NaN` if the nearest corner is `NaN`;
 /// otherwise renormalizes weights across the finite neighbors.
 #[inline]
-fn sample_bilinear_u16_lut(
-    raw: &[u16],
-    bw: usize,
-    bh: usize,
-    lx: f64,
-    ly: f64,
-    lut: &CalibrationLut,
+fn interpolate_bilinear_f32(
+    v00: f32,
+    v10: f32,
+    v01: f32,
+    v11: f32,
+    wx: f64,
+    wy: f64,
 ) -> f32 {
-    let max_x = (bw - 1) as f64;
-    let max_y = (bh - 1) as f64;
-    let cx = lx.clamp(0.0, max_x);
-    let cy = ly.clamp(0.0, max_y);
-
-    let x0 = cx.floor() as usize;
-    let y0 = cy.floor() as usize;
-    let x1 = (x0 + 1).min(bw - 1);
-    let y1 = (y0 + 1).min(bh - 1);
-    let wx = cx - (x0 as f64);
-    let wy = cy - (y0 as f64);
-
-    let v00 = lut.calibrate_pixel(raw[y0 * bw + x0]) as f64;
-    let v10 = lut.calibrate_pixel(raw[y0 * bw + x1]) as f64;
-    let v01 = lut.calibrate_pixel(raw[y1 * bw + x0]) as f64;
-    let v11 = lut.calibrate_pixel(raw[y1 * bw + x1]) as f64;
+    let v00 = v00 as f64;
+    let v10 = v10 as f64;
+    let v01 = v01 as f64;
+    let v11 = v11 as f64;
 
     let w00 = (1.0 - wx) * (1.0 - wy);
     let w10 = wx * (1.0 - wy);
@@ -917,6 +967,71 @@ fn sample_bilinear_u16_lut(
     } else {
         f32::NAN
     }
+}
+
+/// NaN-safe bilinear sample over a pre-calibrated local `f32` window.
+#[inline]
+fn sample_bilinear_f32(cal: &[f32], bw: usize, bh: usize, lx: f64, ly: f64) -> f32 {
+    let max_x = (bw - 1) as f64;
+    let max_y = (bh - 1) as f64;
+    let cx = lx.clamp(0.0, max_x);
+    let cy = ly.clamp(0.0, max_y);
+
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(bw - 1);
+    let y1 = (y0 + 1).min(bh - 1);
+    let wx = cx - (x0 as f64);
+    let wy = cy - (y0 as f64);
+
+    let row0 = y0 * bw;
+    let row1 = y1 * bw;
+    interpolate_bilinear_f32(
+        cal[row0 + x0],
+        cal[row0 + x1],
+        cal[row1 + x0],
+        cal[row1 + x1],
+        wx,
+        wy,
+    )
+}
+
+/// NaN-safe bilinear sample over a local raw `u16` window using inline `CalibrationLut`.
+///
+/// When all 4 neighbors are finite, computes standard bilinear interpolation.
+/// At Space Mask / error boundaries, preserves `NaN` if the nearest corner is `NaN`;
+/// otherwise renormalizes weights across the finite neighbors.
+#[inline]
+fn sample_bilinear_u16_lut(
+    raw: &[u16],
+    bw: usize,
+    bh: usize,
+    lx: f64,
+    ly: f64,
+    lut: &CalibrationLut,
+) -> f32 {
+    let max_x = (bw - 1) as f64;
+    let max_y = (bh - 1) as f64;
+    let cx = lx.clamp(0.0, max_x);
+    let cy = ly.clamp(0.0, max_y);
+
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(bw - 1);
+    let y1 = (y0 + 1).min(bh - 1);
+    let wx = cx - (x0 as f64);
+    let wy = cy - (y0 as f64);
+
+    let row0 = y0 * bw;
+    let row1 = y1 * bw;
+    interpolate_bilinear_f32(
+        lut.calibrate_pixel(raw[row0 + x0]),
+        lut.calibrate_pixel(raw[row0 + x1]),
+        lut.calibrate_pixel(raw[row1 + x0]),
+        lut.calibrate_pixel(raw[row1 + x1]),
+        wx,
+        wy,
+    )
 }
 
 #[cfg(test)]
@@ -1045,6 +1160,7 @@ mod tests {
             src_bounds: Some(TileRect::new(0, 0, 256, 256)),
             local_cols: samples.iter().map(|&(c, _)| c).collect(),
             local_lines: samples.iter().map(|&(_, l)| l).collect(),
+            valid_count: samples.iter().filter(|&&(c, _)| !c.is_nan()).count(),
         };
 
         for method in [ResampleMethod::Nearest, ResampleMethod::Bilinear] {
@@ -1098,6 +1214,7 @@ mod tests {
             src_bounds: Some(bounds),
             local_cols: samples.iter().map(|&(c, _)| c).collect(),
             local_lines: samples.iter().map(|&(_, l)| l).collect(),
+            valid_count: samples.iter().filter(|&&(c, _)| !c.is_nan()).count(),
         };
 
         let max_block_buf = (SOURCE_BLOCK_SIZE + 1) * (SOURCE_BLOCK_SIZE + 1);
@@ -1286,5 +1403,125 @@ mod tests {
             ),
             Err(ComposatError::Resample(_))
         ));
+    }
+
+    #[test]
+    fn native_upsample_bilinear_precalibrated_matches_lut_bit_exact_and_reuses_scratch() {
+        let src_dim = 48usize;
+        let (_src, resampler) = make_resampler(src_dim, src_dim);
+        let max_sx = (src_dim - 1) as f64;
+        let max_sy = (src_dim - 1) as f64;
+        let mut scratch = ResampleScratch::new();
+        let mut prev_ptr: Option<*const f32> = None;
+        let mut prev_cap = 0usize;
+
+        for ratio in [2usize, 4usize] {
+            let r_f = ratio as f64;
+            let tile = TileRect::new(5, 7, 29, 23);
+            let mut out = vec![0.0f32; tile.pixel_count()];
+            resampler
+                .resample_native_ratio(tile, ratio, true, ResampleMethod::Bilinear, &mut scratch, &mut out)
+                .unwrap();
+
+            if let Some(p) = prev_ptr {
+                assert_eq!(
+                    scratch.cal_f32.as_ptr(),
+                    p,
+                    "expected scratch.cal_f32 allocation to be reused across ratio={ratio}"
+                );
+                assert_eq!(scratch.cal_f32.capacity(), prev_cap);
+            }
+            prev_ptr = Some(scratch.cal_f32.as_ptr());
+            prev_cap = scratch.cal_f32.capacity();
+
+            // Reference using full source window and per-pixel LUT bilinear lookup.
+            let mut full_raw = vec![0u16; src_dim * src_dim];
+            resampler
+                .source
+                .read_rect_raw(0, 0, src_dim, src_dim, &mut full_raw)
+                .unwrap();
+            for ly in 0..tile.height {
+                let sy = (((tile.y + ly) as f64 + 0.5) / r_f - 0.5).clamp(0.0, max_sy);
+                for lx in 0..tile.width {
+                    let sx = (((tile.x + lx) as f64 + 0.5) / r_f - 0.5).clamp(0.0, max_sx);
+                    let expected = sample_bilinear_u16_lut(
+                        &full_raw,
+                        src_dim,
+                        src_dim,
+                        sx,
+                        sy,
+                        &resampler.lut,
+                    );
+                    let got = out[ly * tile.width + lx];
+                    assert!(
+                        (got.is_nan() && expected.is_nan()) || got.to_bits() == expected.to_bits(),
+                        "ratio={ratio} ({lx},{ly}): got={got} ({:#x}) vs expected={expected} ({:#x})",
+                        got.to_bits(),
+                        expected.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_fallback_reuses_scratch_blocked_coords() {
+        let (_src, resampler) = make_resampler(256, 256);
+        let samples: &[(f32, f32)] = &[
+            (1.2, 3.4),
+            (40.5, 10.2),
+            (90.1, 120.7),
+            (200.4, 210.9),
+            (f32::NAN, f32::NAN),
+            (254.0, 12.0),
+            (12.0, 254.0),
+            (128.5, 128.5),
+            (64.2, 64.2),
+        ];
+        let tile = TileRect::new(0, 0, 3, 3);
+        let bounds = TileRect::new(0, 0, 256, 256);
+        let map = TileCoordMap {
+            tile,
+            src_bounds: Some(bounds),
+            local_cols: samples.iter().map(|&(c, _)| c).collect(),
+            local_lines: samples.iter().map(|&(_, l)| l).collect(),
+            valid_count: samples.iter().filter(|&&(c, _)| !c.is_nan()).count(),
+        };
+
+        let mut scratch = ResampleScratch::new();
+        let mut out1 = vec![0.0f32; tile.pixel_count()];
+        let mut out2 = vec![0.0f32; tile.pixel_count()];
+        resampler
+            .resample_tile_with_map_blocked(
+                &map,
+                bounds,
+                ResampleMethod::Bilinear,
+                32,
+                &mut scratch,
+                &mut out1,
+            )
+            .unwrap();
+        let ptr_after_first = scratch.blocked_coords.as_ptr();
+        let cap_after_first = scratch.blocked_coords.capacity();
+        assert!(cap_after_first >= map.valid_count);
+
+        resampler
+            .resample_tile_with_map_blocked(
+                &map,
+                bounds,
+                ResampleMethod::Bilinear,
+                32,
+                &mut scratch,
+                &mut out2,
+            )
+            .unwrap();
+        assert_eq!(scratch.blocked_coords.as_ptr(), ptr_after_first);
+        assert_eq!(scratch.blocked_coords.capacity(), cap_after_first);
+        for (i, (&a, &b)) in out1.iter().zip(out2.iter()).enumerate() {
+            assert!(
+                (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits(),
+                "idx={i}: out1={a} vs out2={b}"
+            );
+        }
     }
 }

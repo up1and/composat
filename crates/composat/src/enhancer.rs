@@ -4,6 +4,12 @@ use crate::error::{Result, ComposatError};
 
 /// Lower reflectance floor used by `cira_stretch` (dimensionless reflectance, 2.23%).
 pub const CIRA_MIN_REFLECTANCE: f32 = 0.0223;
+/// Precomputed `CIRA_MIN_REFLECTANCE.log10()`.
+const CIRA_LOG_ROOT: f32 = -1.651_695_1;
+/// Precomputed `(1.0 - CIRA_LOG_ROOT) * 0.75`.
+const CIRA_DENOM: f32 = (1.0 - CIRA_LOG_ROOT) * 0.75;
+/// Precomputed reciprocal of `CIRA_DENOM`.
+const CIRA_INV_DENOM: f32 = 1.0 / CIRA_DENOM;
 
 /// Linear contrast stretch with optional EUMETSAT-style gamma correction.
 ///
@@ -285,6 +291,32 @@ fn pack_rgb_tile<F: Fn(usize) -> Option<[f32; 3]>>(
     }
 }
 
+#[inline]
+fn apply_channel_slice_in_place(vals: &mut [f32], stretch: ChannelStretch) {
+    let Some((inv_span, use_gamma, inv_gamma)) = stretch.validated_params() else {
+        vals.fill(f32::NAN);
+        return;
+    };
+    let min = stretch.min;
+    if use_gamma {
+        for v in vals {
+            *v = if !v.is_finite() {
+                f32::NAN
+            } else {
+                ((*v - min) * inv_span).clamp(0.0, 1.0).powf(inv_gamma)
+            };
+        }
+    } else {
+        for v in vals {
+            *v = if !v.is_finite() {
+                f32::NAN
+            } else {
+                ((*v - min) * inv_span).clamp(0.0, 1.0)
+            };
+        }
+    }
+}
+
 /// Fused stretch, gamma, NaN-masking, and RGBA8/RGB8 interleaving pass over one tile.
 #[allow(clippy::too_many_arguments)]
 fn encode_per_channel_rgb_tile(
@@ -417,29 +449,41 @@ pub fn encode_scalar_tile(
                 PixelFormat::Float32 => unreachable!(),
             }
         }
-        ScalarEnhancement::PiecewiseLinear(pw) => match format {
-            PixelFormat::Gray8 { nodata } => {
-                for (i, dst) in out.iter_mut().enumerate() {
-                    let t = pw.apply_pixel(values[i]);
-                    *dst = if !t.is_finite() {
-                        nodata
-                    } else {
-                        quantize_unit_to_u8(t)
-                    };
-                }
-            }
-            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
-                pack_rgb_tile(n, format, out, |i| {
-                    let t = pw.apply_pixel(values[i]);
-                    if !t.is_finite() {
-                        None
-                    } else {
-                        Some([t, t, t])
+        ScalarEnhancement::PiecewiseLinear(pw) => {
+            let Some((inv_span, inv_scale)) = pw.validated_params() else {
+                match format {
+                    PixelFormat::Gray8 { nodata } => out.fill(nodata),
+                    PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                        pack_rgb_tile(n, format, out, |_| None);
                     }
-                });
+                    PixelFormat::Float32 => unreachable!(),
+                }
+                return;
+            };
+            match format {
+                PixelFormat::Gray8 { nodata } => {
+                    for (i, dst) in out.iter_mut().enumerate() {
+                        let t = pw.apply_pixel_with_params(values[i], inv_span, inv_scale);
+                        *dst = if !t.is_finite() {
+                            nodata
+                        } else {
+                            quantize_unit_to_u8(t)
+                        };
+                    }
+                }
+                PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                    pack_rgb_tile(n, format, out, |i| {
+                        let t = pw.apply_pixel_with_params(values[i], inv_span, inv_scale);
+                        if !t.is_finite() {
+                            None
+                        } else {
+                            Some([t, t, t])
+                        }
+                    });
+                }
+                PixelFormat::Float32 => unreachable!(),
             }
-            PixelFormat::Float32 => unreachable!(),
-        },
+        }
         ScalarEnhancement::Colormap(colormap) => match format {
             PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
                 pack_rgb_tile(n, format, out, |i| colormap.map_pixel(values[i]));
@@ -469,9 +513,7 @@ pub fn cira_stretch_pixel(refl_pct: f32) -> f32 {
     if x <= CIRA_MIN_REFLECTANCE {
         return 0.0;
     }
-    let log_root = CIRA_MIN_REFLECTANCE.log10();
-    let denom = (1.0 - log_root) * 0.75;
-    ((x.log10() - log_root) / denom).clamp(0.0, 1.0)
+    ((x.log10() - CIRA_LOG_ROOT) * CIRA_INV_DENOM).clamp(0.0, 1.0)
 }
 
 /// Piecewise linear contrast stretch preceded by a crude linear range normalization
@@ -548,24 +590,29 @@ impl PiecewiseLinearStretch {
         }
     }
 
-    /// Apply crude normalization followed by piecewise linear interpolation.
-    /// Returns `NaN` for non-finite inputs or invalid stretch configuration.
     #[inline]
-    pub fn apply_pixel(&self, v: f32) -> f32 {
-        if !v.is_finite()
-            || self.xp.len() < 2
+    fn validated_params(&self) -> Option<(f32, f32)> {
+        if self.xp.len() < 2
             || self.xp.len() != self.fp.len()
             || !self.min_stretch.is_finite()
             || !self.max_stretch.is_finite()
             || !self.reference_scale_factor.is_finite()
             || self.reference_scale_factor <= 0.0
         {
-            return f32::NAN;
+            return None;
         }
         let span = self.max_stretch - self.min_stretch;
         let inv_span = 1.0 / span;
         let inv_scale = 1.0 / self.reference_scale_factor;
         if !span.is_finite() || !inv_span.is_finite() || !inv_scale.is_finite() {
+            return None;
+        }
+        Some((inv_span, inv_scale))
+    }
+
+    #[inline]
+    fn apply_pixel_with_params(&self, v: f32, inv_span: f32, inv_scale: f32) -> f32 {
+        if !v.is_finite() {
             return f32::NAN;
         }
         let norm = ((v - self.min_stretch) * inv_span).clamp(0.0, 1.0);
@@ -590,6 +637,16 @@ impl PiecewiseLinearStretch {
             return f32::NAN;
         }
         (interp * inv_scale).clamp(0.0, 1.0)
+    }
+
+    /// Apply crude normalization followed by piecewise linear interpolation.
+    /// Returns `NaN` for non-finite inputs or invalid stretch configuration.
+    #[inline]
+    pub fn apply_pixel(&self, v: f32) -> f32 {
+        let Some((inv_span, inv_scale)) = self.validated_params() else {
+            return f32::NAN;
+        };
+        self.apply_pixel_with_params(v, inv_span, inv_scale)
     }
 }
 
@@ -688,11 +745,9 @@ pub fn apply_enhancement_in_place(
     debug_assert_eq!(b.len(), n);
     match enhancement {
         RgbEnhancement::PerChannel { red, green, blue } => {
-            for i in 0..n {
-                r[i] = red.apply_pixel(r[i]);
-                g[i] = green.apply_pixel(g[i]);
-                b[i] = blue.apply_pixel(b[i]);
-            }
+            apply_channel_slice_in_place(r, *red);
+            apply_channel_slice_in_place(g, *green);
+            apply_channel_slice_in_place(b, *blue);
         }
         RgbEnhancement::CiraStretch => {
             for i in 0..n {
@@ -702,10 +757,16 @@ pub fn apply_enhancement_in_place(
             }
         }
         RgbEnhancement::PiecewiseLinear(pw) => {
+            let Some((inv_span, inv_scale)) = pw.validated_params() else {
+                r.fill(f32::NAN);
+                g.fill(f32::NAN);
+                b.fill(f32::NAN);
+                return;
+            };
             for i in 0..n {
-                r[i] = pw.apply_pixel(r[i]);
-                g[i] = pw.apply_pixel(g[i]);
-                b[i] = pw.apply_pixel(b[i]);
+                r[i] = pw.apply_pixel_with_params(r[i], inv_span, inv_scale);
+                g[i] = pw.apply_pixel_with_params(g[i], inv_span, inv_scale);
+                b[i] = pw.apply_pixel_with_params(b[i], inv_span, inv_scale);
             }
         }
     }
@@ -926,11 +987,15 @@ pub fn encode_rgb_tile(
             });
         }
         RgbEnhancement::PiecewiseLinear(pw) => {
+            let Some((inv_span, inv_scale)) = pw.validated_params() else {
+                pack_rgb_tile(n, format, out, |_| None);
+                return;
+            };
             pack_rgb_tile(n, format, out, |i| {
                 let (tr, tg, tb) = (
-                    pw.apply_pixel(r[i]),
-                    pw.apply_pixel(g[i]),
-                    pw.apply_pixel(b[i]),
+                    pw.apply_pixel_with_params(r[i], inv_span, inv_scale),
+                    pw.apply_pixel_with_params(g[i], inv_span, inv_scale),
+                    pw.apply_pixel_with_params(b[i], inv_span, inv_scale),
                 );
                 if !tr.is_finite() || !tg.is_finite() || !tb.is_finite() {
                     None
@@ -938,6 +1003,165 @@ pub fn encode_rgb_tile(
                     Some([tr, tg, tb])
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cira_constants_match_runtime_formula() {
+        let log_root = CIRA_MIN_REFLECTANCE.log10();
+        let denom = (1.0 - log_root) * 0.75;
+        assert!(
+            (CIRA_LOG_ROOT - log_root).abs() <= 2.0 * f32::EPSILON,
+            "CIRA_LOG_ROOT={CIRA_LOG_ROOT} vs log_root={log_root}"
+        );
+        assert!(
+            (CIRA_DENOM - denom).abs() <= 2.0 * f32::EPSILON,
+            "CIRA_DENOM={CIRA_DENOM} vs denom={denom}"
+        );
+
+        let ref_cira = |refl_pct: f32| -> f32 {
+            if !refl_pct.is_finite() {
+                return f32::NAN;
+            }
+            let x = refl_pct * 0.01;
+            if x <= CIRA_MIN_REFLECTANCE {
+                return 0.0;
+            }
+            ((x.log10() - log_root) / denom).clamp(0.0, 1.0)
+        };
+
+        for v in [0.0f32, 1.0, 2.23, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 120.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let expected = ref_cira(v);
+            let got = cira_stretch_pixel(v);
+            if expected.is_nan() {
+                assert!(got.is_nan(), "v={v}: got={got}");
+            } else {
+                assert!((got - expected).abs() < 1e-6, "v={v}: got={got} vs expected={expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn hoisted_enhancers_match_per_pixel_for_valid_and_degenerate_params() {
+        let vals_r = [-5.0f32, 0.0, 25.0, 50.0, 100.0, f32::NAN];
+        let vals_g = [10.0f32, 20.0, 40.0, 60.0, 120.0, f32::INFINITY];
+        let vals_b = [243.0f32, 230.0, 225.5, 210.0, 208.0, 200.0];
+
+        let valid_red = ChannelStretch::new(0.0, 100.0, 1.0);
+        let valid_green = ChannelStretch::new(0.0, 100.0, 2.2);
+        let valid_blue = ChannelStretch::new(243.0, 208.0, 1.0);
+        let bad_stretch = ChannelStretch::new(10.0, 10.0, 1.0);
+
+        let valid_pw = PiecewiseLinearStretch::crefl_true_color();
+        let bad_pw = PiecewiseLinearStretch {
+            xp: vec![0.0, 100.0],
+            fp: vec![0.0, 100.0],
+            min_stretch: 50.0,
+            max_stretch: 50.0,
+            reference_scale_factor: 255.0,
+        };
+
+        // apply_enhancement_in_place: PerChannel (valid + degenerate)
+        for (sr, sg, sb) in [
+            (valid_red, valid_green, valid_blue),
+            (valid_red, bad_stretch, valid_blue),
+        ] {
+            let mut r = vals_r.to_vec();
+            let mut g = vals_g.to_vec();
+            let mut b = vals_b.to_vec();
+            apply_enhancement_in_place(
+                &mut r,
+                &mut g,
+                &mut b,
+                &RgbEnhancement::PerChannel {
+                    red: sr,
+                    green: sg,
+                    blue: sb,
+                },
+            );
+            for i in 0..vals_r.len() {
+                for (got, exp) in [
+                    (r[i], sr.apply_pixel(vals_r[i])),
+                    (g[i], sg.apply_pixel(vals_g[i])),
+                    (b[i], sb.apply_pixel(vals_b[i])),
+                ] {
+                    assert!(
+                        (got.is_nan() && exp.is_nan()) || got.to_bits() == exp.to_bits(),
+                        "got={got} vs exp={exp}"
+                    );
+                }
+            }
+        }
+
+        // apply_enhancement_in_place + encode_rgb_tile + encode_scalar_tile: PiecewiseLinear (valid + degenerate)
+        for pw in [valid_pw, bad_pw] {
+            let mut r = vals_r.to_vec();
+            let mut g = vals_g.to_vec();
+            let mut b = vals_b.to_vec();
+            apply_enhancement_in_place(&mut r, &mut g, &mut b, &RgbEnhancement::PiecewiseLinear(pw.clone()));
+            for i in 0..vals_r.len() {
+                for (got, exp) in [
+                    (r[i], pw.apply_pixel(vals_r[i])),
+                    (g[i], pw.apply_pixel(vals_g[i])),
+                    (b[i], pw.apply_pixel(vals_b[i])),
+                ] {
+                    assert!(
+                        (got.is_nan() && exp.is_nan()) || got.to_bits() == exp.to_bits(),
+                        "pw got={got} vs exp={exp}"
+                    );
+                }
+            }
+
+            let mut rgba_rgb = vec![0u8; vals_r.len() * 4];
+            encode_rgb_tile(
+                &vals_r,
+                &vals_g,
+                &vals_b,
+                &RgbEnhancement::PiecewiseLinear(pw.clone()),
+                PixelFormat::Rgba8,
+                &mut rgba_rgb,
+            );
+            let mut ref_rgba = vec![0u8; vals_r.len() * 4];
+            encode_unit_rgb_tile(&r, &g, &b, PixelFormat::Rgba8, &mut ref_rgba);
+            assert_eq!(rgba_rgb, ref_rgba);
+
+            let mut gray = vec![0u8; vals_r.len()];
+            encode_scalar_tile(
+                &vals_r,
+                &ScalarEnhancement::PiecewiseLinear(pw.clone()),
+                PixelFormat::Gray8 { nodata: 7 },
+                &mut gray,
+            );
+            let expected_gray: Vec<u8> = vals_r
+                .iter()
+                .map(|&v| {
+                    let t = pw.apply_pixel(v);
+                    if !t.is_finite() { 7 } else { quantize_unit_to_u8(t) }
+                })
+                .collect();
+            assert_eq!(gray, expected_gray);
+
+            let mut scalar_rgba = vec![0u8; vals_r.len() * 4];
+            encode_scalar_tile(
+                &vals_r,
+                &ScalarEnhancement::PiecewiseLinear(pw.clone()),
+                PixelFormat::Rgba8,
+                &mut scalar_rgba,
+            );
+            let mut expected_scalar_rgba = vec![0u8; vals_r.len() * 4];
+            for (i, dst) in expected_scalar_rgba.chunks_exact_mut(4).enumerate() {
+                let t = pw.apply_pixel(vals_r[i]);
+                if t.is_finite() {
+                    let q = quantize_unit_to_u8(t);
+                    dst.copy_from_slice(&[q, q, q, 255]);
+                }
+            }
+            assert_eq!(scalar_rgba, expected_scalar_rgba);
         }
     }
 }
