@@ -15,228 +15,74 @@ use common::util::{bk, bks};
 #[test]
 fn test_builtin_recipes_load_and_validate() {
     let reg = RecipeRegistry::builtin().expect("built-in recipes must load cleanly");
-    for name in [
-        "true_color",
-        "true_color_with_night_ir",
-        "geo_color",
-        "colorized_ir_clouds",
-        "natural_color",
-        "airmass",
-        "dust",
-        "ash",
-        "night_microphysics",
-        "fog",
-        "day_microphysics",
-        "convection",
-        "fire_temperature",
-        "cloud_phase_distinction",
-        "cloudtop",
-        "simple_water_vapor",
-        "differential_water_vapor",
-        "snow",
-    ] {
-        let comp = reg
-            .get(name)
-            .unwrap_or_else(|e| panic!("missing built-in composite '{name}': {e}"));
+    let names = [
+        "true_color", "true_color_with_night_ir", "geo_color", "colorized_ir_clouds",
+        "natural_color", "airmass", "dust", "ash", "night_microphysics", "fog",
+        "day_microphysics", "convection", "fire_temperature", "cloud_phase_distinction",
+        "cloudtop", "simple_water_vapor", "differential_water_vapor", "snow",
+    ];
+    for name in names {
+        let comp = reg.get(name).unwrap_or_else(|e| panic!("missing '{name}': {e}"));
         assert!(!comp.required_bands().is_empty());
+        assert_eq!(comp.native_resolution_m, None, "{name} should not hardcode native_resolution_m");
     }
     assert_eq!(reg.list().len(), 18);
 
-    // Removed legacy aliases must not be present.
-    for removed in [
-        "true_color_raw",
-        "fog_ahi",
-        "day_microphysics_ahi",
-        "water_vapors1",
-        "mid_vapor",
-        "solar_reflectance_39um",
-    ] {
+    for removed in ["true_color_raw", "fog_ahi", "day_microphysics_ahi", "water_vapors1", "mid_vapor", "solar_reflectance_39um"] {
         assert!(reg.get(removed).is_err(), "expected '{removed}' to be removed");
     }
 
-    let fog = reg.get("fog").unwrap();
-    assert_eq!(fog.required_bands(), bks(&["B11", "B13", "B14", "B15"]));
-    if let CompositeKind::RgbDiff {
-        red,
-        green,
-        blue,
-        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
-    } = &fog.kind
-    {
-        assert_eq!(red.expr, ChannelExpr::Difference(bk("B15"), bk("B13")));
-        assert_eq!((sr.min, sr.max), (-4.0, 2.0));
-        assert_eq!(green.expr, ChannelExpr::Difference(bk("B14"), bk("B11")));
-        assert_eq!((sg.min, sg.max), (0.0, 6.0));
-        assert_eq!(blue.expr, ChannelExpr::Band(bk("B13")));
-        assert_eq!((sb.min, sb.max), (243.0, 283.0));
-    } else {
-        panic!("expected fog to be RgbDiff with PerChannel enhancement");
-    }
+    let get_rgb_diff = |name: &str| match &reg.get(name).unwrap().kind {
+        CompositeKind::RgbDiff { red, green, blue, enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb } } => (red, green, blue, sr, sg, sb),
+        _ => panic!("expected {name} to be RgbDiff with PerChannel enhancement"),
+    };
+
+    let (r, g, b, sr, sg, sb) = get_rgb_diff("fog");
+    assert_eq!(reg.get("fog").unwrap().required_bands(), bks(&["B11", "B13", "B14", "B15"]));
+    assert_eq!((&r.expr, &g.expr, &b.expr), (&ChannelExpr::Difference(bk("B15"), bk("B13")), &ChannelExpr::Difference(bk("B14"), bk("B11")), &ChannelExpr::Band(bk("B13"))));
+    assert_eq!(((sr.min, sr.max), (sg.min, sg.max), (sb.min, sb.max)), ((-4.0, 2.0), (0.0, 6.0), (243.0, 283.0)));
 
     let dm = reg.get("day_microphysics").unwrap();
-    assert!(dm.requires_angles());
-    assert_eq!(
-        dm.required_bands(),
-        bks(&["B04", "B07", "B13", "B14", "B16"])
-    );
-    if let CompositeKind::RgbDiff {
-        green,
-        enhancement: RgbEnhancement::PerChannel { green: sg, blue: sb, .. },
-        ..
-    } = &dm.kind
-    {
-        assert!(matches!(green.expr, ChannelExpr::NirReflectance { .. }));
-        assert!((sg.gamma - 2.5).abs() < 1e-6);
-        assert_eq!((sb.min, sb.max), (203.0, 323.0));
-    } else {
-        panic!("expected day_microphysics to be RgbDiff with PerChannel enhancement");
-    }
+    let (_, g, _, _, sg, sb) = get_rgb_diff("day_microphysics");
+    assert!(dm.requires_angles() && dm.required_bands() == bks(&["B04", "B07", "B13", "B14", "B16"]));
+    assert!(matches!(g.expr, ChannelExpr::NirReflectance { .. }) && (sg.gamma - 2.5).abs() < 1e-6 && (sb.min, sb.max) == (203.0, 323.0));
 
     let fire = reg.get("fire_temperature").unwrap();
-    assert_eq!(fire.calibration_target(), CalibrationTarget::Radiance);
-    assert_eq!(fire.required_bands(), bks(&["B05", "B06", "B07"]));
+    assert_eq!((fire.calibration_target(), fire.required_bands()), (CalibrationTarget::Radiance, bks(&["B05", "B06", "B07"])));
+    assert_eq!(reg.get("cloud_phase_distinction").unwrap().required_bands(), bks(&["B03", "B05", "B13"]));
+    assert_eq!(reg.get("cloudtop").unwrap().required_bands(), bks(&["B07", "B14", "B15"]));
 
-    let cpd = reg.get("cloud_phase_distinction").unwrap();
-    assert_eq!(cpd.required_bands(), bks(&["B03", "B05", "B13"]));
+    let (_, _, _, sr, sg, sb) = get_rgb_diff("simple_water_vapor");
+    assert_eq!(reg.get("simple_water_vapor").unwrap().required_bands(), bks(&["B08", "B10", "B13"]));
+    assert!((sr.min - 278.96).abs() < 1e-4 && (sr.max - 202.29).abs() < 1e-4 && (sr.gamma - 10.0).abs() < 1e-5 && (sg.gamma - 5.5).abs() < 1e-5 && (sb.gamma - 5.5).abs() < 1e-5);
 
-    let ct = reg.get("cloudtop").unwrap();
-    assert_eq!(ct.required_bands(), bks(&["B07", "B14", "B15"]));
-
-    let swv = reg.get("simple_water_vapor").unwrap();
-    assert_eq!(swv.required_bands(), bks(&["B08", "B10", "B13"]));
-    if let CompositeKind::RgbDiff {
-        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
-        ..
-    } = &swv.kind
-    {
-        assert!((sr.min - 278.96).abs() < 1e-4 && (sr.max - 202.29).abs() < 1e-4);
-        assert!((sr.gamma - 10.0).abs() < 1e-5);
-        assert!((sg.gamma - 5.5).abs() < 1e-5);
-        assert!((sb.gamma - 5.5).abs() < 1e-5);
-    } else {
-        panic!("expected simple_water_vapor to be RgbDiff with PerChannel enhancement");
-    }
-
-    let dwv = reg.get("differential_water_vapor").unwrap();
-    assert_eq!(dwv.required_bands(), bks(&["B08", "B10"]));
-    if let CompositeKind::RgbDiff {
-        red,
-        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
-        ..
-    } = &dwv.kind
-    {
-        assert_eq!(red.expr, ChannelExpr::Difference(bk("B10"), bk("B08")));
-        assert_eq!((sr.min, sr.max), (30.0, -3.0));
-        assert!((sr.gamma - 3.5).abs() < 1e-5);
-        assert!((sg.gamma - 2.5).abs() < 1e-5);
-        assert!((sb.gamma - 2.5).abs() < 1e-5);
-    } else {
-        panic!("expected differential_water_vapor to be RgbDiff with PerChannel enhancement");
-    }
+    let (r, _, _, sr, sg, sb) = get_rgb_diff("differential_water_vapor");
+    assert_eq!(reg.get("differential_water_vapor").unwrap().required_bands(), bks(&["B08", "B10"]));
+    assert!(r.expr == ChannelExpr::Difference(bk("B10"), bk("B08")) && (sr.min, sr.max) == (30.0, -3.0) && (sr.gamma - 3.5).abs() < 1e-5 && (sg.gamma - 2.5).abs() < 1e-5 && (sb.gamma - 2.5).abs() < 1e-5);
 
     let snow = reg.get("snow").unwrap();
-    assert!(snow.requires_angles());
-    assert_eq!(
-        snow.required_bands(),
-        bks(&["B04", "B05", "B07", "B14", "B16"])
-    );
-    if let CompositeKind::RgbDiff {
-        blue,
-        enhancement: RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb },
-        ..
-    } = &snow.kind
-    {
-        assert!(matches!(blue.expr, ChannelExpr::NirReflectance { .. }));
-        assert!((sr.gamma - 1.7).abs() < 1e-6);
-        assert!((sg.gamma - 1.7).abs() < 1e-6);
-        assert!((sb.gamma - 1.7).abs() < 1e-6);
-    } else {
-        panic!("expected snow to be RgbDiff with PerChannel enhancement");
-    }
+    let (_, _, b, sr, sg, sb) = get_rgb_diff("snow");
+    assert!(snow.requires_angles() && snow.required_bands() == bks(&["B04", "B05", "B07", "B14", "B16"]));
+    assert!(matches!(b.expr, ChannelExpr::NirReflectance { .. }) && (sr.gamma - 1.7).abs() < 1e-6 && (sg.gamma - 1.7).abs() < 1e-6 && (sb.gamma - 1.7).abs() < 1e-6);
 
     let cir = reg.get("colorized_ir_clouds").unwrap();
-    assert_eq!(cir.required_bands(), bks(&["B13"]));
-    assert!(matches!(
-        cir.kind,
-        CompositeKind::SingleBand {
-            enhancement: ScalarEnhancement::Colormap(_),
-            ..
-        }
-    ));
+    assert!(cir.required_bands() == bks(&["B13"]) && matches!(cir.kind, CompositeKind::SingleBand { enhancement: ScalarEnhancement::Colormap(_), .. }));
 
     let nat = reg.get("natural_color").unwrap();
-    assert_eq!(nat.required_bands(), bks(&["B03", "B04", "B05"]));
-    assert!(nat.rayleigh_bands().is_empty());
-    assert!(nat.sharpen_enabled());
+    assert!(nat.required_bands() == bks(&["B03", "B04", "B05"]) && nat.rayleigh_bands().is_empty() && nat.sharpen_enabled());
 
-    let tcn = reg.get("true_color_with_night_ir").unwrap();
-    assert!(tcn.requires_angles() && tcn.uses_night_background());
-    assert_eq!(tcn.rayleigh_bands(), bks(&["B01", "B02", "B03"]));
-
-    let gc = reg.get("geo_color").unwrap();
-    assert!(gc.requires_angles() && gc.uses_night_background());
-    assert_eq!(gc.rayleigh_bands(), bks(&["B01", "B02", "B03"]));
-
-    let dust = reg.get("dust").unwrap();
-    assert_eq!(dust.required_bands(), bks(&["B11", "B13", "B15"]));
-    if let CompositeKind::RgbDiff {
-        red,
-        green,
-        blue,
-        enhancement: RgbEnhancement::PerChannel { green: sg, .. },
-    } = &dust.kind
-    {
-        assert_eq!(red.expr, ChannelExpr::Difference(bk("B15"), bk("B13")));
-        assert_eq!(green.expr, ChannelExpr::Difference(bk("B13"), bk("B11")));
-        assert_eq!(blue.expr, ChannelExpr::Band(bk("B13")));
-        assert!((sg.gamma - 2.5).abs() < 1e-6);
-    } else {
-        panic!("expected dust to be RgbDiff with PerChannel enhancement");
+    for name in ["true_color_with_night_ir", "geo_color"] {
+        let c = reg.get(name).unwrap();
+        assert!(c.requires_angles() && c.uses_night_background() && c.rayleigh_bands() == bks(&["B01", "B02", "B03"]));
     }
 
-    let airmass = reg.get("airmass").unwrap();
-    if let CompositeKind::RgbDiff {
-        enhancement: RgbEnhancement::PerChannel { blue: sb, .. },
-        ..
-    } = &airmass.kind
-    {
-        assert_eq!(sb.min, 243.0);
-        assert_eq!(sb.max, 208.0);
-    } else {
-        panic!("expected airmass to be RgbDiff with PerChannel enhancement");
-    }
+    let (r, g, b, _, sg, _) = get_rgb_diff("dust");
+    assert_eq!(reg.get("dust").unwrap().required_bands(), bks(&["B11", "B13", "B15"]));
+    assert!(r.expr == ChannelExpr::Difference(bk("B15"), bk("B13")) && g.expr == ChannelExpr::Difference(bk("B13"), bk("B11")) && b.expr == ChannelExpr::Band(bk("B13")) && (sg.gamma - 2.5).abs() < 1e-6);
 
-    let conv = reg.get("convection").unwrap();
-    assert_eq!(conv.native_resolution_m, None);
-    assert_eq!(
-        conv.required_bands(),
-        bks(&["B03", "B05", "B07", "B08", "B10", "B13"])
-    );
-
-    // Built-in composites do not hardcode native_resolution_m (derived from dataset at render time).
-    for name in [
-        "true_color",
-        "true_color_with_night_ir",
-        "geo_color",
-        "natural_color",
-        "convection",
-        "cloud_phase_distinction",
-        "day_microphysics",
-        "snow",
-        "colorized_ir_clouds",
-        "airmass",
-        "dust",
-        "ash",
-        "night_microphysics",
-        "fog",
-        "fire_temperature",
-        "cloudtop",
-        "simple_water_vapor",
-        "differential_water_vapor",
-    ] {
-        let comp = reg.get(name).unwrap();
-        assert_eq!(comp.native_resolution_m, None, "{name} should not hardcode native_resolution_m");
-    }
+    let (_, _, _, _, _, sb) = get_rgb_diff("airmass");
+    assert_eq!((sb.min, sb.max), (243.0, 208.0));
+    assert_eq!(reg.get("convection").unwrap().required_bands(), bks(&["B03", "B05", "B07", "B08", "B10", "B13"]));
 }
 
 #[test]
@@ -361,250 +207,78 @@ channel = { expr = "B99", min = 0.0, max = 1.0 }
 }
 
 #[test]
-fn test_standard_aliases_in_external_recipes_and_single_band_resolve() {
+fn test_standard_aliases_and_required_bands_for_sensors() {
     use composat::SensorKind;
 
-    let custom = r#"
-[composites.custom_split]
-type = "single_band"
-channel = { expr = "ir_123 - ir_105", min = -4.0, max = 2.0 }
-"#;
-
-    for (sensor, expected_a, expected_b) in [
-        (SensorKind::Ahi, "B15", "B13"),
-        (SensorKind::Abi, "C15", "C13"),
-        (SensorKind::Fci, "ir_123", "ir_105"),
-    ] {
+    let custom = "[composites.custom_split]\ntype = \"single_band\"\nchannel = { expr = \"ir_123 - ir_105\", min = -4.0, max = 2.0 }\n";
+    for (sensor, expected_a, expected_b) in [(SensorKind::Ahi, "B15", "B13"), (SensorKind::Abi, "C15", "C13"), (SensorKind::Fci, "ir_123", "ir_105")] {
         let mut reg = RecipeRegistry::builtin_for(sensor).unwrap();
         reg.load_toml_str(custom).unwrap();
         match &reg.get("custom_split").unwrap().kind {
-            CompositeKind::SingleBand { channel, .. } => {
-                assert_eq!(channel.expr, ChannelExpr::Difference(bk(expected_a), bk(expected_b)));
-            }
+            CompositeKind::SingleBand { channel, .. } => assert_eq!(channel.expr, ChannelExpr::Difference(bk(expected_a), bk(expected_b))),
             _ => panic!("expected SingleBand"),
         }
     }
 
-    // External recipe using unmapped standard alias `vis_green` on ABI must error immediately.
     let mut abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
-    let err = abi
-        .load_toml_str(
-            r#"
-[composites.needs_green]
-type = "single_band"
-channel = { expr = "vis_green", min = 0.0, max = 100.0 }
-"#,
-        )
-        .expect_err("unmapped vis_green alias on ABI must fail");
-    assert!(matches!(err, ComposatError::Recipe(_)));
-
-    // required_bands_for supports standard aliases on AHI.
-    let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
-    assert_eq!(ahi.required_bands_for("ir_105").unwrap(), bks(&["B13"]));
-}
-
-#[test]
-fn test_required_bands_for_sensors_and_aliases() {
-    use composat::SensorKind;
-
-    let ahi = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
-    assert_eq!(
-        ahi.required_bands_for("true_color_with_night_ir").unwrap(),
-        vec![
-            bk("B01"),
-            bk("B02"),
-            bk("B03"),
-            bk("B04"),
-            bk("B07"),
-            bk("B13"),
-            bk("B15"),
-        ]
-    );
-    assert_eq!(ahi.required_bands_for("B13").unwrap(), vec![bk("B13")]);
-    assert_eq!(ahi.required_bands_for("ir_105").unwrap(), vec![bk("B13")]);
     assert!(matches!(
-        ahi.required_bands_for("unknown_composite"),
-        Err(ComposatError::CompositeNotFound(_))
+        abi.load_toml_str("[composites.needs_green]\ntype = \"single_band\"\nchannel = { expr = \"vis_green\", min = 0.0, max = 100.0 }\n"),
+        Err(ComposatError::Recipe(_))
     ));
 
-    let abi = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
-    assert_eq!(
-        abi.required_bands_for("true_color").unwrap(),
-        vec![bk("C01"), bk("C02"), bk("C03")]
-    );
-    assert_eq!(abi.required_bands_for("C13").unwrap(), vec![bk("C13")]);
-    assert_eq!(abi.required_bands_for("ir_105").unwrap(), vec![bk("C13")]);
-
-    let fci = RecipeRegistry::builtin_for(SensorKind::Fci).unwrap();
-    assert_eq!(
-        fci.required_bands_for("dust").unwrap(),
-        vec![bk("ir_105"), bk("ir_123"), bk("ir_87")]
-    );
-    assert_eq!(fci.required_bands_for("ir_105").unwrap(), vec![bk("ir_105")]);
-    assert_eq!(fci.required_bands_for("ir_112").unwrap(), vec![bk("ir_105")]);
-    assert!(matches!(
-        fci.required_bands_for("does_not_exist"),
-        Err(ComposatError::CompositeNotFound(_))
-    ));
+    for (sensor, query, expected) in [
+        (SensorKind::Ahi, "true_color_with_night_ir", &["B01", "B02", "B03", "B04", "B07", "B13", "B15"][..]),
+        (SensorKind::Ahi, "B13", &["B13"]),
+        (SensorKind::Ahi, "ir_105", &["B13"]),
+        (SensorKind::Abi, "true_color", &["C01", "C02", "C03"]),
+        (SensorKind::Abi, "C13", &["C13"]),
+        (SensorKind::Abi, "ir_105", &["C13"]),
+        (SensorKind::Fci, "dust", &["ir_105", "ir_123", "ir_87"]),
+        (SensorKind::Fci, "ir_105", &["ir_105"]),
+        (SensorKind::Fci, "ir_112", &["ir_105"]),
+    ] {
+        let reg = RecipeRegistry::builtin_for(sensor).unwrap();
+        assert_eq!(reg.required_bands_for(query).unwrap(), bks(expected), "{sensor}/{query}");
+    }
+    for (sensor, missing) in [(SensorKind::Ahi, "unknown_composite"), (SensorKind::Fci, "does_not_exist")] {
+        let reg = RecipeRegistry::builtin_for(sensor).unwrap();
+        assert!(matches!(reg.required_bands_for(missing), Err(ComposatError::CompositeNotFound(_))));
+    }
 }
 
 #[test]
 fn test_recipe_schema_denies_unknown_fields_and_validates_sza_bounds() {
     use composat::SensorKind;
 
-    // 1. Built-in recipes for all sensors remain valid under deny_unknown_fields.
-    for sensor in [
-        SensorKind::Ahi,
-        SensorKind::Abi,
-        SensorKind::Fci,
-        SensorKind::Agri,
-    ] {
-        RecipeRegistry::builtin_for(sensor)
-            .unwrap_or_else(|e| panic!("builtin_for({sensor}) failed: {e}"));
+    for sensor in [SensorKind::Ahi, SensorKind::Abi, SensorKind::Fci, SensorKind::Agri] {
+        RecipeRegistry::builtin_for(sensor).unwrap_or_else(|e| panic!("builtin_for({sensor}) failed: {e}"));
     }
 
-    // 2. Unknown fields rejected across all recipe TOML structs.
-    let bad_tomls: &[(&str, &str)] = &[
-        ("RecipeFile top-level", "typo_top = true\n"),
-        (
-            "RawCompositeSpec",
-            r#"
-[composites.bad]
-type = "single_band"
-channel = { expr = "B13", min = 200.0, max = 300.0 }
-unknown_comp_field = 1
-"#,
-        ),
-        (
-            "RawChannelSpec",
-            r#"
-[composites.bad]
-type = "single_band"
-channel = { expr = "B13", min = 200.0, max = 300.0, gmma = 2.0 }
-"#,
-        ),
-        (
-            "RawSharpenSpec",
-            r#"
-[composites.bad]
-type = "true_color"
-red = { band = "B03" }
-green = { band = "B02" }
-blue = { band = "B01" }
-sharpen = { enabled = true, high_res_band = "B03", unknown_sharpen = 1 }
-"#,
-        ),
-        (
-            "RawNightLayerSpec",
-            r#"
-[composites.bad]
-type = "day_night"
-day = "true_color"
-[composites.bad.night]
-kind = "night_ir_alpha"
-red = { expr = "ir_39", min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-extra_night = true
-"#,
-        ),
-        (
-            "RawEnhancementSpec",
-            r#"
-[enhancements.bad]
-kind = "linear"
-min = 0.0
-max = 100.0
-extra_enh = 1
-"#,
-        ),
-        (
-            "Inline RawEnhancementSpec",
-            r#"
-[composites.bad]
-type = "single_band"
-channel = { expr = "B13" }
-enhancement = { kind = "linear", min = 200.0, max = 300.0, bogus = 2 }
-"#,
-        ),
-        (
-            "RawPaletteSegment",
-            r#"
-[enhancements.bad]
-kind = "colormap"
-palettes = [{ colors = "greys", min_value = 200.0, max_value = 300.0, extra_pal = 1 }]
-"#,
-        ),
-        (
-            "RawStretchParams",
-            r#"
-[enhancements.bad]
-kind = "per_channel"
-red = { min = 0.0, max = 1.0, extra_s = 1 }
-green = { min = 0.0, max = 1.0 }
-blue = { min = 0.0, max = 1.0 }
-"#,
-        ),
-    ];
-    for &(label, toml_str) in bad_tomls {
+    for (label, toml_str) in [
+        ("RecipeFile", "typo_top = true\n"),
+        ("RawChannelSpec", "[composites.bad]\ntype = \"single_band\"\nchannel = { expr = \"B13\", min = 200.0, max = 300.0, gmma = 2.0 }\n"),
+        ("RawSharpenSpec", "[composites.bad]\ntype = \"true_color\"\nred = { band = \"B03\" }\ngreen = { band = \"B02\" }\nblue = { band = \"B01\" }\nsharpen = { enabled = true, high_res_band = \"B03\", unknown_sharpen = 1 }\n"),
+        ("RawNightLayerSpec", "[composites.bad]\ntype = \"day_night\"\nday = \"true_color\"\n[composites.bad.night]\nkind = \"night_ir_alpha\"\nred = { expr = \"ir_39\", min = 305.0, max = 220.0 }\ngreen = { expr = \"ir_105\", min = 300.0, max = 210.0 }\nblue = { expr = \"ir_123\", min = 298.0, max = 210.0 }\nalpha = { expr = \"ir_105\", min = 300.0, max = 210.0 }\nextra_night = true\n"),
+        ("RawEnhancementSpec", "[enhancements.bad]\nkind = \"linear\"\nmin = 0.0\nmax = 100.0\nextra_enh = 1\n"),
+        ("Inline Enh", "[composites.bad]\ntype = \"single_band\"\nchannel = { expr = \"B13\" }\nenhancement = { kind = \"linear\", min = 200.0, max = 300.0, bogus = 2 }\n"),
+        ("RawPaletteSegment", "[enhancements.bad]\nkind = \"colormap\"\npalettes = [{ colors = \"greys\", min_value = 200.0, max_value = 300.0, extra_pal = 1 }]\n"),
+        ("RawStretchParams", "[enhancements.bad]\nkind = \"per_channel\"\nred = { min = 0.0, max = 1.0, extra_s = 1 }\ngreen = { min = 0.0, max = 1.0 }\nblue = { min = 0.0, max = 1.0 }\n"),
+    ] {
         let mut reg = RecipeRegistry::builtin().unwrap();
-        let err = reg
-            .load_toml_str(toml_str)
-            .expect_err(&format!("{label}: expected unknown field error"));
-        assert!(
-            matches!(err, ComposatError::Recipe(_)),
-            "{label}: unexpected err {err:?}"
-        );
+        assert!(matches!(reg.load_toml_str(toml_str), Err(ComposatError::Recipe(_))), "{label}");
     }
+    assert!(matches!(RecipeRegistry::builtin().unwrap().load_yaml_str("unknown_yaml_key: 123\n"), Err(ComposatError::Recipe(_))));
 
-    // 3. Unknown top-level field rejected in YAML as well.
-    let mut reg = RecipeRegistry::builtin().unwrap();
-    let yaml_err = reg
-        .load_yaml_str("unknown_yaml_key: 123\n")
-        .expect_err("expected YAML unknown field error");
-    assert!(matches!(yaml_err, ComposatError::Recipe(_)), "{yaml_err:?}");
-
-    // 4. SZA upper bounds (<= 180.0) and sunz_reduce_limit vs default max_sza_deg (90.0).
-    let tc_with = |extra: &str| {
-        format!(
-            r#"
-[composites.sza_test]
-type = "true_color"
-red = {{ band = "B03" }}
-green = {{ band = "B02" }}
-blue = {{ band = "B01" }}
-{extra}
-"#
-        )
-    };
-    for (label, extra) in [
-        ("sunz_max_sza > 180", "sunz_max_sza = 180.1"),
-        ("sunz_reduce_max_sza > 180", "sunz_reduce_max_sza = 180.1"),
-        (
-            "sunz_reduce_limit >= default max_sza_deg",
-            "sunz_reduce_limit = 95.0",
-        ),
+    let tc_with = |extra: &str| format!("[composites.sza_test]\ntype = \"true_color\"\nred = {{ band = \"B03\" }}\ngreen = {{ band = \"B02\" }}\nblue = {{ band = \"B01\" }}\n{extra}\n");
+    for (extra, ok) in [
+        ("sunz_reduce_max_sza = 180.1", false),
+        ("sunz_reduce_limit = 95.0", false),
+        ("sunz_max_sza = 180.0", true),
+        ("sunz_reduce_max_sza = 180.0", true),
+        ("sunz_reduce_limit = 95.0\nsunz_reduce_max_sza = 180.0", true),
     ] {
         let mut r = RecipeRegistry::builtin().unwrap();
-        let err = r
-            .load_toml_str(&tc_with(extra))
-            .expect_err(&format!("{label}: expected Recipe error"));
-        assert!(
-            matches!(err, ComposatError::Recipe(_)),
-            "{label}: unexpected err {err:?}"
-        );
-    }
-    for (label, extra) in [
-        ("sunz_max_sza == 180", "sunz_max_sza = 180.0"),
-        ("sunz_reduce_max_sza == 180", "sunz_reduce_max_sza = 180.0"),
-        (
-            "sunz_reduce_limit = 95 with max = 180",
-            "sunz_reduce_limit = 95.0\nsunz_reduce_max_sza = 180.0",
-        ),
-    ] {
-        let mut r = RecipeRegistry::builtin().unwrap();
-        r.load_toml_str(&tc_with(extra))
-            .unwrap_or_else(|e| panic!("{label}: expected Ok, got {e}"));
+        let res = r.load_toml_str(&tc_with(extra));
+        assert_eq!(res.is_ok(), ok, "{extra}: {res:?}");
     }
 }

@@ -1,27 +1,10 @@
+mod common;
+
 use std::f64::consts::FRAC_PI_4;
 
+use common::hsd::himawari_proj_info;
 use composat::geo::{wrap_lon_180, GeosProjection, Proj4Projection, Projection};
-use composat::reader::hsd::ProjectionInfo;
 use composat::AreaDefinition;
-
-fn himawari_proj_info(cfac: u32, lfac: u32, coff: f32, loff: f32) -> ProjectionInfo {
-    ProjectionInfo {
-        sub_lon: 140.7,
-        cfac,
-        lfac,
-        coff,
-        loff,
-        distance_from_earth_center: 42164.0,
-        earth_equatorial_radius: 6378.137,
-        earth_polar_radius: 6356.7523,
-        req2_rpol2_by_req2: 0.00669438444,
-        rpol2_by_req2: 0.993305616,
-        req2_by_rpol2: 1.006739501,
-        coefficient_for_sd: 1737122264.0,
-        resampling_types: 1,
-        resampling_size: 4,
-    }
-}
 
 fn ang_diff_deg(a: f64, b: f64) -> f64 {
     wrap_lon_180(a - b).abs()
@@ -361,34 +344,6 @@ fn test_geos_sweep_x_roundtrip_and_fixed_grid() {
     assert!(
         max_deg_err < 1e-6,
         "sweep=x max angular round-trip error {max_deg_err:.3e} >= 1e-6 deg"
-    );
-}
-
-#[test]
-fn test_proj4_rejects_invalid_ellipsoid_flattening_and_axis_params() {
-    use composat::{ComposatError, CrsDescriptor};
-
-    for bad in [
-        "+proj=eqc +a=6371000 +rf=0.5",
-        "+proj=eqc +a=6371000 +rf=1.0",
-        "+proj=eqc +a=6371000 +f=1.0",
-        "+proj=eqc +a=6371000 +f=1.5",
-        "+proj=longlat +ellps=WGS84 +rf=0.5",
-        "+proj=eqc +R=0",
-        "+proj=eqc +a=-1",
-        "+proj=eqc +a=6378137 +b=0",
-    ] {
-        assert!(
-            matches!(Proj4Projection::from_proj4(bad), Err(ComposatError::Projection(_))),
-            "expected Projection error for '{bad}'"
-        );
-    }
-
-    let custom_sphere =
-        Proj4Projection::from_proj4("+proj=longlat +ellps=WGS84 +R=6371000").unwrap();
-    assert!(
-        !matches!(custom_sphere.crs_descriptor(), CrsDescriptor::GeographicWgs84),
-        "+proj=longlat +ellps=WGS84 +R=6371000 must not take GeographicWgs84 fast path"
     );
 }
 

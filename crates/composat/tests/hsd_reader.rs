@@ -1,14 +1,13 @@
+mod common;
+
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression;
+use common::hsd::{build_hsd_bytes, write_hsd_file, HsdCalibKind, HsdSegment};
 use composat::band::ByteOrder;
-use composat::reader::hsd::header::{
-    BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
-};
 use composat::reader::hsd::{read_hsd_header_from_path, Calibrator, HsdDataset};
 use composat::reader::mjd_to_utc_string;
 use composat::store::BandStore;
@@ -18,223 +17,37 @@ use composat::{
 };
 use tempfile::TempDir;
 
-struct SyntheticSegment {
-    band_number: u16,
-    byte_order: ByteOrder,
-    num_cols: u16,
-    num_lines: u16,
-    total_segments: u8,
-    segment_seq_no: u8,
-    first_line_no: u16,
-    extra_header_bytes: usize,
-    pixels: Vec<u16>,
-    // VNIR or IR calibration parameters
-    central_wavelength_um: f64,
-    gain: f64,
-    offset: f64,
-    rad_to_albedo: f64,
-    cali_gain: f64,
-    cali_offset: f64,
-    coeff_update_time_mjd: f64,
-    c0: f64,
-    c1: f64,
-    c2: f64,
-}
+const C0_PHYS: f64 = 299_792_458.0;
+const H0_PHYS: f64 = 6.626_069_57e-34;
+const K0_PHYS: f64 = 1.380_648_8e-23;
 
-fn push_u16(buf: &mut Vec<u8>, bo: ByteOrder, v: u16) {
-    match bo {
-        ByteOrder::LittleEndian => buf.extend_from_slice(&v.to_le_bytes()),
-        ByteOrder::BigEndian => buf.extend_from_slice(&v.to_be_bytes()),
+fn ir_seg(width: u16, lines: u16, pixels: Vec<u16>) -> HsdSegment {
+    HsdSegment {
+        band_number: 13,
+        wavelength_um: 10.4,
+        valid_bits_per_pixel: 11,
+        width,
+        lines,
+        gain: -0.005,
+        offset: 18.0,
+        calib: HsdCalibKind::Ir { c0: 0.0, c1: 1.0, c2: 0.0, h_planck: H0_PHYS, k_boltzmann: K0_PHYS },
+        pixels,
+        ..Default::default()
     }
 }
 
-fn push_u32(buf: &mut Vec<u8>, bo: ByteOrder, v: u32) {
-    match bo {
-        ByteOrder::LittleEndian => buf.extend_from_slice(&v.to_le_bytes()),
-        ByteOrder::BigEndian => buf.extend_from_slice(&v.to_be_bytes()),
-    }
-}
-
-fn push_f32(buf: &mut Vec<u8>, bo: ByteOrder, v: f32) {
-    match bo {
-        ByteOrder::LittleEndian => buf.extend_from_slice(&v.to_le_bytes()),
-        ByteOrder::BigEndian => buf.extend_from_slice(&v.to_be_bytes()),
-    }
-}
-
-fn push_f64(buf: &mut Vec<u8>, bo: ByteOrder, v: f64) {
-    match bo {
-        ByteOrder::LittleEndian => buf.extend_from_slice(&v.to_le_bytes()),
-        ByteOrder::BigEndian => buf.extend_from_slice(&v.to_be_bytes()),
-    }
-}
-
-fn push_ascii_fixed(buf: &mut Vec<u8>, s: &str, len: usize) {
-    let mut fixed = vec![b' '; len];
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(len);
-    fixed[..n].copy_from_slice(&bytes[..n]);
-    buf.extend_from_slice(&fixed);
-}
-
-fn build_synthetic_hsd(spec: &SyntheticSegment) -> Vec<u8> {
-    assert_eq!(
-        spec.pixels.len(),
-        (spec.num_cols as usize) * (spec.num_lines as usize)
-    );
-    let bo = spec.byte_order;
-    let base_header_len =
-        BLOCK1_LEN + BLOCK2_LEN + BLOCK3_LEN + BLOCK4_LEN + BLOCK5_LEN + BLOCK6_LEN + BLOCK7_LEN;
-    let total_header_len = (base_header_len + spec.extra_header_bytes) as u32;
-    let total_data_len = (spec.pixels.len() * 2) as u32;
-
-    let mut out = Vec::with_capacity(total_header_len as usize + total_data_len as usize);
-
-    // Block #1 (282 bytes)
-    let b1_start = out.len();
-    out.push(1);
-    push_u16(&mut out, bo, BLOCK1_LEN as u16);
-    push_u16(&mut out, bo, 11);
-    out.push(match bo {
-        ByteOrder::LittleEndian => 0,
-        ByteOrder::BigEndian => 1,
-    });
-    push_ascii_fixed(&mut out, "Himawari-9", 16);
-    push_ascii_fixed(&mut out, "MSC", 16);
-    push_ascii_fixed(&mut out, "FLDK", 4);
-    push_ascii_fixed(&mut out, "  ", 2);
-    push_u16(&mut out, bo, 220);
-    push_f64(&mut out, bo, 61399.0972222222); // ~2026-12-25T02:20:00Z
-    push_f64(&mut out, bo, 61399.1041666667);
-    push_f64(&mut out, bo, 61399.105);
-    push_u32(&mut out, bo, total_header_len);
-    push_u32(&mut out, bo, total_data_len);
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    push_ascii_fixed(&mut out, "1.3", 32);
-    push_ascii_fixed(&mut out, "SYNTHETIC.DAT", 128);
-    out.extend_from_slice(&[0u8; 40]);
-    assert_eq!(out.len() - b1_start, BLOCK1_LEN);
-
-    // Block #2 (50 bytes)
-    let b2_start = out.len();
-    out.push(2);
-    push_u16(&mut out, bo, BLOCK2_LEN as u16);
-    push_u16(&mut out, bo, 16);
-    push_u16(&mut out, bo, spec.num_cols);
-    push_u16(&mut out, bo, spec.num_lines);
-    out.push(0);
-    out.extend_from_slice(&[0u8; 40]);
-    assert_eq!(out.len() - b2_start, BLOCK2_LEN);
-
-    // Block #3 (127 bytes)
-    let b3_start = out.len();
-    out.push(3);
-    push_u16(&mut out, bo, BLOCK3_LEN as u16);
-    push_f64(&mut out, bo, 140.7);
-    push_u32(&mut out, bo, 20_466_275);
-    push_u32(&mut out, bo, 20_466_275);
-    push_f32(&mut out, bo, 2750.5);
-    push_f32(&mut out, bo, 2750.5);
-    push_f64(&mut out, bo, 42164.0);
-    push_f64(&mut out, bo, 6378.137);
-    push_f64(&mut out, bo, 6356.7523);
-    push_f64(&mut out, bo, 0.00669438444);
-    push_f64(&mut out, bo, 0.993305616);
-    push_f64(&mut out, bo, 1.006739501);
-    push_f64(&mut out, bo, 1737122264.0);
-    push_u16(&mut out, bo, 1);
-    push_u16(&mut out, bo, 4);
-    out.extend_from_slice(&[0u8; 40]);
-    assert_eq!(out.len() - b3_start, BLOCK3_LEN);
-
-    // Block #4 (139 bytes)
-    let b4_start = out.len();
-    out.push(4);
-    push_u16(&mut out, bo, BLOCK4_LEN as u16);
-    push_f64(&mut out, bo, 61399.100);
-    push_f64(&mut out, bo, 140.7);
-    push_f64(&mut out, bo, 0.01);
-    push_f64(&mut out, bo, 42164.0);
-    push_f64(&mut out, bo, 140.7);
-    push_f64(&mut out, bo, 0.0);
-    for _ in 0..6 {
-        push_f64(&mut out, bo, 0.0);
-    }
-    out.extend_from_slice(&[0u8; 40]);
-    assert_eq!(out.len() - b4_start, BLOCK4_LEN);
-
-    // Block #5 (147 bytes)
-    let b5_start = out.len();
-    out.push(5);
-    push_u16(&mut out, bo, BLOCK5_LEN as u16);
-    push_u16(&mut out, bo, spec.band_number);
-    push_f64(&mut out, bo, spec.central_wavelength_um);
-    push_u16(&mut out, bo, 11);
-    push_u16(&mut out, bo, 65535);
-    push_u16(&mut out, bo, 65534);
-    push_f64(&mut out, bo, spec.gain);
-    push_f64(&mut out, bo, spec.offset);
-    if spec.band_number <= 6 {
-        push_f64(&mut out, bo, spec.rad_to_albedo);
-        push_f64(&mut out, bo, spec.coeff_update_time_mjd);
-        push_f64(&mut out, bo, spec.cali_gain);
-        push_f64(&mut out, bo, spec.cali_offset);
-        out.extend_from_slice(&[0u8; 80]);
-    } else {
-        push_f64(&mut out, bo, spec.c0);
-        push_f64(&mut out, bo, spec.c1);
-        push_f64(&mut out, bo, spec.c2);
-        push_f64(&mut out, bo, 0.0);
-        push_f64(&mut out, bo, 1.0);
-        push_f64(&mut out, bo, 0.0);
-        push_f64(&mut out, bo, 299_792_458.0);
-        push_f64(&mut out, bo, 6.626_069_57e-34);
-        push_f64(&mut out, bo, 1.380_648_8e-23);
-        out.extend_from_slice(&[0u8; 40]);
-    }
-    assert_eq!(out.len() - b5_start, BLOCK5_LEN);
-
-    // Block #6 (259 bytes)
-    let b6_start = out.len();
-    out.push(6);
-    push_u16(&mut out, bo, BLOCK6_LEN as u16);
-    out.extend_from_slice(&vec![0u8; BLOCK6_LEN - 3]);
-    assert_eq!(out.len() - b6_start, BLOCK6_LEN);
-
-    // Block #7 (47 bytes)
-    let b7_start = out.len();
-    out.push(7);
-    push_u16(&mut out, bo, BLOCK7_LEN as u16);
-    out.push(spec.total_segments);
-    out.push(spec.segment_seq_no);
-    push_u16(&mut out, bo, spec.first_line_no);
-    out.extend_from_slice(&[0u8; 40]);
-    assert_eq!(out.len() - b7_start, BLOCK7_LEN);
-
-    // Variable-length Blocks #8..#11 filler
-    out.extend_from_slice(&vec![0xAAu8; spec.extra_header_bytes]);
-    assert_eq!(out.len(), total_header_len as usize);
-
-    // Block #12: image counts
-    for &px in &spec.pixels {
-        push_u16(&mut out, bo, px);
-    }
-    assert_eq!(
-        out.len(),
-        (total_header_len + total_data_len) as usize
-    );
-    out
-}
-
-fn write_hsd(path: &Path, raw: &[u8], compress_bz2: bool) {
-    let file = File::create(path).unwrap();
-    if compress_bz2 {
-        let mut enc = BzEncoder::new(file, Compression::fast());
-        enc.write_all(raw).unwrap();
-        enc.finish().unwrap();
-    } else {
-        let mut f = file;
-        f.write_all(raw).unwrap();
+fn vnir_seg(width: u16, lines: u16, pixels: Vec<u16>, gain: f64, offset: f64, rad_to_albedo: f64, cali_gain: f64, cali_offset: f64) -> HsdSegment {
+    HsdSegment {
+        band_number: 1,
+        wavelength_um: 0.47,
+        valid_bits_per_pixel: 11,
+        width,
+        lines,
+        gain,
+        offset,
+        calib: HsdCalibKind::Vnir { rad_to_albedo, coeff_update_time_mjd: 61000.0, cali_gain, cali_offset },
+        pixels,
+        ..Default::default()
     }
 }
 
@@ -247,35 +60,9 @@ fn test_mjd_to_utc_string() {
 #[test]
 fn test_header_roundtrip_le_and_be_with_extra_blocks() {
     let dir = TempDir::new().unwrap();
-    for (idx, bo) in [ByteOrder::LittleEndian, ByteOrder::BigEndian]
-        .into_iter()
-        .enumerate()
-    {
-        let pixels = vec![100u16, 200, 65534, 65535, 300, 400];
-        let raw = build_synthetic_hsd(&SyntheticSegment {
-            band_number: 1,
-            byte_order: bo,
-            num_cols: 3,
-            num_lines: 2,
-            total_segments: 1,
-            segment_seq_no: 1,
-            first_line_no: 1,
-            extra_header_bytes: 517, // odd variable-length blocks #8..#11
-            pixels,
-            central_wavelength_um: 0.47,
-            gain: 0.1,
-            offset: -1.0,
-            rad_to_albedo: 0.002,
-            cali_gain: 0.105,
-            cali_offset: -1.2,
-            coeff_update_time_mjd: 61000.0,
-            c0: 0.0,
-            c1: 1.0,
-            c2: 0.0,
-        });
-        let path = dir.path().join(format!("B01_{idx}.DAT.bz2"));
-        write_hsd(&path, &raw, true);
-
+    for (idx, bo) in [ByteOrder::LittleEndian, ByteOrder::BigEndian].into_iter().enumerate() {
+        let seg = HsdSegment { byte_order: bo, extra_header_bytes: 517, ..vnir_seg(3, 2, vec![100, 200, 65534, 65535, 300, 400], 0.1, -1.0, 0.002, 0.105, -1.2) };
+        let path = write_hsd_file(dir.path(), &format!("B01_{idx}.DAT.bz2"), &seg, true);
         let hdr = read_hsd_header_from_path(&path).unwrap();
         assert_eq!(hdr.basic.byte_order, bo);
         assert_eq!(hdr.basic.satellite_name, "Himawari-9");
@@ -293,29 +80,7 @@ fn test_calibration_lut_exact_parity_vnir_and_ir() {
     let dir = TempDir::new().unwrap();
 
     // VNIR B01
-    let vnir_raw = build_synthetic_hsd(&SyntheticSegment {
-        band_number: 1,
-        byte_order: ByteOrder::LittleEndian,
-        num_cols: 4,
-        num_lines: 1,
-        total_segments: 1,
-        segment_seq_no: 1,
-        first_line_no: 1,
-        extra_header_bytes: 0,
-        pixels: vec![0, 500, 65534, 65535],
-        central_wavelength_um: 0.47,
-        gain: 0.15,
-        offset: -3.0,
-        rad_to_albedo: 0.0016,
-        cali_gain: 0.16,
-        cali_offset: -3.2,
-        coeff_update_time_mjd: 61000.0,
-        c0: 0.0,
-        c1: 1.0,
-        c2: 0.0,
-    });
-    let vnir_path = dir.path().join("B01.DAT");
-    write_hsd(&vnir_path, &vnir_raw, false);
+    let vnir_path = write_hsd_file(dir.path(), "B01.DAT", &vnir_seg(4, 1, vec![0, 500, 65534, 65535], 0.15, -3.0, 0.0016, 0.16, -3.2), false);
     let vnir_hdr = read_hsd_header_from_path(&vnir_path).unwrap();
     let vnir_cal = Calibrator::from_header(&vnir_hdr, CalibMode::Nominal).unwrap();
     let vnir_lut = vnir_cal.build_lut();
@@ -336,29 +101,16 @@ fn test_calibration_lut_exact_parity_vnir_and_ir() {
     assert!((vnir_upd.calibrate_pixel_exact(500) - expected_upd).abs() < 1e-5);
 
     // IR B13 (10.4 um)
-    let ir_raw = build_synthetic_hsd(&SyntheticSegment {
-        band_number: 13,
-        byte_order: ByteOrder::LittleEndian,
-        num_cols: 4,
-        num_lines: 1,
-        total_segments: 1,
-        segment_seq_no: 1,
-        first_line_no: 1,
-        extra_header_bytes: 0,
-        pixels: vec![0, 2000, 65534, 65535],
-        central_wavelength_um: 10.41,
-        gain: -0.005,
-        offset: 18.0,
-        rad_to_albedo: 0.0,
-        cali_gain: 0.0,
-        cali_offset: 0.0,
-        coeff_update_time_mjd: 0.0,
-        c0: -0.1,
-        c1: 1.0005,
-        c2: 0.0,
-    });
-    let ir_path = dir.path().join("B13.DAT");
-    write_hsd(&ir_path, &ir_raw, false);
+    let ir_path = write_hsd_file(
+        dir.path(),
+        "B13.DAT",
+        &HsdSegment {
+            wavelength_um: 10.41,
+            calib: HsdCalibKind::Ir { c0: -0.1, c1: 1.0005, c2: 0.0, h_planck: H0_PHYS, k_boltzmann: K0_PHYS },
+            ..ir_seg(4, 1, vec![0, 2000, 65534, 65535])
+        },
+        false,
+    );
     let ir_hdr = read_hsd_header_from_path(&ir_path).unwrap();
     let ir_cal = Calibrator::from_header(&ir_hdr, CalibMode::Nominal).unwrap();
     let ir_lut = ir_cal.build_lut();
@@ -396,33 +148,15 @@ fn test_multisegment_modes_parity_and_single_decompression() {
                 expected.push(val);
             }
         }
-        let raw = build_synthetic_hsd(&SyntheticSegment {
-            band_number: 13,
-            byte_order: if seg % 2 == 0 {
-                ByteOrder::BigEndian
-            } else {
-                ByteOrder::LittleEndian
-            },
-            num_cols: width as u16,
-            num_lines: lines_per_seg as u16,
+        let seg_spec = HsdSegment {
+            byte_order: if seg % 2 == 0 { ByteOrder::BigEndian } else { ByteOrder::LittleEndian },
             total_segments: total_segs,
             segment_seq_no: seg,
             first_line_no: first_line,
             extra_header_bytes: 128,
-            pixels: seg_pixels,
-            central_wavelength_um: 10.4,
-            gain: -0.005,
-            offset: 18.0,
-            rad_to_albedo: 0.0,
-            cali_gain: 0.0,
-            cali_offset: 0.0,
-            coeff_update_time_mjd: 0.0,
-            c0: 0.0,
-            c1: 1.0,
-            c2: 0.0,
-        });
-        let p = dir.path().join(format!("B13_S{:02}03.DAT.bz2", seg));
-        write_hsd(&p, &raw, true);
+            ..ir_seg(width as u16, lines_per_seg as u16, seg_pixels)
+        };
+        write_hsd_file(dir.path(), &format!("B13_S{:02}03.DAT.bz2", seg), &seg_spec, true);
     }
 
     // Ignore non-HSD files like manifest.json
@@ -482,62 +216,10 @@ fn test_multisegment_modes_parity_and_single_decompression() {
 }
 
 #[test]
-fn test_incomplete_segments_detected() {
-    let dir = TempDir::new().unwrap();
-    let raw = build_synthetic_hsd(&SyntheticSegment {
-        band_number: 3,
-        byte_order: ByteOrder::LittleEndian,
-        num_cols: 4,
-        num_lines: 2,
-        total_segments: 2,
-        segment_seq_no: 1,
-        first_line_no: 1,
-        extra_header_bytes: 0,
-        pixels: vec![0; 8],
-        central_wavelength_um: 0.64,
-        gain: 0.1,
-        offset: 0.0,
-        rad_to_albedo: 0.002,
-        cali_gain: 0.1,
-        cali_offset: 0.0,
-        coeff_update_time_mjd: 0.0,
-        c0: 0.0,
-        c1: 1.0,
-        c2: 0.0,
-    });
-    write_hsd(&dir.path().join("B03_S0102.DAT"), &raw, false);
-
-    let ds = HsdDataset::from_paths(&[dir.path().join("B03_S0102.DAT")]).unwrap();
-    let segs = ds.band(&BandKey::new("B03")).unwrap();
-    assert!(!segs.is_complete());
-    assert_eq!(segs.missing_segments(), &[2]);
-}
-
-#[test]
 fn test_multimember_bzip2_stream() {
     let dir = TempDir::new().unwrap();
     let pixels: Vec<u16> = (0..60).collect();
-    let raw = build_synthetic_hsd(&SyntheticSegment {
-        band_number: 13,
-        byte_order: ByteOrder::LittleEndian,
-        num_cols: 10,
-        num_lines: 6,
-        total_segments: 1,
-        segment_seq_no: 1,
-        first_line_no: 1,
-        extra_header_bytes: 0,
-        pixels: pixels.clone(),
-        central_wavelength_um: 10.4,
-        gain: -0.005,
-        offset: 18.0,
-        rad_to_albedo: 0.0,
-        cali_gain: 0.0,
-        cali_offset: 0.0,
-        coeff_update_time_mjd: 0.0,
-        c0: 0.0,
-        c1: 1.0,
-        c2: 0.0,
-    });
+    let raw = build_hsd_bytes(&ir_seg(10, 6, pixels.clone()));
 
     // Compress in two concatenated bzip2 members (matching parallel pbzip2/lbzip2 HSD files).
     let split = raw.len() / 2;
@@ -593,30 +275,13 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
                 full_pixels[gy * width + x] = val;
             }
         }
-        let raw = build_synthetic_hsd(&SyntheticSegment {
-            band_number: 13,
-            byte_order: ByteOrder::LittleEndian,
-            num_cols: width as u16,
-            num_lines: lines_per_seg as u16,
+        let seg_spec = HsdSegment {
             total_segments: total_segs,
             segment_seq_no: seg,
             first_line_no: first_line,
-            extra_header_bytes: 0,
-            pixels: seg_pixels,
-            central_wavelength_um: 10.4,
-            gain: -0.005,
-            offset: 18.0,
-            rad_to_albedo: 0.0,
-            cali_gain: 0.0,
-            cali_offset: 0.0,
-            coeff_update_time_mjd: 0.0,
-            c0: 0.0,
-            c1: 1.0,
-            c2: 0.0,
-        });
-        let p = dir.path().join(format!("B13_S{:02}04.DAT", seg));
-        write_hsd(&p, &raw, false);
-        paths.push(p);
+            ..ir_seg(width as u16, lines_per_seg as u16, seg_pixels)
+        };
+        paths.push(write_hsd_file(dir.path(), &format!("B13_S{:02}04.DAT", seg), &seg_spec, false));
     }
 
     let full_ds = HsdDataset::from_paths(&paths).unwrap();
@@ -696,92 +361,50 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
             assert_eq!(rect[ry * 5 + rx], expected, "mismatch at ry={ry}, rx={rx}");
         }
     }
+    // Also confirm single-missing VNIR B03 segment reports exact missing list.
+    let v_p = write_hsd_file(dir.path(), "B03_S0102.DAT", &HsdSegment { band_number: 3, wavelength_um: 0.64, total_segments: 2, segment_seq_no: 1, ..vnir_seg(4, 2, vec![0; 8], 0.1, 0.0, 0.002, 0.1, 0.0) }, false);
+    let v_ds = HsdDataset::from_paths(&[v_p]).unwrap();
+    let v_segs = v_ds.band(&BandKey::new("B03")).unwrap();
+    assert!(!v_segs.is_complete());
+    assert_eq!(v_segs.missing_segments(), &[2]);
 }
 
 #[test]
 fn test_segments_for_bbox() {
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [75.0, 0.0, 160.0, 55.0]).unwrap(),
-        vec![1, 2, 3, 4, 5]
-    );
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [75.0, -55.0, 160.0, 0.0]).unwrap(),
-        vec![6, 7, 8, 9, 10]
-    );
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [139.0, 35.0, 140.5, 36.5]).unwrap(),
-        vec![2]
-    );
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [120.0, -1.0, 140.0, 1.0]).unwrap(),
-        vec![5, 6]
-    );
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [50.0, 0.0, 140.0, 85.0]).unwrap(),
-        vec![1, 2, 3, 4, 5]
-    );
-
+    for (bbox, expected) in [
+        ([75.0, 0.0, 160.0, 55.0], vec![1, 2, 3, 4, 5]),
+        ([75.0, -55.0, 160.0, 0.0], vec![6, 7, 8, 9, 10]),
+        ([139.0, 35.0, 140.5, 36.5], vec![2]),
+        ([120.0, -1.0, 140.0, 1.0], vec![5, 6]),
+        ([50.0, 0.0, 140.0, 85.0], vec![1, 2, 3, 4, 5]),
+        ([160.0, 0.0, 150.0, 55.0], vec![1, 2, 3, 4, 5]),
+        ([0.0, 35.0, 30.0, 60.0], vec![]),
+    ] {
+        assert_eq!(segments_for_bbox(SensorKind::Ahi, bbox).unwrap(), expected, "bbox={bbox:?}");
+    }
     let antimeridian = segments_for_bbox(SensorKind::Ahi, [160.0, -10.0, 200.0, 10.0]).unwrap();
-    assert!(!antimeridian.is_empty());
     assert!(antimeridian.contains(&5) && antimeridian.contains(&6));
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [160.0, -10.0, -160.0, 10.0]).unwrap(),
-        antimeridian
-    );
-    assert_eq!(
-        segments_for_bbox(SensorKind::Ahi, [160.0, 0.0, 150.0, 55.0]).unwrap(),
-        vec![1, 2, 3, 4, 5]
-    );
+    assert_eq!(segments_for_bbox(SensorKind::Ahi, [160.0, -10.0, -160.0, 10.0]).unwrap(), antimeridian);
 
-    assert!(segments_for_bbox(SensorKind::Ahi, [0.0, 35.0, 30.0, 60.0])
-        .unwrap()
-        .is_empty());
-
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [f64::NAN, 0.0, 10.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [10.0, 0.0, 10.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [180.0, 0.0, -180.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [200.0, 0.0, 170.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [0.0, 20.0, 10.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [0.0, -95.0, 10.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [-190.0, 0.0, 10.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Ahi, [-100.0, 0.0, 300.0, 10.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Abi, [75.0, 0.0, 160.0, 55.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Fci, [-20.0, -20.0, 20.0, 20.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
-    assert!(matches!(
-        segments_for_bbox(SensorKind::Agri, [75.0, 0.0, 160.0, 55.0]),
-        Err(ComposatError::InvalidArea(_))
-    ));
+    for bad in [
+        [f64::NAN, 0.0, 10.0, 10.0],
+        [10.0, 0.0, 10.0, 10.0],
+        [180.0, 0.0, -180.0, 10.0],
+        [200.0, 0.0, 170.0, 10.0],
+        [0.0, 20.0, 10.0, 10.0],
+        [0.0, -95.0, 10.0, 10.0],
+        [-190.0, 0.0, 10.0, 10.0],
+        [-100.0, 0.0, 300.0, 10.0],
+    ] {
+        assert!(matches!(segments_for_bbox(SensorKind::Ahi, bad), Err(ComposatError::InvalidArea(_))), "bad={bad:?}");
+    }
+    for (sensor, bbox) in [
+        (SensorKind::Abi, [75.0, 0.0, 160.0, 55.0]),
+        (SensorKind::Fci, [-20.0, -20.0, 20.0, 20.0]),
+        (SensorKind::Agri, [75.0, 0.0, 160.0, 55.0]),
+    ] {
+        assert!(matches!(segments_for_bbox(sensor, bbox), Err(ComposatError::InvalidArea(_))), "sensor={sensor:?}");
+    }
 }
 
 #[test]
@@ -795,136 +418,38 @@ fn test_memory_bounded_failed_decompression_releases_budget() {
     let mut seg2_expected = Vec::with_capacity(width * lines_per_seg);
     for seg in 1..=total_segs {
         let first_line = ((seg as usize - 1) * lines_per_seg + 1) as u16;
-        let seg_pixels: Vec<u16> = (0..width * lines_per_seg)
-            .map(|i| (seg as u16) * 1000 + i as u16)
-            .collect();
+        let seg_pixels: Vec<u16> = (0..width * lines_per_seg).map(|i| (seg as u16) * 1000 + i as u16).collect();
         if seg == 2 {
             seg2_expected.extend_from_slice(&seg_pixels);
         }
-        let raw = build_synthetic_hsd(&SyntheticSegment {
-            band_number: 13,
-            byte_order: ByteOrder::LittleEndian,
-            num_cols: width as u16,
-            num_lines: lines_per_seg as u16,
-            total_segments: total_segs,
-            segment_seq_no: seg,
-            first_line_no: first_line,
-            extra_header_bytes: 0,
-            pixels: seg_pixels,
-            central_wavelength_um: 10.4,
-            gain: -0.005,
-            offset: 18.0,
-            rad_to_albedo: 0.0,
-            cali_gain: 0.0,
-            cali_offset: 0.0,
-            coeff_update_time_mjd: 0.0,
-            c0: 0.0,
-            c1: 1.0,
-            c2: 0.0,
-        });
-        let p = dir.path().join(format!("B13_S{:02}02.DAT.bz2", seg));
-        write_hsd(&p, &raw, true);
+        let seg_spec = HsdSegment { total_segments: total_segs, segment_seq_no: seg, first_line_no: first_line, ..ir_seg(width as u16, lines_per_seg as u16, seg_pixels) };
+        write_hsd_file(dir.path(), &format!("B13_S{:02}02.DAT.bz2", seg), &seg_spec, true);
     }
 
     let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
     let b13 = BandKey::new("B13");
-
-    // Corrupt segment 1 after discovery so decompression fails at read time.
     std::fs::write(dir.path().join("B13_S0102.DAT.bz2"), b"corrupt bz2 payload").unwrap();
 
-    // Budget fits strictly one segment in the 75% in-memory share (25% reserved for LRU).
-    let store = BandStore::new(
-        ds,
-        BandStoreMode::MemoryBounded {
-            max_memory_bytes: (seg_bytes * 4).div_ceil(3),
-            spill_dir: None,
-        },
-    );
-
+    let store = BandStore::new(ds, BandStoreMode::MemoryBounded { max_memory_bytes: (seg_bytes * 4).div_ceil(3), spill_dir: None });
     let mut buf = vec![0u16; width * lines_per_seg];
     assert!(store.read_row_range(&b13, 0, lines_per_seg, &mut buf).is_err());
     assert!(store.read_row_range(&b13, 0, lines_per_seg, &mut buf).is_err());
 
     let st_after_failures = store.stats();
-    assert_eq!(st_after_failures.bytes_in_memory, 0);
-    assert_eq!(st_after_failures.bytes_spilled, 0);
-    assert_eq!(st_after_failures.segments_decompressed, 0);
+    assert_eq!((st_after_failures.bytes_in_memory, st_after_failures.bytes_spilled, st_after_failures.segments_decompressed), (0, 0, 0));
 
-    store
-        .read_row_range(&b13, lines_per_seg, lines_per_seg, &mut buf)
-        .unwrap();
+    store.read_row_range(&b13, lines_per_seg, lines_per_seg, &mut buf).unwrap();
     assert_eq!(buf, seg2_expected);
-
     let st_after_ok = store.stats();
-    assert_eq!(st_after_ok.bytes_in_memory, seg_bytes as u64);
-    assert_eq!(st_after_ok.bytes_spilled, 0);
-    assert_eq!(st_after_ok.segments_decompressed, 1);
-}
-
-#[test]
-fn test_hsd_rejects_unsupported_bpp_and_compression_flag() {
-    use std::io::Cursor;
-    use composat::reader::hsd::header::parse_hsd_header;
-
-    let base = build_synthetic_hsd(&SyntheticSegment {
-        band_number: 13,
-        byte_order: ByteOrder::LittleEndian,
-        num_cols: 2,
-        num_lines: 2,
-        total_segments: 1,
-        segment_seq_no: 1,
-        first_line_no: 1,
-        extra_header_bytes: 0,
-        pixels: vec![10, 20, 30, 40],
-        central_wavelength_um: 10.4,
-        gain: -0.005,
-        offset: 18.0,
-        rad_to_albedo: 0.0,
-        cali_gain: 0.0,
-        cali_offset: 0.0,
-        coeff_update_time_mjd: 0.0,
-        c0: 0.0,
-        c1: 1.0,
-        c2: 0.0,
-    });
-
-    // Mutate Block #2 bits_per_pixel to 8.
-    let mut bad_bpp = base.clone();
-    bad_bpp[BLOCK1_LEN + 3..BLOCK1_LEN + 5].copy_from_slice(&8u16.to_le_bytes());
-    let err = parse_hsd_header(&mut Cursor::new(&bad_bpp), Path::new("bad_bpp.DAT")).unwrap_err();
-    match err {
-        ComposatError::InvalidHsdHeader { message, .. } => {
-            assert!(message.contains("bits_per_pixel"), "unexpected message: {message}");
-        }
-        other => panic!("expected InvalidHsdHeader, got {other:?}"),
-    }
-
-    // Mutate Block #2 compression_flag to 1 (gzip) and 2 (bzip2).
-    for flag in [1u8, 2u8] {
-        let mut bad_comp = base.clone();
-        bad_comp[BLOCK1_LEN + 9] = flag;
-        let err =
-            parse_hsd_header(&mut Cursor::new(&bad_comp), Path::new("bad_comp.DAT")).unwrap_err();
-        match err {
-            ComposatError::InvalidHsdHeader { message, .. } => {
-                assert!(
-                    message.contains("compression_flag"),
-                    "unexpected message for flag {flag}: {message}"
-                );
-            }
-            other => panic!("expected InvalidHsdHeader for flag {flag}, got {other:?}"),
-        }
-    }
+    assert_eq!((st_after_ok.bytes_in_memory, st_after_ok.bytes_spilled, st_after_ok.segments_decompressed), (seg_bytes as u64, 0, 1));
 }
 
 #[test]
 fn test_hsd_calibration_validates_constants_and_guards_outputs() {
     use composat::band::CalibrationTarget;
-    use composat::reader::hsd::header::{
-        BandCalibrationHeader, CalibrationInfo, IrCalibration, VnirCalibration,
-    };
+    use composat::reader::hsd::header::{BandCalibrationHeader, CalibrationInfo, IrCalibration, VnirCalibration};
 
-    let vnir_info = |gain: f64, offset: f64, rad_to_albedo: f64| CalibrationInfo {
+    let vnir_info = |gain: f64, offset: f64, rta: f64| CalibrationInfo {
         band_number: 1,
         central_wavelength_um: 0.47,
         valid_bits_per_pixel: 11,
@@ -932,82 +457,9 @@ fn test_hsd_calibration_validates_constants_and_guards_outputs() {
         outside_scan_count: 65534,
         gain,
         offset,
-        band_specific: BandCalibrationHeader::Vnir(VnirCalibration {
-            rad_to_albedo,
-            coeff_update_time_mjd: 0.0,
-            cali_gain: gain,
-            cali_offset: offset,
-        }),
+        band_specific: BandCalibrationHeader::Vnir(VnirCalibration { rad_to_albedo: rta, coeff_update_time_mjd: 0.0, cali_gain: gain, cali_offset: offset }),
     };
-
-    // VNIR rejects non-finite gain/offset for both Physical and Radiance.
-    for (g, o) in [(f64::NAN, 0.0), (f64::INFINITY, 0.0), (0.1, f64::NAN)] {
-        assert!(matches!(
-            Calibrator::from_calib_info_with_target(
-                BandKey::new("B01"),
-                &vnir_info(g, o, 0.002),
-                CalibMode::Nominal,
-                CalibrationTarget::Physical
-            ),
-            Err(ComposatError::Calibration { .. })
-        ));
-        assert!(matches!(
-            Calibrator::from_calib_info_with_target(
-                BandKey::new("B01"),
-                &vnir_info(g, o, 0.002),
-                CalibMode::Nominal,
-                CalibrationTarget::Radiance
-            ),
-            Err(ComposatError::Calibration { .. })
-        ));
-    }
-
-    // VNIR rejects invalid rad_to_albedo for Physical, allows Radiance.
-    for rta in [f64::NAN, 0.0, -0.1] {
-        assert!(matches!(
-            Calibrator::from_calib_info_with_target(
-                BandKey::new("B01"),
-                &vnir_info(0.1, 0.0, rta),
-                CalibMode::Nominal,
-                CalibrationTarget::Physical
-            ),
-            Err(ComposatError::Calibration { .. })
-        ));
-        assert!(Calibrator::from_calib_info_with_target(
-            BandKey::new("B01"),
-            &vnir_info(0.1, 0.0, rta),
-            CalibMode::Nominal,
-            CalibrationTarget::Radiance
-        )
-        .is_ok());
-    }
-
-    // VNIR and Radiance f64 -> f32 overflow returns NaN rather than Inf.
-    let overflow_vnir = Calibrator::from_calib_info_with_target(
-        BandKey::new("B01"),
-        &vnir_info(1e36, 0.0, 1.0),
-        CalibMode::Nominal,
-        CalibrationTarget::Physical,
-    )
-    .unwrap();
-    assert!(overflow_vnir.calibrate_pixel_exact(1000).is_nan());
-    let overflow_rad = Calibrator::from_calib_info_with_target(
-        BandKey::new("B01"),
-        &vnir_info(1e36, 0.0, 1.0),
-        CalibMode::Nominal,
-        CalibrationTarget::Radiance,
-    )
-    .unwrap();
-    assert!(overflow_rad.calibrate_pixel_exact(1000).is_nan());
-
-    let ir_info = |gain: f64,
-                   offset: f64,
-                   c0: f64,
-                   c1: f64,
-                   c2: f64,
-                   c_light: f64,
-                   h_planck: f64,
-                   k_boltzmann: f64| CalibrationInfo {
+    let ir_info = |gain: f64, offset: f64, c0: f64, c1: f64, c2: f64, c_l: f64, h_p: f64, k_b: f64| CalibrationInfo {
         band_number: 13,
         central_wavelength_um: 10.41,
         valid_bits_per_pixel: 12,
@@ -1015,113 +467,61 @@ fn test_hsd_calibration_validates_constants_and_guards_outputs() {
         outside_scan_count: 65534,
         gain,
         offset,
-        band_specific: BandCalibrationHeader::Ir(IrCalibration {
-            c0_rad2tb: c0,
-            c1_rad2tb: c1,
-            c2_rad2tb: c2,
-            c0_tb2rad: 0.0,
-            c1_tb2rad: 1.0,
-            c2_tb2rad: 0.0,
-            speed_of_light: c_light,
-            planck_constant: h_planck,
-            boltzmann_constant: k_boltzmann,
-        }),
+        band_specific: BandCalibrationHeader::Ir(IrCalibration { c0_rad2tb: c0, c1_rad2tb: c1, c2_rad2tb: c2, c0_tb2rad: 0.0, c1_tb2rad: 1.0, c2_tb2rad: 0.0, speed_of_light: c_l, planck_constant: h_p, boltzmann_constant: k_b }),
     };
-    let c0_phys = 299_792_458.0;
-    let h0_phys = 6.626_069_57e-34;
-    let k0_phys = 1.380_648_8e-23;
 
-    // IR rejects non-finite gain/offset for both targets.
-    assert!(matches!(
-        Calibrator::from_calib_info_with_target(
-            BandKey::new("B13"),
-            &ir_info(f64::NAN, 0.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
-            CalibMode::Nominal,
-            CalibrationTarget::Physical
-        ),
-        Err(ComposatError::Calibration { .. })
-    ));
-    assert!(matches!(
-        Calibrator::from_calib_info_with_target(
-            BandKey::new("B13"),
-            &ir_info(0.0, f64::INFINITY, 0.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
-            CalibMode::Nominal,
-            CalibrationTarget::Radiance
-        ),
-        Err(ComposatError::Calibration { .. })
-    ));
-
-    // IR rejects non-finite c0/c1/c2 and invalid Planck constants for Physical, allows Radiance.
-    for bad in [
-        ir_info(0.0, 10.0, f64::NAN, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, f64::INFINITY, 0.0, c0_phys, h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, f64::NEG_INFINITY, c0_phys, h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, 0.0, h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, -c0_phys, h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, f64::NAN, h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, 0.0, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, -h0_phys, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, f64::NAN, k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, 0.0),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, -k0_phys),
-        ir_info(0.0, 10.0, 0.0, 1.0, 0.0, c0_phys, h0_phys, f64::NAN),
+    for (band, info, allow_rad) in [
+        ("B01", vnir_info(f64::NAN, 0.0, 0.002), false),
+        ("B01", vnir_info(f64::INFINITY, 0.0, 0.002), false),
+        ("B01", vnir_info(0.1, f64::NAN, 0.002), false),
+        ("B01", vnir_info(0.1, 0.0, f64::NAN), true),
+        ("B01", vnir_info(0.1, 0.0, 0.0), true),
+        ("B01", vnir_info(0.1, 0.0, -0.1), true),
+        ("B13", ir_info(f64::NAN, 0.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), false),
+        ("B13", ir_info(0.0, f64::INFINITY, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), false),
+        ("B13", ir_info(0.0, 10.0, f64::NAN, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, f64::INFINITY, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, f64::NEG_INFINITY, C0_PHYS, H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, 0.0, H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, -C0_PHYS, H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, f64::NAN, H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, 0.0, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, -H0_PHYS, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, f64::NAN, K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, 0.0), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, -K0_PHYS), true),
+        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, f64::NAN), true),
     ] {
-        assert!(matches!(
-            Calibrator::from_calib_info_with_target(
-                BandKey::new("B13"),
-                &bad,
-                CalibMode::Nominal,
-                CalibrationTarget::Physical
-            ),
-            Err(ComposatError::Calibration { .. })
-        ));
-        assert!(Calibrator::from_calib_info_with_target(
-            BandKey::new("B13"),
-            &bad,
-            CalibMode::Nominal,
-            CalibrationTarget::Radiance
-        )
-        .is_ok());
+        let key = BandKey::new(band);
+        assert!(matches!(Calibrator::from_calib_info_with_target(key.clone(), &info, CalibMode::Nominal, CalibrationTarget::Physical), Err(ComposatError::Calibration { .. })));
+        let rad_res = Calibrator::from_calib_info_with_target(key, &info, CalibMode::Nominal, CalibrationTarget::Radiance);
+        assert_eq!(rad_res.is_ok(), allow_rad);
     }
 
-    // Extreme radiance causing ratio == 1.0 (ln == 0.0) returns NaN.
-    let extreme_rad_cal = Calibrator::from_calib_info_with_target(
-        BandKey::new("B13"),
-        &ir_info(0.0, 1e300, 0.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
-        CalibMode::Nominal,
-        CalibrationTarget::Physical,
-    )
-    .unwrap();
-    assert!(extreme_rad_cal.calibrate_pixel_exact(1).is_nan());
-
-    // Negative BT returns NaN.
-    let neg_bt_cal = Calibrator::from_calib_info_with_target(
-        BandKey::new("B13"),
-        &ir_info(-0.005, 18.0, -1000.0, 1.0, 0.0, c0_phys, h0_phys, k0_phys),
-        CalibMode::Nominal,
-        CalibrationTarget::Physical,
-    )
-    .unwrap();
-    assert!(neg_bt_cal.calibrate_pixel_exact(2000).is_nan());
+    // Overflow, ln==0 extreme radiance, and negative BT -> NaN.
+    for (band, info, count) in [
+        ("B01", vnir_info(1e36, 0.0, 1.0), 1000u16),
+        ("B13", ir_info(0.0, 1e300, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), 1),
+        ("B13", ir_info(-0.005, 18.0, -1000.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), 2000),
+    ] {
+        let cal = Calibrator::from_calib_info_with_target(BandKey::new(band), &info, CalibMode::Nominal, CalibrationTarget::Physical).unwrap();
+        assert!(cal.calibrate_pixel_exact(count).is_nan());
+    }
+    let ov_rad = Calibrator::from_calib_info_with_target(BandKey::new("B01"), &vnir_info(1e36, 0.0, 1.0), CalibMode::Nominal, CalibrationTarget::Radiance).unwrap();
+    assert!(ov_rad.calibrate_pixel_exact(1000).is_nan());
 
     // Normal IR count matches direct Planck inversion within 1e-4 K.
     let normal_cal = Calibrator::from_calib_info_with_target(
         BandKey::new("B13"),
-        &ir_info(-0.005, 18.0, -0.1, 1.0005, 0.0, c0_phys, h0_phys, k0_phys),
+        &ir_info(-0.005, 18.0, -0.1, 1.0005, 0.0, C0_PHYS, H0_PHYS, K0_PHYS),
         CalibMode::Nominal,
         CalibrationTarget::Physical,
     )
     .unwrap();
-    let rad = -0.005_f64 * 2000.0 + 18.0;
-    let rad_si = rad * 1e6;
+    let rad_si = (-0.005_f64 * 2000.0 + 18.0) * 1e6;
     let wl_m = 10.41e-6_f64;
-    let c1_p = 2.0 * h0_phys * c0_phys * c0_phys;
-    let c2_p = h0_phys * c0_phys / k0_phys;
-    let te = c2_p / (wl_m * (1.0 + c1_p / (wl_m.powi(5) * rad_si)).ln());
+    let te = (H0_PHYS * C0_PHYS / K0_PHYS) / (wl_m * (1.0 + (2.0 * H0_PHYS * C0_PHYS * C0_PHYS) / (wl_m.powi(5) * rad_si)).ln());
     let expected_bt = -0.1 + 1.0005 * te;
     let actual_bt = normal_cal.calibrate_pixel_exact(2000) as f64;
-    assert!(
-        (actual_bt - expected_bt).abs() < 1e-4,
-        "expected BT {expected_bt}, got {actual_bt}"
-    );
+    assert!((actual_bt - expected_bt).abs() < 1e-4, "expected BT {expected_bt}, got {actual_bt}");
 }

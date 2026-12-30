@@ -1,289 +1,20 @@
-use std::f64::consts::PI;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+#[path = "common/fci.rs"]
+mod fci_fixture;
 
-use hdf5_writer::{
-    AttributeBuilder, DatasetBuilder, FilterDescription, Hdf5Builder, WriteOptions, FILTER_DEFLATE,
-};
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::geo::SweepAxis;
 use composat::reader::fci::FciDataset;
 use composat::reader::{mjd_to_utc_string, BandAccessPattern};
-use composat::store::{BandStore, BlockCacheKey, SharedBlockCache, DEFAULT_LRU_BUDGET_BYTES};
+use composat::store::{BandStore, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{
     AreaDefinition, BandKey, BandStoreMode, CalibMode, RayleighMode, RecipeRegistry, RenderOptions,
     SatelliteDataset, Scene, SensorKind,
 };
-
-const NC_FILL_F32: f64 = 9.969_209_97e36;
-
-#[allow(clippy::too_many_arguments)]
-fn build_synthetic_fci_chunk(
-    path: &Path,
-    width: usize,
-    full_height: usize,
-    start_row_1: usize,
-    end_row_1: usize,
-    step_rad: f64,
-    time_sec: f64,
-    esd_km: f64,
-    vis06_dn: &[u16],
-    ir38_dn: &[u16],
-    ir105_dn: &[u16],
-) {
-    let chunk_h = end_row_1 - start_row_1 + 1;
-    assert_eq!(vis06_dn.len(), chunk_h * width);
-    assert_eq!(ir38_dn.len(), chunk_h * width);
-    assert_eq!(ir105_dn.len(), chunk_h * width);
-
-    let x_raw: Vec<i16> = (1..=width).map(|i| i as i16).collect();
-    let y_raw: Vec<i16> = (start_row_1..=end_row_1).map(|i| i as i16).collect();
-    // FCI convention: x_scale < 0 (positive-West azimuth), y_scale > 0 (South-to-North).
-    let half_w = 0.5 * ((width + 1) as f64) * step_rad;
-    let half_h = 0.5 * ((full_height + 1) as f64) * step_rad;
-
-    let mut fb = Hdf5Builder::new()
-        .attribute(AttributeBuilder::fixed_string("platform", "MTI1"))
-        .attribute(AttributeBuilder::fixed_string(
-            "product_id",
-            "FCI-1C-RRAD-FDHSI-FD",
-        ))
-        .attribute(AttributeBuilder::fixed_string(
-            "time_coverage_start",
-            "20251215090400",
-        ))
-        .attribute(AttributeBuilder::fixed_string(
-            "time_coverage_end",
-            "20251215090400",
-        ))
-        .dataset(DatasetBuilder::typed_data("time", vec![1], &[time_sec]).unwrap())
-        .dataset(
-            DatasetBuilder::typed_data("state/celestial/earth_sun_distance", vec![1], &[esd_km])
-                .unwrap()
-                .attribute(AttributeBuilder::fixed_string("units", "km")),
-        )
-        .dataset(
-            DatasetBuilder::typed_data("data/mtg_geos_projection", vec![1], &[0_i32])
-                .unwrap()
-                .attribute(
-                    AttributeBuilder::scalar("longitude_of_projection_origin", 0.0_f64).unwrap(),
-                )
-                .attribute(
-                    AttributeBuilder::scalar("perspective_point_height", 35_786_400.0_f64)
-                        .unwrap(),
-                )
-                .attribute(AttributeBuilder::scalar("semi_major_axis", 6_378_137.0_f64).unwrap())
-                .attribute(
-                    AttributeBuilder::scalar("semi_minor_axis", 6_356_752.31424518_f64).unwrap(),
-                )
-                .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", "y")),
-        );
-
-    let add_channel = |mut fb: Hdf5Builder,
-                       name: &str,
-                       dn: &[u16],
-                       scale: f64,
-                       offset: f64,
-                       warm_scale: f64,
-                       warm_offset: f64,
-                       valid_max: i64,
-                       cold_max: i64,
-                       irrad: f64,
-                       vc: f64,
-                       a: f64,
-                       b: f64,
-                       c1: f64,
-                       c2: f64,
-                       uconv: f64| {
-        let p = format!("data/{name}/measured");
-        fb = fb
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/start_position_row"),
-                    vec![1],
-                    &[start_row_1 as u16],
-                )
-                .unwrap(),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/end_position_row"),
-                    vec![1],
-                    &[end_row_1 as u16],
-                )
-                .unwrap(),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(format!("{p}/x"), vec![width as u64], &x_raw)
-                    .unwrap()
-                    .attribute(AttributeBuilder::scalar("scale_factor", -step_rad).unwrap())
-                    .attribute(AttributeBuilder::scalar("add_offset", half_w).unwrap())
-                    .attribute(
-                        AttributeBuilder::vector("valid_range", &[1_i64, width as i64]).unwrap(),
-                    ),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(format!("{p}/y"), vec![chunk_h as u64], &y_raw)
-                    .unwrap()
-                    .attribute(AttributeBuilder::scalar("scale_factor", step_rad).unwrap())
-                    .attribute(AttributeBuilder::scalar("add_offset", -half_h).unwrap())
-                    .attribute(
-                        AttributeBuilder::vector("valid_range", &[1_i64, full_height as i64])
-                            .unwrap(),
-                    ),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/effective_radiance"),
-                    vec![chunk_h as u64, width as u64],
-                    dn,
-                )
-                .unwrap()
-                .chunked(vec![chunk_h.min(4) as u64, width.min(8) as u64])
-                .filter(FilterDescription {
-                    id: FILTER_DEFLATE,
-                    name: None,
-                    client_data: vec![1],
-                })
-                .attribute(AttributeBuilder::scalar("scale_factor", scale).unwrap())
-                .attribute(AttributeBuilder::scalar("add_offset", offset).unwrap())
-                .attribute(AttributeBuilder::scalar("warm_scale_factor", warm_scale).unwrap())
-                .attribute(AttributeBuilder::scalar("warm_add_offset", warm_offset).unwrap())
-                .attribute(AttributeBuilder::scalar("_FillValue", 65_535_i64).unwrap())
-                .attribute(AttributeBuilder::vector("valid_range", &[0_i64, valid_max]).unwrap())
-                .attribute(
-                    AttributeBuilder::vector("valid_cold_range", &[0_i64, cold_max]).unwrap(),
-                ),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/channel_effective_solar_irradiance"),
-                    vec![1],
-                    &[irrad],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/radiance_to_bt_conversion_coefficient_wavenumber"),
-                    vec![1],
-                    &[vc],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/radiance_to_bt_conversion_coefficient_a"),
-                    vec![1],
-                    &[a],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/radiance_to_bt_conversion_coefficient_b"),
-                    vec![1],
-                    &[b],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/radiance_to_bt_conversion_constant_c1"),
-                    vec![1],
-                    &[c1],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/radiance_to_bt_conversion_constant_c2"),
-                    vec![1],
-                    &[c2],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            )
-            .dataset(
-                DatasetBuilder::typed_data(
-                    format!("{p}/radiance_unit_conversion_coefficient"),
-                    vec![1],
-                    &[uconv],
-                )
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("_FillValue", NC_FILL_F32).unwrap()),
-            );
-        fb
-    };
-
-    fb = add_channel(
-        fb,
-        "vis_06",
-        vis06_dn,
-        0.007,
-        -1.4,
-        0.0,
-        0.0,
-        4095,
-        4095,
-        65.7,
-        NC_FILL_F32,
-        NC_FILL_F32,
-        NC_FILL_F32,
-        NC_FILL_F32,
-        NC_FILL_F32,
-        24.666,
-    );
-    fb = add_channel(
-        fb,
-        "ir_38",
-        ir38_dn,
-        0.0012,
-        -0.25,
-        0.024,
-        -94.0,
-        8191,
-        4095,
-        15.37,
-        2644.33,
-        0.9967,
-        2.2584,
-        1.191_042_97e-5,
-        1.438_774_94,
-        0.6972,
-    );
-    fb = add_channel(
-        fb,
-        "ir_105",
-        ir105_dn,
-        0.0528,
-        -10.77,
-        1.0,
-        0.0,
-        4095,
-        4095,
-        NC_FILL_F32,
-        949.97,
-        0.9990,
-        0.3644,
-        1.191_042_97e-5,
-        1.438_774_94,
-        0.08997,
-    );
-
-    let bytes = fb
-        .into_plan()
-        .expect("plan synthetic FCI HDF5 file")
-        .encode(WriteOptions::default())
-        .expect("encode synthetic FCI HDF5 file");
-    std::fs::write(path, bytes).expect("write synthetic FCI HDF5 file");
-}
+use fci_fixture::{write_synth_fci_3band_chunk, write_vis06_chunk, FciChunkSpec};
 
 #[test]
 fn test_synthetic_fci_calibration_flip_dual_gain_and_recipes() {
@@ -335,8 +66,8 @@ fn test_synthetic_fci_calibration_flip_dual_gain_and_recipes() {
     let (v1, i38_1, i105_1) = make_chunk(1, 5, false);
     let (v2, i38_2, i105_2) = make_chunk(7, 6, true);
 
-    build_synthetic_fci_chunk(&chunk1_path, w, full_h, 1, 5, step_rad, time_sec, esd_km, &v1, &i38_1, &i105_1);
-    build_synthetic_fci_chunk(&chunk2_path, w, full_h, 7, 12, step_rad, time_sec, esd_km, &v2, &i38_2, &i105_2);
+    write_synth_fci_3band_chunk(&chunk1_path, w, full_h, 1, 5, step_rad, time_sec, esd_km, &v1, &i38_1, &i105_1);
+    write_synth_fci_3band_chunk(&chunk2_path, w, full_h, 7, 12, step_rad, time_sec, esd_km, &v2, &i38_2, &i105_2);
 
     let ds = Arc::new(FciDataset::from_dir(dir.path()).expect("open synthetic FCI dir"));
     assert_eq!(ds.sensor(), SensorKind::Fci);
@@ -573,471 +304,50 @@ fn test_real_meteosat12_fci_dataset_if_present() {
 }
 
 #[test]
-fn test_shared_block_cache_single_flight_deduplication() {
-    let cache = Arc::new(SharedBlockCache::new(1024 * 1024));
-    let key = BlockCacheKey {
-        band_slot: 3,
-        part_idx: 7,
-        block_idx: 1,
-    };
-    let n_threads = 8usize;
-    let barrier = Arc::new(Barrier::new(n_threads));
-    let load_count = Arc::new(AtomicUsize::new(0));
-    let expected: Arc<[u16]> = Arc::from(vec![42u16; 256]);
-
-    let handles: Vec<_> = (0..n_threads)
-        .map(|_| {
-            let cache = Arc::clone(&cache);
-            let barrier = Arc::clone(&barrier);
-            let load_count = Arc::clone(&load_count);
-            let expected = Arc::clone(&expected);
-            std::thread::spawn(move || {
-                barrier.wait();
-                let (data, _hit) = cache
-                    .get_or_load(key, || {
-                        load_count.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        Ok(Arc::clone(&expected))
-                    })
-                    .expect("get_or_load succeeded");
-                data
-            })
-        })
-        .collect();
-
-    for h in handles {
-        let data = h.join().expect("worker thread completed");
-        assert_eq!(&*data, &*expected);
-    }
-    assert_eq!(
-        load_count.load(Ordering::SeqCst),
-        1,
-        "expected concurrent misses on same key to invoke loader exactly once"
-    );
-}
-
-#[derive(Clone, Copy)]
-struct Vis06ChunkSpec {
-    y_scale_sign: f64,
-    scale_factor: f64,
-    add_offset: f64,
-    warm_scale: f64,
-    fill_value: i64,
-    valid_max: i64,
-    signed_i16: bool,
-}
-
-impl Default for Vis06ChunkSpec {
-    fn default() -> Self {
-        Self {
-            y_scale_sign: 1.0,
-            scale_factor: 0.007,
-            add_offset: -1.4,
-            warm_scale: 0.0,
-            fill_value: 65_535,
-            valid_max: 4095,
-            signed_i16: false,
-        }
-    }
-}
-
-fn write_single_channel_fci_chunk(
-    path: &Path,
-    width: usize,
-    full_height: usize,
-    start_row_1: usize,
-    end_row_1: usize,
-    spec: Vis06ChunkSpec,
-) {
-    let chunk_h = end_row_1 - start_row_1 + 1;
-    let step_rad = 2.794_357_632_339_99e-5;
-    let x_raw: Vec<i16> = (1..=width).map(|i| i as i16).collect();
-    let y_raw: Vec<i16> = (start_row_1..=end_row_1).map(|i| i as i16).collect();
-    let half_w = 0.5 * ((width + 1) as f64) * step_rad;
-    let half_h = 0.5 * ((full_height + 1) as f64) * step_rad;
-    let y_scale = spec.y_scale_sign * step_rad;
-    let y_off = if y_scale > 0.0 {
-        -half_h
-    } else {
-        half_h
-    };
-    let p = "data/vis_06/measured";
-
-    let rad_ds = if spec.signed_i16 {
-        let dn = vec![100_i16; chunk_h * width];
-        DatasetBuilder::typed_data(
-            format!("{p}/effective_radiance"),
-            vec![chunk_h as u64, width as u64],
-            &dn,
-        )
-        .unwrap()
-    } else {
-        let dn = vec![100_u16; chunk_h * width];
-        DatasetBuilder::typed_data(
-            format!("{p}/effective_radiance"),
-            vec![chunk_h as u64, width as u64],
-            &dn,
-        )
-        .unwrap()
-    }
-    .attribute(AttributeBuilder::scalar("scale_factor", spec.scale_factor).unwrap())
-    .attribute(AttributeBuilder::scalar("add_offset", spec.add_offset).unwrap())
-    .attribute(AttributeBuilder::scalar("warm_scale_factor", spec.warm_scale).unwrap())
-    .attribute(AttributeBuilder::scalar("warm_add_offset", 0.0_f64).unwrap())
-    .attribute(AttributeBuilder::scalar("_FillValue", spec.fill_value).unwrap())
-    .attribute(AttributeBuilder::vector("valid_range", &[0_i64, spec.valid_max]).unwrap())
-    .attribute(AttributeBuilder::vector("valid_cold_range", &[0_i64, 4095_i64]).unwrap());
-
-    let fb = Hdf5Builder::new()
-        .attribute(AttributeBuilder::fixed_string("platform", "MTI1"))
-        .attribute(AttributeBuilder::fixed_string(
-            "product_id",
-            "FCI-1C-RRAD-FDHSI-FD",
-        ))
-        .attribute(AttributeBuilder::fixed_string(
-            "time_coverage_start",
-            "20251215090400",
-        ))
-        .attribute(AttributeBuilder::fixed_string(
-            "time_coverage_end",
-            "20251215090400",
-        ))
-        .dataset(DatasetBuilder::typed_data("time", vec![1], &[819_104_640.0_f64]).unwrap())
-        .dataset(
-            DatasetBuilder::typed_data("data/mtg_geos_projection", vec![1], &[0_i32])
-                .unwrap()
-                .attribute(
-                    AttributeBuilder::scalar("longitude_of_projection_origin", 0.0_f64).unwrap(),
-                )
-                .attribute(
-                    AttributeBuilder::scalar("perspective_point_height", 35_786_400.0_f64)
-                        .unwrap(),
-                )
-                .attribute(AttributeBuilder::scalar("semi_major_axis", 6_378_137.0_f64).unwrap())
-                .attribute(
-                    AttributeBuilder::scalar("semi_minor_axis", 6_356_752.31424518_f64).unwrap(),
-                )
-                .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", "y")),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/start_position_row"),
-                vec![1],
-                &[start_row_1 as u16],
-            )
-            .unwrap(),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/end_position_row"),
-                vec![1],
-                &[end_row_1 as u16],
-            )
-            .unwrap(),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(format!("{p}/x"), vec![width as u64], &x_raw)
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("scale_factor", -step_rad).unwrap())
-                .attribute(AttributeBuilder::scalar("add_offset", half_w).unwrap())
-                .attribute(
-                    AttributeBuilder::vector("valid_range", &[1_i64, width as i64]).unwrap(),
-                ),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(format!("{p}/y"), vec![chunk_h as u64], &y_raw)
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("scale_factor", y_scale).unwrap())
-                .attribute(AttributeBuilder::scalar("add_offset", y_off).unwrap())
-                .attribute(
-                    AttributeBuilder::vector("valid_range", &[1_i64, full_height as i64]).unwrap(),
-                ),
-        )
-        .dataset(rad_ds)
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/channel_effective_solar_irradiance"),
-                vec![1],
-                &[65.7_f64],
-            )
-            .unwrap(),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/radiance_unit_conversion_coefficient"),
-                vec![1],
-                &[24.666_f64],
-            )
-            .unwrap(),
-        );
-
-    let bytes = fb
-        .into_plan()
-        .expect("plan synthetic single-channel FCI chunk")
-        .encode(WriteOptions::default())
-        .expect("encode synthetic single-channel FCI chunk");
-    std::fs::write(path, bytes).expect("write synthetic single-channel FCI chunk");
-}
-
-#[test]
 fn test_fci_rejects_inconsistent_chunk_metadata() {
     let dir = tempfile::tempdir().unwrap();
-    let w = 16usize;
-    let full_h = 12usize;
-    let c1 = dir.path().join("chunk1.nc");
-    let base = Vis06ChunkSpec::default();
-    write_single_channel_fci_chunk(&c1, w, full_h, 1, 6, base);
-
-    // Consistent pair succeeds.
-    let c2_ok = dir.path().join("chunk2_ok.nc");
-    write_single_channel_fci_chunk(&c2_ok, w, full_h, 7, 12, base);
+    let base = FciChunkSpec { start_row_1: 1, end_row_1: 6, ..Default::default() };
+    let c1 = write_vis06_chunk(dir.path(), "chunk1.nc", &base);
+    let c2_ok = write_vis06_chunk(dir.path(), "chunk2_ok.nc", &FciChunkSpec { start_row_1: 7, end_row_1: 12, ..Default::default() });
     assert!(FciDataset::from_files(&[c1.clone(), c2_ok]).is_ok());
 
     let cases = [
-        (
-            "scale_factor",
-            Vis06ChunkSpec {
-                scale_factor: 0.008,
-                ..base
-            },
-        ),
-        (
-            "flip_y",
-            Vis06ChunkSpec {
-                y_scale_sign: -1.0,
-                ..base
-            },
-        ),
-        (
-            "fill_value",
-            Vis06ChunkSpec {
-                fill_value: 65_534,
-                ..base
-            },
-        ),
-        (
-            "valid_range",
-            Vis06ChunkSpec {
-                valid_max: 2047,
-                ..base
-            },
-        ),
-        (
-            "signed_raw",
-            Vis06ChunkSpec {
-                signed_i16: true,
-                ..base
-            },
-        ),
+        ("scale_factor", FciChunkSpec { start_row_1: 7, end_row_1: 12, scale_factor: 0.008, ..Default::default() }),
+        ("flip_y", FciChunkSpec { start_row_1: 7, end_row_1: 12, y_scale_sign: -1.0, ..Default::default() }),
+        ("fill_value", FciChunkSpec { start_row_1: 7, end_row_1: 12, fill_value: 65_534, ..Default::default() }),
+        ("valid_range", FciChunkSpec { start_row_1: 7, end_row_1: 12, valid_range: [0, 2047], ..Default::default() }),
+        ("signed_raw", FciChunkSpec { start_row_1: 7, end_row_1: 12, signed_i16: true, ..Default::default() }),
     ];
 
     for (expected_field, spec) in cases {
-        let c2 = dir.path().join(format!("chunk2_bad_{expected_field}.nc"));
-        write_single_channel_fci_chunk(&c2, w, full_h, 7, 12, spec);
+        let c2 = write_vis06_chunk(dir.path(), &format!("chunk2_bad_{expected_field}.nc"), &spec);
         let err = FciDataset::from_files(&[c1.clone(), c2])
             .expect_err(&format!("expected mismatch error for {expected_field}"));
-        match err {
-            composat::ComposatError::Hdf5 { message, .. } => assert!(
-                message.contains(expected_field),
-                "expected error mentioning '{expected_field}', got: {message}"
-            ),
-            other => panic!("expected ComposatError::Hdf5 for {expected_field}, got: {other:?}"),
-        }
-    }
-}
-
-struct CustomVis06Chunk<'a> {
-    platform: &'a str,
-    product_id: &'a str,
-    width: usize,
-    full_height: usize,
-    start_row_1: usize,
-    end_row_1: usize,
-    pos_row_override: Option<(f64, Option<f64>)>,
-    x_valid_range: [i64; 2],
-    y_valid_range: [i64; 2],
-    signed_i16: bool,
-    fill_value: i64,
-    valid_range: [i64; 2],
-    time_vals: Vec<f64>,
-    time_fill: Option<f64>,
-    esd: Option<(Vec<f64>, &'a str, Option<f64>)>,
-}
-
-fn write_custom_vis06_chunk(path: &Path, spec: &CustomVis06Chunk<'_>) {
-    let chunk_h = spec.end_row_1 - spec.start_row_1 + 1;
-    let step_rad = 2.794_357_632_339_99e-5;
-    let x_raw: Vec<i16> = (1..=spec.width).map(|i| i as i16).collect();
-    let y_raw: Vec<i16> = (spec.start_row_1..=spec.end_row_1)
-        .map(|i| i as i16)
-        .collect();
-    let half_w = 0.5 * ((spec.width + 1) as f64) * step_rad;
-    let half_h = 0.5 * ((spec.full_height + 1) as f64) * step_rad;
-    let p = "data/vis_06/measured";
-
-    let mut time_ds =
-        DatasetBuilder::typed_data("time", vec![spec.time_vals.len() as u64], &spec.time_vals)
-            .unwrap();
-    if let Some(fill) = spec.time_fill {
-        time_ds = time_ds.attribute(AttributeBuilder::scalar("_FillValue", fill).unwrap());
-    }
-
-    let rad_ds = if spec.signed_i16 {
-        let dn = vec![100_i16; chunk_h * spec.width];
-        DatasetBuilder::typed_data(
-            format!("{p}/effective_radiance"),
-            vec![chunk_h as u64, spec.width as u64],
-            &dn,
-        )
-        .unwrap()
-    } else {
-        let dn = vec![100_u16; chunk_h * spec.width];
-        DatasetBuilder::typed_data(
-            format!("{p}/effective_radiance"),
-            vec![chunk_h as u64, spec.width as u64],
-            &dn,
-        )
-        .unwrap()
-    }
-    .attribute(AttributeBuilder::scalar("scale_factor", 0.007_f64).unwrap())
-    .attribute(AttributeBuilder::scalar("add_offset", 0.0_f64).unwrap())
-    .attribute(AttributeBuilder::scalar("_FillValue", spec.fill_value).unwrap())
-    .attribute(AttributeBuilder::vector("valid_range", &spec.valid_range).unwrap());
-
-    let mut end_row_ds = match spec.pos_row_override {
-        Some((val, _)) => DatasetBuilder::typed_data(
-            format!("{p}/end_position_row"),
-            vec![1],
-            &[val],
-        )
-        .unwrap(),
-        None => DatasetBuilder::typed_data(
-            format!("{p}/end_position_row"),
-            vec![1],
-            &[spec.end_row_1 as u16],
-        )
-        .unwrap(),
-    };
-    if let Some((_, Some(fill))) = spec.pos_row_override {
-        end_row_ds = end_row_ds.attribute(AttributeBuilder::scalar("_FillValue", fill).unwrap());
-    }
-
-    let mut fb = Hdf5Builder::new()
-        .attribute(AttributeBuilder::fixed_string("platform", spec.platform))
-        .attribute(AttributeBuilder::fixed_string(
-            "product_id",
-            spec.product_id,
-        ))
-        .attribute(AttributeBuilder::fixed_string(
-            "time_coverage_start",
-            "20251215090400",
-        ))
-        .attribute(AttributeBuilder::fixed_string(
-            "time_coverage_end",
-            "20251215090400",
-        ))
-        .dataset(time_ds)
-        .dataset(
-            DatasetBuilder::typed_data("data/mtg_geos_projection", vec![1], &[0_i32])
-                .unwrap()
-                .attribute(
-                    AttributeBuilder::scalar("longitude_of_projection_origin", 0.0_f64).unwrap(),
-                )
-                .attribute(
-                    AttributeBuilder::scalar("perspective_point_height", 35_786_400.0_f64)
-                        .unwrap(),
-                )
-                .attribute(AttributeBuilder::scalar("semi_major_axis", 6_378_137.0_f64).unwrap())
-                .attribute(
-                    AttributeBuilder::scalar("semi_minor_axis", 6_356_752.31424518_f64).unwrap(),
-                )
-                .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", "y")),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/start_position_row"),
-                vec![1],
-                &[spec.start_row_1 as u16],
-            )
-            .unwrap(),
-        )
-        .dataset(end_row_ds)
-        .dataset(
-            DatasetBuilder::typed_data(format!("{p}/x"), vec![spec.width as u64], &x_raw)
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("scale_factor", -step_rad).unwrap())
-                .attribute(AttributeBuilder::scalar("add_offset", half_w).unwrap())
-                .attribute(AttributeBuilder::vector("valid_range", &spec.x_valid_range).unwrap()),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(format!("{p}/y"), vec![chunk_h as u64], &y_raw)
-                .unwrap()
-                .attribute(AttributeBuilder::scalar("scale_factor", step_rad).unwrap())
-                .attribute(AttributeBuilder::scalar("add_offset", -half_h).unwrap())
-                .attribute(AttributeBuilder::vector("valid_range", &spec.y_valid_range).unwrap()),
-        )
-        .dataset(rad_ds)
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/channel_effective_solar_irradiance"),
-                vec![1],
-                &[65.7_f64],
-            )
-            .unwrap(),
-        )
-        .dataset(
-            DatasetBuilder::typed_data(
-                format!("{p}/radiance_unit_conversion_coefficient"),
-                vec![1],
-                &[24.666_f64],
-            )
-            .unwrap(),
+        assert!(
+            matches!(err, composat::ComposatError::Hdf5 { ref message, .. } if message.contains(expected_field)),
+            "expected Hdf5 error mentioning '{expected_field}', got: {err:?}"
         );
-
-    if let Some((ref vals, units, fill_opt)) = spec.esd {
-        let mut esd_ds = DatasetBuilder::typed_data(
-            "state/celestial/earth_sun_distance",
-            vec![vals.len() as u64],
-            vals,
-        )
-        .unwrap()
-        .attribute(AttributeBuilder::fixed_string("units", units));
-        if let Some(fill) = fill_opt {
-            esd_ds = esd_ds.attribute(AttributeBuilder::scalar("_FillValue", fill).unwrap());
-        }
-        fb = fb.dataset(esd_ds);
     }
-
-    let bytes = fb
-        .into_plan()
-        .expect("plan custom FCI chunk")
-        .encode(WriteOptions::default())
-        .expect("encode custom FCI chunk");
-    std::fs::write(path, bytes).expect("write custom FCI chunk");
 }
 
 #[test]
 fn test_fci_signed_fill_value_incomplete_coverage() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("signed_partial.nc");
-    let spec = CustomVis06Chunk {
-        platform: "MTI1",
-        product_id: "FCI-1C-RRAD-FDHSI-FD",
-        width: 8,
-        full_height: 10,
-        start_row_1: 1,
-        end_row_1: 5,
-        pos_row_override: None,
-        x_valid_range: [1, 8],
-        y_valid_range: [1, 10],
-        signed_i16: true,
-        fill_value: -32_768,
-        valid_range: [-10, 4095],
-        time_vals: vec![819_104_640.0],
-        time_fill: None,
-        esd: None,
-    };
-    write_custom_vis06_chunk(&path, &spec);
+    let path = write_vis06_chunk(
+        dir.path(),
+        "signed_partial.nc",
+        &FciChunkSpec {
+            width: 8,
+            full_height: 10,
+            start_row_1: 1,
+            end_row_1: 5,
+            signed_i16: true,
+            fill_value: -32_768,
+            valid_range: [-10, 4095],
+            add_offset: 0.0,
+            ..Default::default()
+        },
+    );
 
     let ds = Arc::new(FciDataset::from_files(&[path]).unwrap());
     let key = BandKey::new("vis_06");
@@ -1047,289 +357,108 @@ fn test_fci_signed_fill_value_incomplete_coverage() {
 
     let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
     let src = store.open_band(&key).unwrap();
-    let lut = src
-        .build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)
-        .unwrap();
+    let lut = src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical).unwrap();
 
-    // flip_y = true: native rows 1..=5 map to the bottom half (north-up rows 5..10).
-    // Top row (y=0) is uncovered and must be filled with -32768 -> NaN (not -1 -> valid).
+    // flip_y = true: native rows 1..=5 map to bottom half (north-up rows 5..10).
     let mut raw = vec![0_u16; 8 * 10];
     src.read_rect_raw(0, 0, 8, 10, &mut raw).unwrap();
     assert_eq!(raw[0], (-32_768_i16) as u16);
     assert!(lut.calibrate_pixel(raw[0]).is_nan());
-    // Covered pixel should calibrate cleanly.
     assert!(lut.calibrate_pixel(raw[9 * 8]).is_finite());
-    // Also confirm dn = -1 is genuinely valid under valid_range [-10, 4095], proving why the bug mattered.
     assert!(lut.calibrate_pixel((-1_i16) as u16).is_finite());
 }
 
 #[test]
 fn test_fci_mixed_esd_units_and_fill_values() {
     let dir = tempfile::tempdir().unwrap();
-    let c1 = dir.path().join("esd_km.nc");
-    let c2 = dir.path().join("esd_au.nc");
-    let au_km = 149_597_870.7_f64;
-    let d1_au = 0.985_f64;
-    let d2_au = 1.015_f64;
-    let valid_t1 = 819_104_600.0_f64;
-    let valid_t2 = 819_104_800.0_f64;
+    let (au_km, d1_au, d2_au) = (149_597_870.7_f64, 0.985_f64, 1.015_f64);
+    let (valid_t1, valid_t2) = (819_104_600.0_f64, 819_104_800.0_f64);
 
-    write_custom_vis06_chunk(
-        &c1,
-        &CustomVis06Chunk {
-            platform: "MTI1",
-            product_id: "FCI-1C-RRAD-FDHSI-FD",
+    let c1 = write_vis06_chunk(
+        dir.path(),
+        "esd_km.nc",
+        &FciChunkSpec {
             width: 8,
             full_height: 10,
             start_row_1: 1,
             end_row_1: 5,
-            pos_row_override: None,
-            x_valid_range: [1, 8],
-            y_valid_range: [1, 10],
-            signed_i16: false,
-            fill_value: 65_535,
-            valid_range: [0, 4095],
+            add_offset: 0.0,
             time_vals: vec![valid_t1, 999_999.0],
             time_fill: Some(999_999.0),
             esd: Some((vec![d1_au * au_km, 999_999.0], "km", Some(999_999.0))),
+            ..Default::default()
         },
     );
-    write_custom_vis06_chunk(
-        &c2,
-        &CustomVis06Chunk {
-            platform: "MTI1",
-            product_id: "FCI-1C-RRAD-FDHSI-FD",
+    let c2 = write_vis06_chunk(
+        dir.path(),
+        "esd_au.nc",
+        &FciChunkSpec {
             width: 8,
             full_height: 10,
             start_row_1: 6,
             end_row_1: 10,
-            pos_row_override: None,
-            x_valid_range: [1, 8],
-            y_valid_range: [1, 10],
-            signed_i16: false,
-            fill_value: 65_535,
-            valid_range: [0, 4095],
+            add_offset: 0.0,
             time_vals: vec![valid_t2],
             time_fill: Some(999_999.0),
             esd: Some((vec![d2_au], "AU", Some(999_999.0))),
+            ..Default::default()
         },
     );
 
     let ds = FciDataset::from_files(&[c1, c2]).unwrap();
     let entry = ds.bands().get(&BandKey::new("vis_06")).unwrap();
     let expected_au = 0.5 * (d1_au + d2_au);
-    assert!(
-        (entry.calib.earth_sun_distance_au - expected_au).abs() < 1e-6,
-        "expected {expected_au}, got {}",
-        entry.calib.earth_sun_distance_au
-    );
+    assert!((entry.calib.earth_sun_distance_au - expected_au).abs() < 1e-6);
     let expected_mjd = 51_544.0 + 0.5 * (valid_t1 + valid_t2) / 86_400.0;
-    assert!(
-        (ds.obs_time_midpoint_mjd() - expected_mjd).abs() < 1e-9,
-        "expected mjd {expected_mjd}, got {}",
-        ds.obs_time_midpoint_mjd()
-    );
+    assert!((ds.obs_time_midpoint_mjd() - expected_mjd).abs() < 1e-9);
 }
 
 #[test]
 fn test_fci_rejects_invalid_valid_range_and_row_bounds() {
     let dir = tempfile::tempdir().unwrap();
-    let base = || CustomVis06Chunk {
-        platform: "MTI1",
-        product_id: "FCI-1C-RRAD-FDHSI-FD",
-        width: 8,
-        full_height: 10,
-        start_row_1: 1,
-        end_row_1: 5,
-        pos_row_override: None,
-        x_valid_range: [1, 8],
-        y_valid_range: [1, 10],
-        signed_i16: false,
-        fill_value: 65_535,
-        valid_range: [0, 4095],
-        time_vals: vec![819_104_640.0],
-        time_fill: None,
-        esd: None,
-    };
-
+    let base = || FciChunkSpec { width: 8, full_height: 10, start_row_1: 1, end_row_1: 5, add_offset: 0.0, ..Default::default() };
     let cases = [
-        ("x_neg_hi", {
-            let mut s = base();
-            s.x_valid_range = [-5, -1];
-            s
-        }),
-        ("x_zero_hi", {
-            let mut s = base();
-            s.x_valid_range = [0, 0];
-            s
-        }),
-        ("y_neg_hi", {
-            let mut s = base();
-            s.y_valid_range = [1, -4];
-            s
-        }),
-        ("y_zero_hi", {
-            let mut s = base();
-            s.y_valid_range = [0, 0];
-            s
-        }),
-        ("row_exceeds_max", {
-            let mut s = base();
-            s.pos_row_override = Some((2_000_000.0, None));
-            s
-        }),
-        ("row_matches_fill", {
-            let mut s = base();
-            s.pos_row_override = Some((5.0, Some(5.0)));
-            s
-        }),
-        ("end_row_exceeds_y_height", {
-            let mut s = base();
-            s.y_valid_range = [1, 4];
-            s
-        }),
+        ("x_neg_hi", FciChunkSpec { x_valid_range: Some([-5, -1]), ..base() }),
+        ("x_zero_hi", FciChunkSpec { x_valid_range: Some([0, 0]), ..base() }),
+        ("y_neg_hi", FciChunkSpec { y_valid_range: Some([1, -4]), ..base() }),
+        ("y_zero_hi", FciChunkSpec { y_valid_range: Some([0, 0]), ..base() }),
+        ("row_exceeds_max", FciChunkSpec { pos_row_override: Some((2_000_000.0, None)), ..base() }),
+        ("row_matches_fill", FciChunkSpec { pos_row_override: Some((5.0, Some(5.0))), ..base() }),
+        ("end_row_exceeds_y_height", FciChunkSpec { y_valid_range: Some([1, 4]), ..base() }),
     ];
 
     for (label, spec) in cases {
-        let p = dir.path().join(format!("{label}.nc"));
-        write_custom_vis06_chunk(&p, &spec);
+        let p = write_vis06_chunk(dir.path(), &format!("{label}.nc"), &spec);
         let err = FciDataset::from_files(&[p]).expect_err(&format!("expected error for {label}"));
-        assert!(
-            matches!(err, composat::ComposatError::Hdf5 { .. }),
-            "expected ComposatError::Hdf5 for {label}, got {err:?}"
-        );
-    }
-}
-
-#[test]
-fn test_fci_dual_gain_missing_warm_coeffs_returns_nan() {
-    use composat::reader::fci::FciCalibParams;
-
-    let cases = [
-        ("none_scale", None, Some(-94.0)),
-        ("zero_scale", Some(0.0), Some(-94.0)),
-        ("nan_scale", Some(f64::NAN), Some(-94.0)),
-        ("none_offset", Some(0.024), None),
-    ];
-
-    for (label, warm_scale_factor, warm_add_offset) in cases {
-        let params = FciCalibParams {
-            band: BandKey::new("ir_38"),
-            is_vnir: false,
-            central_wavelength_um: 3.8,
-            scale_factor: 0.0012,
-            add_offset: -0.25,
-            warm_scale_factor,
-            warm_add_offset,
-            fill_value: Some(65_535),
-            valid_range: Some((0, 8191)),
-            valid_cold_range: Some((0, 4095)),
-            signed_raw: false,
-            radiance_unit_conversion: Some(0.6972),
-            solar_irradiance: Some(15.37),
-            earth_sun_distance_au: 1.0,
-            vc: Some(2644.33),
-            a: Some(0.9967),
-            b: Some(2.2584),
-            c1: Some(1.191_042_97e-5),
-            c2: Some(1.438_774_94),
-        };
-        let lut = params
-            .build_lut(CalibMode::Nominal, CalibrationTarget::Physical)
-            .unwrap();
-        assert!(
-            lut.calibrate_pixel(2000).is_finite(),
-            "{label}: cold-range pixel should calibrate"
-        );
-        assert!(
-            lut.calibrate_pixel(4095).is_finite(),
-            "{label}: cmax boundary pixel should calibrate with cold gain"
-        );
-        assert!(
-            lut.calibrate_pixel(4096).is_nan(),
-            "{label}: warm-range pixel without valid warm coefficients must be NaN"
-        );
-        assert!(
-            lut.calibrate_pixel(6000).is_nan(),
-            "{label}: warm-range pixel without valid warm coefficients must be NaN"
-        );
+        assert!(matches!(err, composat::ComposatError::Hdf5 { .. }), "expected Hdf5 for {label}, got {err:?}");
     }
 }
 
 #[test]
 fn test_fci_platform_and_product_id_consistency() {
     let dir = tempfile::tempdir().unwrap();
-    let fdhsi = dir.path().join("fdhsi_1.nc");
-    let diff_platform = dir.path().join("mti2.nc");
-    let diff_product = dir.path().join("q4.nc");
-    let hrfi_same_bucket = dir.path().join("hrfi_same_dims.nc");
-    let hrfi_larger = dir.path().join("hrfi_large.nc");
-
-    let base_chunk = |platform, product_id, width, full_height, start_row_1, end_row_1| {
-        CustomVis06Chunk {
-            platform,
-            product_id,
-            width,
-            full_height,
-            start_row_1,
-            end_row_1,
-            pos_row_override: None,
-            x_valid_range: [1, width as i64],
-            y_valid_range: [1, full_height as i64],
-            signed_i16: false,
-            fill_value: 65_535,
-            valid_range: [0, 4095],
-            time_vals: vec![819_104_640.0],
-            time_fill: None,
-            esd: None,
-        }
+    let mk = |name, platform, product_id, width, full_height, start_row_1, end_row_1| {
+        write_vis06_chunk(
+            dir.path(),
+            name,
+            &FciChunkSpec { platform, product_id, width, full_height, start_row_1, end_row_1, add_offset: 0.0, ..Default::default() },
+        )
     };
+    let fdhsi = mk("fdhsi_1.nc", "MTI1", "FCI-1C-RRAD-FDHSI-FD", 16, 12, 1, 6);
+    let hrfi_larger = mk("hrfi_large.nc", "MTI1", "FCI-1C-RRAD-HRFI-FD", 32, 24, 1, 24);
 
-    write_custom_vis06_chunk(
-        &fdhsi,
-        &base_chunk("MTI1", "FCI-1C-RRAD-FDHSI-FD", 16, 12, 1, 6),
-    );
-    write_custom_vis06_chunk(
-        &diff_platform,
-        &base_chunk("MTI2", "FCI-1C-RRAD-FDHSI-FD", 16, 12, 7, 12),
-    );
-    write_custom_vis06_chunk(
-        &diff_product,
-        &base_chunk("MTI1", "FCI-1C-RRAD-FDHSI-Q4", 16, 12, 7, 12),
-    );
-    write_custom_vis06_chunk(
-        &hrfi_same_bucket,
-        &base_chunk("MTI1", "FCI-1C-RRAD-HRFI-FD", 16, 12, 7, 12),
-    );
-    write_custom_vis06_chunk(
-        &hrfi_larger,
-        &base_chunk("MTI1", "FCI-1C-RRAD-HRFI-FD", 32, 24, 1, 24),
-    );
-
-    let err_plat = FciDataset::from_files(&[fdhsi.clone(), diff_platform]).unwrap_err();
-    assert!(
-        err_plat.to_string().contains("platform"),
-        "expected platform mismatch, got: {err_plat}"
-    );
-
-    let err_prod = FciDataset::from_files(&[fdhsi.clone(), diff_product]).unwrap_err();
-    assert!(
-        err_prod.to_string().contains("product_id"),
-        "expected product_id mismatch, got: {err_prod}"
-    );
-
-    let err_bucket = FciDataset::from_files(&[fdhsi.clone(), hrfi_same_bucket]).unwrap_err();
-    assert!(
-        err_bucket.to_string().contains("product_id"),
-        "expected per-bucket product_id mismatch, got: {err_bucket}"
-    );
+    for (file, plat, prod, expected) in [
+        ("mti2.nc", "MTI2", "FCI-1C-RRAD-FDHSI-FD", "platform"),
+        ("q4.nc", "MTI1", "FCI-1C-RRAD-FDHSI-Q4", "product_id"),
+        ("hrfi_same_dims.nc", "MTI1", "FCI-1C-RRAD-HRFI-FD", "product_id"),
+    ] {
+        let bad = mk(file, plat, prod, 16, 12, 7, 12);
+        let err = FciDataset::from_files(&[fdhsi.clone(), bad]).unwrap_err();
+        assert!(err.to_string().contains(expected), "expected {expected} mismatch, got: {err}");
+    }
 
     // Coexisting FDHSI (16x12) and HRFI (32x24) succeed and produce vis_06 + vis_06_fdhsi.
     let ds = FciDataset::from_files(&[fdhsi, hrfi_larger]).unwrap();
     let keys: Vec<String> = ds.available_bands().into_iter().map(|b| b.to_string()).collect();
-    assert!(keys.contains(&"vis_06".to_string()), "got keys: {keys:?}");
-    assert!(
-        keys.contains(&"vis_06_fdhsi".to_string()),
-        "got keys: {keys:?}"
-    );
+    assert!(keys.contains(&"vis_06".to_string()) && keys.contains(&"vis_06_fdhsi".to_string()), "got keys: {keys:?}");
 }

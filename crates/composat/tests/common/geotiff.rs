@@ -11,14 +11,60 @@ pub fn make_pattern_bytes(w: usize, h: usize, spp: usize) -> Vec<u8> {
         for x in 0..w {
             let off = (y * w + x) * spp;
             out[off] = ((x * 7 + y * 3) % 256) as u8;
-            out[off + 1] = ((x * 5 + y * 11) % 256) as u8;
-            out[off + 2] = ((x * 13 + y * 2) % 256) as u8;
-            if spp == 4 {
+            if spp >= 3 {
+                out[off + 1] = ((x * 5 + y * 11) % 256) as u8;
+                out[off + 2] = ((x * 13 + y * 2) % 256) as u8;
+            }
+            if spp >= 4 {
                 out[off + 3] = if (x + y) % 9 == 0 { 0 } else { 255 };
             }
         }
     }
     out
+}
+
+pub fn write_blocks<W: ImageWriter>(
+    writer: &mut W,
+    w: usize,
+    h: usize,
+    bpp: usize,
+    layout: TiffLayout,
+    data: &[u8],
+    reverse: bool,
+) {
+    let (tw, th) = match layout {
+        TiffLayout::Tiled {
+            tile_width,
+            tile_height,
+        } => (tile_width, tile_height),
+        TiffLayout::Stripped { rows_per_strip } => (w, rows_per_strip),
+    };
+    let mut blocks = Vec::new();
+    let (mut ty, mut y) = (0, 0);
+    while y < h {
+        let bh = (h - y).min(th);
+        let (mut tx, mut x) = (0, 0);
+        while x < w {
+            let bw = (w - x).min(tw);
+            blocks.push((tx, ty, x, y, bw, bh));
+            x += bw;
+            tx += 1;
+        }
+        y += bh;
+        ty += 1;
+    }
+    if reverse {
+        blocks.reverse();
+    }
+    for (tx, ty, x, y, bw, bh) in blocks {
+        let mut tile = vec![0u8; bw * bh * bpp];
+        for r in 0..bh {
+            let s0 = ((y + r) * w + x) * bpp;
+            let d0 = r * bw * bpp;
+            tile[d0..d0 + bw * bpp].copy_from_slice(&data[s0..s0 + bw * bpp]);
+        }
+        writer.write_tile(tx, ty, bw, bh, &tile).unwrap();
+    }
 }
 
 pub fn write_pattern_geotiff(
@@ -30,49 +76,7 @@ pub fn write_pattern_geotiff(
     let mut writer = GeoTiffWriter::create(path, area, options).unwrap();
     let is_big = writer.is_bigtiff();
     let bpp = options.format.bytes_per_pixel();
-    let w = area.width();
-    let h = area.height();
-
-    match options.layout {
-        TiffLayout::Tiled {
-            tile_width,
-            tile_height,
-        } => {
-            let mut ty = 0;
-            let mut y = 0;
-            while y < h {
-                let bh = (h - y).min(tile_height);
-                let mut tx = 0;
-                let mut x = 0;
-                while x < w {
-                    let bw = (w - x).min(tile_width);
-                    let mut tile = vec![0u8; bw * bh * bpp];
-                    for r in 0..bh {
-                        let s0 = ((y + r) * w + x) * bpp;
-                        let d0 = r * bw * bpp;
-                        tile[d0..d0 + bw * bpp].copy_from_slice(&data[s0..s0 + bw * bpp]);
-                    }
-                    writer.write_tile(tx, ty, bw, bh, &tile).unwrap();
-                    x += bw;
-                    tx += 1;
-                }
-                y += bh;
-                ty += 1;
-            }
-        }
-        TiffLayout::Stripped { rows_per_strip } => {
-            let mut ty = 0;
-            let mut y = 0;
-            while y < h {
-                let bh = (h - y).min(rows_per_strip);
-                let s0 = y * w * bpp;
-                let len = bh * w * bpp;
-                writer.write_tile(0, ty, w, bh, &data[s0..s0 + len]).unwrap();
-                y += bh;
-                ty += 1;
-            }
-        }
-    }
+    write_blocks(&mut writer, area.width(), area.height(), bpp, options.layout, data, false);
     writer.finish_owned().unwrap();
     is_big
 }

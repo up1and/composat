@@ -85,14 +85,32 @@ proptest! {
 
 #[test]
 fn invalid_flattening_and_custom_ellipsoid_geokeys() {
+    use composat::geo::Projection;
+    use composat::{ComposatError, CrsDescriptor};
+
     for bad in [
         "+proj=longlat +a=6378137 +rf=0.5 +no_defs",
         "+proj=longlat +a=6378137 +rf=1.0 +no_defs",
         "+proj=longlat +a=6378137 +f=1.0 +no_defs",
         "+proj=longlat +a=6378137 +f=1.5 +no_defs",
+        "+proj=eqc +a=6371000 +rf=0.5",
+        "+proj=longlat +ellps=WGS84 +rf=0.5",
+        "+proj=eqc +R=0",
+        "+proj=eqc +a=-1",
+        "+proj=eqc +a=6378137 +b=0",
     ] {
-        assert!(Proj4Projection::from_proj4(bad).is_err(), "expected error for {bad}");
+        assert!(
+            matches!(Proj4Projection::from_proj4(bad), Err(ComposatError::Projection(_))),
+            "expected Projection error for {bad}"
+        );
     }
+
+    let custom_sphere =
+        Proj4Projection::from_proj4("+proj=longlat +ellps=WGS84 +R=6371000").unwrap();
+    assert!(
+        !matches!(custom_sphere.crs_descriptor(), CrsDescriptor::GeographicWgs84),
+        "+proj=longlat +ellps=WGS84 +R=6371000 must not take GeographicWgs84 fast path"
+    );
 
     // Custom non-WGS84 GEOS ellipsoid must emit USER_DEFINED (32767) instead of GCS_WGS84 (4326).
     let custom_geos = GeosProjection::from_fixed_grid(

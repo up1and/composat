@@ -176,29 +176,41 @@ proptest! {
 
 #[test]
 fn writers_reject_duplicate_and_missing_blocks_atomically() {
+    use crate::common::util::list_composat_tmp_files;
+
     let tmp = tempfile::tempdir().unwrap();
     let area = AreaDefinition::from_lonlat_bbox("gt", "EPSG:4326", [100.0, 10.0, 110.0, 20.0], 32, 32).unwrap();
-    let opts = GeoTiffOptions {
-        layout: TiffLayout::tiled(16).unwrap(),
-        compression: Compression::Deflate,
-        format: PixelFormat::Rgba8,
-        bigtiff: BigTiffMode::Never,
-        ..GeoTiffOptions::default()
-    };
-    let tile = vec![1u8; 16 * 16 * 4];
+    let cases = [
+        ("tiled", TiffLayout::tiled(16).unwrap(), 16usize, 16usize, "missing 3/4"),
+        ("stripped", TiffLayout::stripped(16).unwrap(), 32usize, 16usize, "missing 1/2"),
+    ];
 
-    // Duplicate block rejected
-    let dup_path = tmp.path().join("dup.tif");
-    let mut w = GeoTiffWriter::create(&dup_path, &area, opts).unwrap();
-    w.write_tile(0, 0, 16, 16, &tile).unwrap();
-    assert!(w.write_tile(0, 0, 16, 16, &tile).is_err());
-    drop(w);
-    assert!(!dup_path.exists());
+    for (label, layout, bw, bh, expected_missing) in cases {
+        let opts = GeoTiffOptions {
+            layout,
+            compression: Compression::Deflate,
+            format: PixelFormat::Rgba8,
+            bigtiff: BigTiffMode::Never,
+            ..GeoTiffOptions::default()
+        };
+        let block = vec![1u8; bw * bh * 4];
 
-    // Missing block rejected and no output file left behind
-    let miss_path = tmp.path().join("miss.tif");
-    let mut w = GeoTiffWriter::create(&miss_path, &area, opts).unwrap();
-    w.write_tile(0, 0, 16, 16, &tile).unwrap();
-    assert!(w.finish_owned().is_err());
-    assert!(!miss_path.exists());
+        let dup_path = tmp.path().join(format!("dup_{label}.tif"));
+        let mut w = GeoTiffWriter::create(&dup_path, &area, opts).unwrap();
+        w.write_tile(0, 0, bw, bh, &block).unwrap();
+        let err = w.write_tile(0, 0, bw, bh, &block).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{label}: {err}");
+        drop(w);
+        assert!(!dup_path.exists());
+        assert!(list_composat_tmp_files(tmp.path()).is_empty());
+
+        let miss_path = tmp.path().join(format!("miss_{label}.tif"));
+        let mut w = GeoTiffWriter::create(&miss_path, &area, opts).unwrap();
+        w.write_tile(0, 0, bw, bh, &block).unwrap();
+        let err = w.finish_owned().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("incomplete") && msg.contains(expected_missing), "{label}: {msg}");
+        assert!(!miss_path.exists());
+        assert!(list_composat_tmp_files(tmp.path()).is_empty());
+    }
 }

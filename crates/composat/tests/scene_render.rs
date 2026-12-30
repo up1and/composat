@@ -258,60 +258,32 @@ fn test_scene_render_cog_and_reject_stripped() {
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    let w = 72u16;
-    let h = 56u16;
+    let (w, h) = (72u16, 56u16);
     let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
     pixels[0] = 65534; // Space Mask
-    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
-    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, w, h, &pixels);
-    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
-    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
+    common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
 
     // Stripped + cog must fail before creating output file.
     let bad_out = out_dir.join("bad_stripped_cog.tif");
     let err = scene
-        .render(
-            "dust",
-            &bad_out,
-            &RenderOptions {
-                layout: TiffLayout::Stripped { rows_per_strip: 16 },
-                cog: true,
-                ..Default::default()
-            },
-        )
+        .render("dust", &bad_out, &RenderOptions { layout: TiffLayout::Stripped { rows_per_strip: 16 }, cog: true, ..Default::default() })
         .expect_err("cog + stripped must fail");
-    assert!(err.to_string().contains("tiled"));
-    assert!(!bad_out.exists());
+    assert!(err.to_string().contains("tiled") && !bad_out.exists());
 
     // Tiled + cog produces valid COG with 2 overviews: (36, 28) -> (18, 14).
-    let cog_out = out_dir.join("dust_cog.tif");
-    let regular_out = out_dir.join("dust_regular.tif");
+    let (cog_out, regular_out) = (out_dir.join("dust_cog.tif"), out_dir.join("dust_regular.tif"));
     let base_opts = RenderOptions {
-        layout: TiffLayout::Tiled {
-            tile_width: 32,
-            tile_height: 32,
-        },
+        layout: TiffLayout::Tiled { tile_width: 32, tile_height: 32 },
         compression: Compression::Deflate,
         format: PixelFormat::Rgba8.into(),
         threads: 2,
         ..Default::default()
     };
-    let cog_rep = scene
-        .render(
-            "dust",
-            &cog_out,
-            &RenderOptions {
-                cog: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap();
+    let cog_rep = scene.render("dust", &cog_out, &RenderOptions { cog: true, ..base_opts.clone() }).unwrap();
     let reg_rep = scene.render("dust", &regular_out, &base_opts).unwrap();
-
-    assert_eq!(cog_rep.overview_count, 2);
-    assert_eq!(reg_rep.overview_count, 0);
+    assert_eq!((cog_rep.overview_count, reg_rep.overview_count), (2, 0));
     assert_valid_cog_structure(&cog_out, &[(72, 56), (36, 28), (18, 14)], false, true);
     assert_eq!(decode_u8_tiff(&cog_out), decode_u8_tiff(&regular_out));
 }
@@ -321,71 +293,32 @@ fn test_scene_render_pixel_format_auto() {
     use composat::{OutputFormat, PixelFormatMode};
 
     let tmp = TempDir::new().unwrap();
-    let hsd_dir = tmp.path().join("hsd");
+    let (hsd_dir, out_dir) = (tmp.path().join("hsd"), tmp.path().join("out"));
     std::fs::create_dir_all(&hsd_dir).unwrap();
-    let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
-
-    let w = 32u16;
-    let h = 32u16;
+    let (w, h) = (32u16, 32u16);
     let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
-    pixels[0] = 65534; // Space Mask
-    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
-    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, w, h, &pixels);
-    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
-    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, w, h, &pixels);
-
+    pixels[0] = 65534;
+    common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
-    let default_opts = RenderOptions::default();
 
-    // Uncolored single-band -> Gray8 for GeoTIFF, PNG, and NetCDF.
-    let tif_r = scene.render("B13", out_dir.join("b13.tif"), &default_opts).unwrap();
-    assert_eq!(tif_r.pixel_format, PixelFormat::Gray8 { nodata: 0 });
-    assert_eq!(decode_u8_tiff(&tif_r.output_path).len(), (w as usize) * (h as usize));
-
-    let nodata_r = scene
-        .render(
-            "B13",
-            out_dir.join("b13_nd7.tif"),
-            &RenderOptions {
-                format: PixelFormatMode::Auto { nodata: 7 },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(nodata_r.pixel_format, PixelFormat::Gray8 { nodata: 7 });
-    assert_eq!(decode_u8_tiff(&nodata_r.output_path)[0], 7);
-
-    let png_r = scene.render("B13", out_dir.join("b13.png"), &default_opts).unwrap();
-    assert_eq!(png_r.output_format, OutputFormat::Png);
-    assert_eq!(png_r.pixel_format, PixelFormat::Gray8 { nodata: 0 });
-
-    let nc_r = scene.render("B13", out_dir.join("b13.nc"), &default_opts).unwrap();
-    assert_eq!(nc_r.output_format, OutputFormat::NetCdf);
-    assert_eq!(nc_r.pixel_format, PixelFormat::Gray8 { nodata: 0 });
-
-    // Single-band with colormap enhancement -> Rgba8.
-    let col_r = scene
-        .render(
-            "B13",
-            out_dir.join("b13_color.tif"),
-            &RenderOptions {
-                enhancement: Some("ir_clouds_spectral".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(col_r.pixel_format, PixelFormat::Rgba8);
-    assert_eq!(decode_u8_tiff(&col_r.output_path).len(), (w as usize) * (h as usize) * 4);
-
-    // Single-band to WebP falls back from Gray8 to Rgba8.
-    let webp_r = scene.render("B13", out_dir.join("b13.webp"), &default_opts).unwrap();
-    assert_eq!(webp_r.output_format, OutputFormat::Webp);
-    assert_eq!(webp_r.pixel_format, PixelFormat::Rgba8);
-
-    // Multi-band RGB composite -> Rgba8.
-    let dust_r = scene.render("dust", out_dir.join("dust.tif"), &default_opts).unwrap();
-    assert_eq!(dust_r.pixel_format, PixelFormat::Rgba8);
+    for (comp, name, opts, exp_ofmt, exp_pfmt) in [
+        ("B13", "b13.tif", RenderOptions::default(), OutputFormat::GeoTiff, PixelFormat::Gray8 { nodata: 0 }),
+        ("B13", "b13_nd7.tif", RenderOptions { format: PixelFormatMode::Auto { nodata: 7 }, ..Default::default() }, OutputFormat::GeoTiff, PixelFormat::Gray8 { nodata: 7 }),
+        ("B13", "b13.png", RenderOptions::default(), OutputFormat::Png, PixelFormat::Gray8 { nodata: 0 }),
+        ("B13", "b13.nc", RenderOptions::default(), OutputFormat::NetCdf, PixelFormat::Gray8 { nodata: 0 }),
+        ("B13", "b13_color.tif", RenderOptions { enhancement: Some("ir_clouds_spectral".to_string()), ..Default::default() }, OutputFormat::GeoTiff, PixelFormat::Rgba8),
+        ("B13", "b13.webp", RenderOptions::default(), OutputFormat::Webp, PixelFormat::Rgba8),
+        ("dust", "dust.tif", RenderOptions::default(), OutputFormat::GeoTiff, PixelFormat::Rgba8),
+    ] {
+        let rep = scene.render(comp, out_dir.join(name), &opts).unwrap();
+        assert_eq!((rep.output_format, rep.pixel_format), (exp_ofmt, exp_pfmt), "{name}");
+        if exp_ofmt == OutputFormat::GeoTiff {
+            let px = decode_u8_tiff(&rep.output_path);
+            assert_eq!(px.len(), (w as usize) * (h as usize) * exp_pfmt.bytes_per_pixel(), "{name}");
+            if name == "b13_nd7.tif" { assert_eq!(px[0], 7); }
+        }
+    }
 }
 
 #[test]
@@ -395,38 +328,30 @@ fn test_scene_native_resolution() {
     let tmp = TempDir::new().unwrap();
     let hsd_dir = tmp.path().join("hsd");
     std::fs::create_dir_all(&hsd_dir).unwrap();
-
-    let pixels_2k = vec![1000u16; 16 * 16];
-    let pixels_500 = vec![20u16; 16 * 16];
-    write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, 16, 16, &pixels_2k);
-    write_synth_ir_bz2(&hsd_dir, "B11.DAT.bz2", 11, 8.593, 16, 16, &pixels_2k);
-    write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, 16, 16, &pixels_2k);
-    write_synth_ir_bz2(&hsd_dir, "B15.DAT.bz2", 15, 12.381, 16, 16, &pixels_2k);
+    common::hsd::write_synth_ir4_dir(&hsd_dir, 16, 16, &vec![1000u16; 16 * 16]);
 
     let ir_only = Scene::from_hsd_dir(&hsd_dir).unwrap();
     assert_eq!(ir_only.native_resolution("B13").unwrap(), 2000);
     assert_eq!(ir_only.native_resolution("ir_105").unwrap(), 2000);
     assert_eq!(ir_only.native_resolution("dust").unwrap(), 2000);
     assert!(ir_only.native_resolution("no_such_comp").is_err());
-    // Missing required bands must fail instead of falling back to 2000.
     assert!(ir_only.native_resolution("true_color").is_err());
 
-    // Add VNIR bands (including 500 m B03) and a custom explicit override recipe.
-    write_synth_vnir_bz2(&hsd_dir, "B01.DAT.bz2", 1, 0.4706, 16, 16, 40_932_550, 8.5, &pixels_500);
-    write_synth_vnir_bz2(&hsd_dir, "B02.DAT.bz2", 2, 0.5100, 16, 16, 40_932_550, 8.5, &pixels_500);
-    write_synth_vnir_bz2(&hsd_dir, "B03.DAT.bz2", 3, 0.6391, 16, 16, 81_865_100, 8.5, &pixels_500);
-    write_synth_vnir_bz2(&hsd_dir, "B04.DAT.bz2", 4, 0.8639, 16, 16, 40_932_550, 8.5, &pixels_500);
+    let pixels_500 = vec![20u16; 16 * 16];
+    for (name, num, wl, fac) in [
+        ("B01.DAT.bz2", 1u16, 0.4706, 40_932_550u32),
+        ("B02.DAT.bz2", 2, 0.5100, 40_932_550),
+        ("B03.DAT.bz2", 3, 0.6391, 81_865_100),
+        ("B04.DAT.bz2", 4, 0.8639, 40_932_550),
+    ] {
+        write_synth_vnir_bz2(&hsd_dir, name, num, wl, 16, 16, fac, 8.5, &pixels_500);
+    }
     let custom_recipe = tmp.path().join("custom.toml");
     std::fs::write(
         &custom_recipe,
         "[composites.dust_1k]\ntype = \"rgb_diff\"\nnative_resolution_m = 1000\nred = { expr = \"B15 - B13\", min = -4.0, max = 2.0 }\ngreen = { expr = \"B13 - B11\", min = 0.0, max = 15.0 }\nblue = { expr = \"B13\", min = 260.0, max = 290.0 }\n",
     )
     .unwrap();
-    let full = Scene::from_hsd_dir(&hsd_dir)
-        .unwrap()
-        .with_recipes_from_file(&custom_recipe)
-        .unwrap();
-    assert_eq!(full.native_resolution("B03").unwrap(), 500);
-    assert_eq!(full.native_resolution("true_color").unwrap(), 500);
-    assert_eq!(full.native_resolution("dust_1k").unwrap(), 1000);
+    let full = Scene::from_hsd_dir(&hsd_dir).unwrap().with_recipes_from_file(&custom_recipe).unwrap();
+    assert_eq!((full.native_resolution("B03").unwrap(), full.native_resolution("true_color").unwrap(), full.native_resolution("dust_1k").unwrap()), (500, 500, 1000));
 }

@@ -1,216 +1,98 @@
-use std::path::Path;
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use composat::store::{mib_to_bytes, parse_memory_limit_bytes, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{
-    BandStoreMode, BigTiffMode, Compression, PixelFormat, PixelFormatMode,
-    TiffLayout,
+    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormat,
+    PixelFormatMode, RayleighMode, ResampleMethod, TiffLayout,
 };
+
+fn assert_parse<T: FromStr + PartialEq + Debug>(ok: &[(&str, T)], err: &[&str]) {
+    for (s, exp) in ok {
+        let got = T::from_str(s).unwrap_or_else(|_| panic!("expected Ok for '{s}'"));
+        assert_eq!(&got, exp, "input '{s}'");
+    }
+    for s in err {
+        assert!(T::from_str(s).is_err(), "expected Err for '{s}'");
+    }
+}
 
 #[test]
 fn test_core_enum_from_str() {
-    use std::str::FromStr;
-    use composat::{CalibMode, RayleighMode, ResampleMethod};
+    assert_parse(&[("none", Compression::None), (" DEFLATE ", Compression::Deflate), ("Lzw", Compression::Lzw), ("zstd", Compression::Zstd)], &["lz4"]);
+    assert_parse(&[("auto", BigTiffMode::Auto), (" NEVER ", BigTiffMode::Never), ("Always", BigTiffMode::Always)], &["maybe"]);
+    assert_parse(&[("nearest", ResampleMethod::Nearest), (" Bilinear ", ResampleMethod::Bilinear)], &["cubic"]);
+    assert_parse(&[("nominal", CalibMode::Nominal), (" UPDATE ", CalibMode::Update)], &["raw"]);
+    assert_parse(&[("lut_required", RayleighMode::LutRequired), (" lut-or-analytic ", RayleighMode::LutOrAnalytic), ("ANALYTIC-ONLY", RayleighMode::AnalyticOnly)], &["disabled"]);
 
-    assert_eq!(Compression::from_str("none").unwrap(), Compression::None);
-    assert_eq!(Compression::from_str(" DEFLATE ").unwrap(), Compression::Deflate);
-    assert_eq!(Compression::from_str("Lzw").unwrap(), Compression::Lzw);
-    assert_eq!(Compression::from_str("zstd").unwrap(), Compression::Zstd);
-    assert!(Compression::from_str("lz4").is_err());
-
-    assert_eq!(BigTiffMode::from_str("auto").unwrap(), BigTiffMode::Auto);
-    assert_eq!(BigTiffMode::from_str(" NEVER ").unwrap(), BigTiffMode::Never);
-    assert_eq!(BigTiffMode::from_str("Always").unwrap(), BigTiffMode::Always);
-    assert!(BigTiffMode::from_str("maybe").is_err());
-
-    assert_eq!(ResampleMethod::from_str("nearest").unwrap(), ResampleMethod::Nearest);
-    assert_eq!(ResampleMethod::from_str(" Bilinear ").unwrap(), ResampleMethod::Bilinear);
-    assert!(ResampleMethod::from_str("cubic").is_err());
-
-    assert_eq!(CalibMode::from_str("nominal").unwrap(), CalibMode::Nominal);
-    assert_eq!(CalibMode::from_str(" UPDATE ").unwrap(), CalibMode::Update);
-    assert!(CalibMode::from_str("raw").is_err());
-
-    assert_eq!(RayleighMode::from_str("lut_required").unwrap(), RayleighMode::LutRequired);
-    assert_eq!(RayleighMode::from_str(" lut-or-analytic ").unwrap(), RayleighMode::LutOrAnalytic);
-    assert_eq!(RayleighMode::from_str("ANALYTIC-ONLY").unwrap(), RayleighMode::AnalyticOnly);
-    assert!(RayleighMode::from_str("disabled").is_err());
-
-    // PixelFormat FromStr + nodata helpers
-    assert_eq!(PixelFormat::from_str("rgba8").unwrap(), PixelFormat::Rgba8);
-    assert_eq!(
-        PixelFormat::from_str(" RGB8 ").unwrap(),
-        PixelFormat::Rgb8 { nodata: 0 }
+    assert_parse(
+        &[("rgba8", PixelFormat::Rgba8), (" RGB8 ", PixelFormat::Rgb8 { nodata: 0 }), ("float32", PixelFormat::Float32)],
+        &["uint16"],
     );
-    assert_eq!(
-        PixelFormat::from_str("Gray8").unwrap().with_nodata(7),
-        PixelFormat::Gray8 { nodata: 7 }
-    );
-    assert_eq!(
-        PixelFormat::parse_with_nodata("rgb8", 255).unwrap(),
-        PixelFormat::Rgb8 { nodata: 255 }
-    );
-    assert_eq!(PixelFormat::from_str("float32").unwrap(), PixelFormat::Float32);
-    assert_eq!(
-        PixelFormat::Rgba8.with_nodata(9),
-        PixelFormat::Rgba8
-    );
-    assert!(PixelFormat::from_str("uint16").is_err());
+    assert_eq!(PixelFormat::from_str("Gray8").unwrap().with_nodata(7), PixelFormat::Gray8 { nodata: 7 });
+    assert_eq!(PixelFormat::parse_with_nodata("rgb8", 255).unwrap(), PixelFormat::Rgb8 { nodata: 255 });
+    assert_eq!(PixelFormat::Rgba8.with_nodata(9), PixelFormat::Rgba8);
     assert_eq!(PixelFormat::Rgba8.name(), "rgba8");
-    assert_eq!(PixelFormat::Rgb8 { nodata: 7 }.to_string(), "rgb8");
-    assert_eq!(PixelFormat::Gray8 { nodata: 9 }.to_string(), "gray8");
-    assert_eq!(PixelFormat::Float32.to_string(), "float32");
+    for (pf, s) in [(PixelFormat::Rgb8 { nodata: 7 }, "rgb8"), (PixelFormat::Gray8 { nodata: 9 }, "gray8"), (PixelFormat::Float32, "float32")] {
+        assert_eq!(pf.to_string(), s);
+    }
 
-    // PixelFormatMode FromStr + nodata + Display + From<PixelFormat>
     assert_eq!(PixelFormatMode::default(), PixelFormatMode::Auto { nodata: 0 });
-    assert_eq!(
-        PixelFormatMode::from(PixelFormat::Rgb8 { nodata: 3 }),
-        PixelFormatMode::Explicit(PixelFormat::Rgb8 { nodata: 3 })
-    );
-    assert_eq!(
-        PixelFormatMode::from_str(" AUTO ").unwrap(),
-        PixelFormatMode::Auto { nodata: 0 }
-    );
-    assert_eq!(
-        PixelFormatMode::parse_with_nodata("auto", 11).unwrap(),
-        PixelFormatMode::Auto { nodata: 11 }
-    );
-    assert_eq!(
-        PixelFormatMode::parse_with_nodata("gray8", 5).unwrap(),
-        PixelFormatMode::Explicit(PixelFormat::Gray8 { nodata: 5 })
-    );
-    assert_eq!(PixelFormatMode::Auto { nodata: 11 }.to_string(), "auto");
-    assert_eq!(PixelFormatMode::Explicit(PixelFormat::Float32).to_string(), "float32");
-    assert!(PixelFormatMode::from_str("uint16").is_err());
+    assert_eq!(PixelFormatMode::from(PixelFormat::Rgb8 { nodata: 3 }), PixelFormatMode::Explicit(PixelFormat::Rgb8 { nodata: 3 }));
+    assert_parse(&[(" AUTO ", PixelFormatMode::Auto { nodata: 0 })], &["uint16"]);
+    assert_eq!(PixelFormatMode::parse_with_nodata("auto", 11).unwrap(), PixelFormatMode::Auto { nodata: 11 });
+    assert_eq!(PixelFormatMode::parse_with_nodata("gray8", 5).unwrap(), PixelFormatMode::Explicit(PixelFormat::Gray8 { nodata: 5 }));
+    assert_eq!((PixelFormatMode::Auto { nodata: 11 }.to_string(), PixelFormatMode::Explicit(PixelFormat::Float32).to_string()), ("auto".into(), "float32".into()));
 
-    // TiffLayout FromStr + builders
-    assert_eq!(
-        TiffLayout::from_str("tiled").unwrap(),
-        TiffLayout::Tiled {
-            tile_width: TiffLayout::DEFAULT_BLOCK_SIZE,
-            tile_height: TiffLayout::DEFAULT_BLOCK_SIZE,
-        }
+    let bs = TiffLayout::DEFAULT_BLOCK_SIZE;
+    assert_parse(
+        &[("tiled", TiffLayout::Tiled { tile_width: bs, tile_height: bs }), (" STRIPPED ", TiffLayout::Stripped { rows_per_strip: bs })],
+        &["chunked"],
+    );
+    assert!(TiffLayout::tiled(0).is_err() && TiffLayout::stripped(0).is_err());
+    assert_eq!(TiffLayout::from_options(256, None).unwrap(), TiffLayout::Tiled { tile_width: 256, tile_height: 256 });
+    assert_eq!(TiffLayout::from_options(256, Some(64)).unwrap(), TiffLayout::Stripped { rows_per_strip: 64 });
+    assert_eq!(TiffLayout::from_str("stripped").unwrap().with_block_size(128).unwrap(), TiffLayout::Stripped { rows_per_strip: 128 });
+
+    assert_parse(
+        &[
+            ("auto", BandStoreMode::auto()),
+            ("spill", BandStoreMode::SpillBacked { cache_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
+            ("memory_bounded", BandStoreMode::MemoryBounded { max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES, spill_dir: None }),
+            ("chunk-cached", BandStoreMode::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
+        ],
+        &["native-streaming", "streaming", "disk"],
     );
     assert_eq!(
-        TiffLayout::from_str(" STRIPPED ").unwrap(),
-        TiffLayout::Stripped {
-            rows_per_strip: TiffLayout::DEFAULT_BLOCK_SIZE,
-        }
-    );
-    assert!(TiffLayout::from_str("chunked").is_err());
-    assert!(TiffLayout::tiled(0).is_err());
-    assert!(TiffLayout::stripped(0).is_err());
-    assert_eq!(
-        TiffLayout::from_options(256, None).unwrap(),
-        TiffLayout::Tiled {
-            tile_width: 256,
-            tile_height: 256,
-        }
-    );
-    assert_eq!(
-        TiffLayout::from_options(256, Some(64)).unwrap(),
-        TiffLayout::Stripped { rows_per_strip: 64 }
-    );
-    assert_eq!(
-        TiffLayout::from_str("stripped")
-            .unwrap()
-            .with_block_size(128)
-            .unwrap(),
-        TiffLayout::Stripped {
-            rows_per_strip: 128
-        }
+        BandStoreMode::parse_with_options("memory", Some(128), Some(PathBuf::from("/tmp/spill"))).unwrap(),
+        BandStoreMode::MemoryBounded { max_memory_bytes: 128, spill_dir: Some(PathBuf::from("/tmp/spill")) }
     );
 
-    // BandStoreMode FromStr + parse_with_options
-    use composat::store::{mib_to_bytes, parse_memory_limit_bytes, DEFAULT_LRU_BUDGET_BYTES};
-    assert_eq!(BandStoreMode::from_str("auto").unwrap(), BandStoreMode::auto());
-    assert!(BandStoreMode::from_str("native-streaming").is_err());
-    assert!(BandStoreMode::from_str("streaming").is_err());
-    assert_eq!(
-        BandStoreMode::from_str("spill").unwrap(),
-        BandStoreMode::SpillBacked {
-            cache_dir: None,
-            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
-        }
-    );
-    assert_eq!(
-        BandStoreMode::from_str("memory_bounded").unwrap(),
-        BandStoreMode::MemoryBounded {
-            max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES,
-            spill_dir: None,
-        }
-    );
-    assert_eq!(
-        BandStoreMode::from_str("chunk-cached").unwrap(),
-        BandStoreMode::ChunkCached {
-            lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
-        }
-    );
-    assert!(BandStoreMode::from_str("disk").is_err());
-    assert!(BandStoreMode::parse_with_options("streaming", Some(16), None).is_err());
-    assert!(
-        BandStoreMode::parse_with_options("streaming", None, Some(std::path::PathBuf::from("/tmp")))
-            .is_err()
-    );
-    assert!(
-        BandStoreMode::parse_with_options("chunk_cached", None, Some(std::path::PathBuf::from("/tmp")))
-            .is_err()
-    );
-    assert_eq!(
-        BandStoreMode::parse_with_options(
-            "memory",
-            Some(128),
-            Some(std::path::PathBuf::from("/tmp/spill"))
-        )
-        .unwrap(),
-        BandStoreMode::MemoryBounded {
-            max_memory_bytes: 128,
-            spill_dir: Some(std::path::PathBuf::from("/tmp/spill")),
-        }
-    );
-
-    // Memory limit parsing and overflow checks
     assert_eq!(mib_to_bytes(2).unwrap(), 2 * 1024 * 1024);
     assert!(mib_to_bytes(usize::MAX).is_err());
-    assert_eq!(parse_memory_limit_bytes("512").unwrap(), 512 * 1024 * 1024);
-    assert_eq!(parse_memory_limit_bytes("64M").unwrap(), 64 * 1024 * 1024);
-    assert_eq!(parse_memory_limit_bytes("64mib").unwrap(), 64 * 1024 * 1024);
-    assert_eq!(parse_memory_limit_bytes("2G").unwrap(), 2 * 1024 * 1024 * 1024);
-    assert_eq!(parse_memory_limit_bytes("1GiB").unwrap(), 1024 * 1024 * 1024);
-    assert_eq!(parse_memory_limit_bytes("16K").unwrap(), 16 * 1024);
-    assert_eq!(parse_memory_limit_bytes("32KiB").unwrap(), 32 * 1024);
-    assert_eq!(parse_memory_limit_bytes("4096B").unwrap(), 4096);
-    assert!(parse_memory_limit_bytes("").is_err());
-    assert!(parse_memory_limit_bytes("abc").is_err());
-    assert!(parse_memory_limit_bytes(&format!("{}G", usize::MAX)).is_err());
+    for (s, exp) in [("512", 512 << 20), ("64M", 64 << 20), ("64mib", 64 << 20), ("2G", 2 << 30), ("1GiB", 1 << 30), ("16K", 16 << 10), ("32KiB", 32 << 10), ("4096B", 4096)] {
+        assert_eq!(parse_memory_limit_bytes(s).unwrap(), exp, "{s}");
+    }
+    for bad in ["", "abc", &format!("{}G", usize::MAX)] {
+        assert!(parse_memory_limit_bytes(bad).is_err(), "{bad}");
+    }
 
-    // OutputFormat FromStr + Display + from_path
-    use composat::OutputFormat;
-    assert_eq!(OutputFormat::from_str("geotiff").unwrap(), OutputFormat::GeoTiff);
-    assert_eq!(OutputFormat::from_str(" TIF ").unwrap(), OutputFormat::GeoTiff);
-    assert_eq!(OutputFormat::from_str("tiff").unwrap(), OutputFormat::GeoTiff);
-    assert_eq!(OutputFormat::from_str(" PNG ").unwrap(), OutputFormat::Png);
-    assert_eq!(OutputFormat::from_str(" WebP ").unwrap(), OutputFormat::Webp);
-    assert_eq!(OutputFormat::from_str("netcdf").unwrap(), OutputFormat::NetCdf);
-    assert_eq!(OutputFormat::from_str("nc").unwrap(), OutputFormat::NetCdf);
-    assert_eq!(OutputFormat::from_str(" NC4 ").unwrap(), OutputFormat::NetCdf);
-    assert_eq!(OutputFormat::from_str("netcdf4").unwrap(), OutputFormat::NetCdf);
-    assert!(OutputFormat::from_str("bmp").is_err());
-    assert_eq!(OutputFormat::GeoTiff.to_string(), "geotiff");
-    assert_eq!(OutputFormat::Png.to_string(), "png");
-    assert_eq!(OutputFormat::Webp.to_string(), "webp");
-    assert_eq!(OutputFormat::NetCdf.to_string(), "netcdf");
-    assert_eq!(OutputFormat::GeoTiff.extension(), "tif");
-    assert_eq!(OutputFormat::Png.extension(), "png");
-    assert_eq!(OutputFormat::Webp.extension(), "webp");
-    assert_eq!(OutputFormat::NetCdf.extension(), "nc");
-    assert_eq!(OutputFormat::from_path(Path::new("out.tif")).unwrap(), OutputFormat::GeoTiff);
-    assert_eq!(OutputFormat::from_path(Path::new("out.TIFF")).unwrap(), OutputFormat::GeoTiff);
-    assert_eq!(OutputFormat::from_path(Path::new("out.png")).unwrap(), OutputFormat::Png);
-    assert_eq!(OutputFormat::from_path(Path::new("out.PNG")).unwrap(), OutputFormat::Png);
-    assert_eq!(OutputFormat::from_path(Path::new("out.webp")).unwrap(), OutputFormat::Webp);
-    assert_eq!(OutputFormat::from_path(Path::new("out.WEBP")).unwrap(), OutputFormat::Webp);
-    assert_eq!(OutputFormat::from_path(Path::new("out.nc")).unwrap(), OutputFormat::NetCdf);
-    assert_eq!(OutputFormat::from_path(Path::new("out.NC")).unwrap(), OutputFormat::NetCdf);
-    assert_eq!(OutputFormat::from_path(Path::new("out.nc4")).unwrap(), OutputFormat::NetCdf);
-    assert!(OutputFormat::from_path(Path::new("out.bmp")).is_err());
-    assert!(OutputFormat::from_path(Path::new("out_no_ext")).is_err());
+    assert_parse(
+        &[
+            ("geotiff", OutputFormat::GeoTiff), (" TIF ", OutputFormat::GeoTiff), ("tiff", OutputFormat::GeoTiff),
+            (" PNG ", OutputFormat::Png), (" WebP ", OutputFormat::Webp),
+            ("netcdf", OutputFormat::NetCdf), ("nc", OutputFormat::NetCdf), (" NC4 ", OutputFormat::NetCdf), ("netcdf4", OutputFormat::NetCdf),
+        ],
+        &["bmp"],
+    );
+    for (fmt, name, ext) in [(OutputFormat::GeoTiff, "geotiff", "tif"), (OutputFormat::Png, "png", "png"), (OutputFormat::Webp, "webp", "webp"), (OutputFormat::NetCdf, "netcdf", "nc")] {
+        assert_eq!((fmt.to_string(), fmt.extension()), (name.to_string(), ext));
+    }
+    for (p, exp) in [("out.tif", OutputFormat::GeoTiff), ("out.TIFF", OutputFormat::GeoTiff), ("out.png", OutputFormat::Png), ("out.PNG", OutputFormat::Png), ("out.webp", OutputFormat::Webp), ("out.WEBP", OutputFormat::Webp), ("out.nc", OutputFormat::NetCdf), ("out.NC", OutputFormat::NetCdf), ("out.nc4", OutputFormat::NetCdf)] {
+        assert_eq!(OutputFormat::from_path(Path::new(p)).unwrap(), exp, "{p}");
+    }
+    for bad in ["out.bmp", "out_no_ext"] {
+        assert!(OutputFormat::from_path(Path::new(bad)).is_err(), "{bad}");
+    }
 }

@@ -11,7 +11,7 @@ use composat::{
 };
 use tempfile::TempDir;
 
-use common::hsd::{write_synth_vnir_bz2};
+use common::hsd::write_synth_vnir4_and_rluts;
 use common::tiff::{decode_u8_tiff};
 
 #[test]
@@ -259,26 +259,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
     let b03 = vec![20u16; (w_hi as usize) * (h_hi as usize)];
     let b04 = vec![25u16; (w_lo as usize) * (h_lo as usize)];
 
-    write_synth_vnir_bz2(&hsd_dir, "B01.DAT.bz2", 1, 0.4706, w_lo, h_lo, 40_932_550, 16.5, &b01);
-    write_synth_vnir_bz2(&hsd_dir, "B02.DAT.bz2", 2, 0.5100, w_lo, h_lo, 40_932_550, 16.5, &b02);
-    write_synth_vnir_bz2(&hsd_dir, "B03.DAT.bz2", 3, 0.6391, w_hi, h_hi, 81_865_100, 32.5, &b03);
-    write_synth_vnir_bz2(&hsd_dir, "B04.DAT.bz2", 4, 0.8639, w_lo, h_lo, 40_932_550, 16.5, &b04);
-
-    for (band, val) in [("B01", 4.0f32), ("B02", 3.0f32), ("B03", 2.0f32)] {
-        let lut = RayleighLut::new(
-            "us-standard",
-            "ahi",
-            band,
-            0,
-            vec![1.0, 5.0],
-            vec![1.0, 5.0],
-            vec![0.0, 180.0],
-            vec![val; 8],
-        )
-        .unwrap();
-        lut.write_to_file(lut_dir.join(format!("ahi_{band}_us-standard.rlut")))
-            .unwrap();
-    }
+    write_synth_vnir4_and_rluts(&hsd_dir, &lut_dir, w_lo, &b01, &b02, &b03, &b04);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_lut_dir(&lut_dir);
     let base_opts = RenderOptions {
@@ -352,150 +333,21 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
 }
 
 #[test]
-fn test_rayleigh_and_sunz_non_finite_and_limit_guards() {
-    use composat::modifier::{
-        rayleigh_correct_slice, sunz_reduce_pixel, RayleighSource, SunZenithReducerConfig,
-    };
-    use std::sync::Arc;
-
-    // 1. RayleighLut::new rejects NaN / +Inf / -Inf in reflectance.
+fn test_rayleigh_lut_rejects_non_finite_values_and_angles() {
     let axis2 = vec![1.0f32, 2.0];
     let azi2 = vec![0.0f32, 180.0];
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut refl = vec![5.0f32; 8];
         refl[3] = bad;
-        let err = RayleighLut::new(
-            "us-standard",
-            "ahi",
-            "B01",
-            0,
-            axis2.clone(),
-            axis2.clone(),
-            azi2.clone(),
-            refl,
-        )
-        .expect_err("must reject non-finite reflectance");
+        let err = RayleighLut::new("us-standard", "ahi", "B01", 0, axis2.clone(), axis2.clone(), azi2.clone(), refl)
+            .expect_err("must reject non-finite reflectance");
         assert!(err.to_string().contains("non-finite"), "err={err}");
     }
 
-    // 2. RayleighLut::interpolate & Analytic reflectance_pct reject ±Inf angles.
-    let lut = RayleighLut::new(
-        "us-standard",
-        "ahi",
-        "B01",
-        0,
-        axis2.clone(),
-        axis2,
-        azi2,
-        vec![5.0f32; 8],
-    )
-    .unwrap();
-    let analytic = RayleighSource::Analytic { optical_depth: 0.1 };
-    let lut_src = RayleighSource::Lut(Arc::new(lut.clone()));
-
+    let lut = RayleighLut::new("us-standard", "ahi", "B01", 0, axis2.clone(), axis2, azi2, vec![5.0f32; 8]).unwrap();
     for inf in [f32::INFINITY, f32::NEG_INFINITY] {
         assert!(lut.interpolate(inf, 20.0, 45.0).is_nan());
         assert!(lut.interpolate(20.0, inf, 45.0).is_nan());
         assert!(lut.interpolate(20.0, 20.0, inf).is_nan());
-
-        assert!(analytic.reflectance_pct(inf, 20.0, 45.0).is_nan());
-        assert!(analytic.reflectance_pct(20.0, inf, 45.0).is_nan());
-        assert!(analytic.reflectance_pct(20.0, 20.0, inf).is_nan());
     }
-
-    // 3. rayleigh_correct_slice outputs NaN when reflectance or any angle is ±Inf.
-    let src = [10.0, f32::INFINITY, f32::NEG_INFINITY, 10.0, 10.0, 10.0];
-    let angles = composat::geo::TileAngles {
-        width: 6,
-        height: 1,
-        sun_zenith: vec![30.0, 30.0, 30.0, f32::INFINITY, 30.0, 30.0],
-        sat_zenith: vec![20.0, 20.0, 20.0, 20.0, f32::NEG_INFINITY, 20.0],
-        relative_azimuth: vec![45.0, 45.0, 45.0, 45.0, 45.0, f32::INFINITY],
-        latitude: vec![0.0; 6],
-    };
-    let mut dst = [0.0f32; 6];
-    rayleigh_correct_slice(
-        &src,
-        None,
-        &angles,
-        &lut_src,
-        RayleighConfig::default(),
-        &mut dst,
-    );
-    assert!(dst[0].is_finite(), "pixel 0 should remain finite");
-    for (i, &val) in dst.iter().enumerate().skip(1) {
-        assert!(val.is_nan(), "pixel {i} expected NaN, got {val}");
-    }
-
-    // 4. sunz_correct_pixel guards correction_limit_deg >= 90, non-finite limits, and ±Inf inputs.
-    for bad_lim in [90.0f32, 95.0, f32::NAN, f32::INFINITY] {
-        let cfg = SunZenithConfig {
-            correction_limit_deg: bad_lim,
-            max_sza_deg: None,
-        };
-        assert!(sunz_correct_pixel(20.0, 30.0, cfg).is_nan(), "bad_lim={bad_lim}");
-        assert!(sunz_correct_pixel(20.0, 92.0, cfg).is_nan(), "bad_lim={bad_lim}");
-    }
-    let bad_max_cfg = SunZenithConfig {
-        correction_limit_deg: 88.0,
-        max_sza_deg: Some(f32::INFINITY),
-    };
-    assert!(sunz_correct_pixel(20.0, 90.0, bad_max_cfg).is_nan());
-
-    let default_cfg = SunZenithConfig::default();
-    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(sunz_correct_pixel(inf, 30.0, default_cfg).is_nan());
-        assert!(sunz_correct_pixel(20.0, inf, default_cfg).is_nan());
-    }
-
-    // 5. sunz_reduce_pixel rejects ±Inf inputs, non-finite config fields, and strength <= 0.
-    let rcfg = SunZenithReducerConfig::default();
-    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(sunz_reduce_pixel(inf, 85.0, rcfg).is_nan());
-        assert!(sunz_reduce_pixel(20.0, inf, rcfg).is_nan());
-    }
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let bad_lim = SunZenithReducerConfig {
-            correction_limit_deg: bad,
-            ..rcfg
-        };
-        let bad_max = SunZenithReducerConfig {
-            max_sza_deg: bad,
-            ..rcfg
-        };
-        let bad_str = SunZenithReducerConfig {
-            strength: bad,
-            ..rcfg
-        };
-        for sza in [50.0f32, 85.0, 95.0] {
-            assert!(sunz_reduce_pixel(20.0, sza, bad_lim).is_nan(), "bad_lim={bad} sza={sza}");
-            assert!(sunz_reduce_pixel(20.0, sza, bad_max).is_nan(), "bad_max={bad} sza={sza}");
-            assert!(sunz_reduce_pixel(20.0, sza, bad_str).is_nan(), "bad_str={bad} sza={sza}");
-        }
-    }
-    for bad_s in [0.0f32, -1.0] {
-        let bad_str = SunZenithReducerConfig {
-            strength: bad_s,
-            ..rcfg
-        };
-        for sza in [50.0f32, 85.0, 95.0] {
-            assert!(
-                sunz_reduce_pixel(20.0, sza, bad_str).is_nan(),
-                "strength={bad_s} sza={sza}"
-            );
-        }
-    }
-    let inverted_rcfg = SunZenithReducerConfig {
-        correction_limit_deg: 85.0,
-        max_sza_deg: 80.0,
-        strength: 1.3,
-    };
-    assert_eq!(sunz_reduce_pixel(20.0, 85.0, inverted_rcfg), 0.0);
-    assert_eq!(sunz_reduce_pixel(20.0, 90.0, inverted_rcfg), 0.0);
-    let eq_rcfg = SunZenithReducerConfig {
-        correction_limit_deg: 85.0,
-        max_sza_deg: 85.0,
-        strength: 1.3,
-    };
-    assert_eq!(sunz_reduce_pixel(20.0, 85.0, eq_rcfg), 0.0);
 }

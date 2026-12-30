@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use composat::writer::{
-    CogOptions, CogWriter, ImageWriter, TAG_GEO_KEY_DIRECTORY, TAG_GDAL_NODATA, TAG_MODEL_PIXEL_SCALE,
+    CogOptions, CogWriter, TAG_GEO_KEY_DIRECTORY, TAG_GDAL_NODATA, TAG_MODEL_PIXEL_SCALE,
     TAG_MODEL_TIEPOINT,
 };
 use composat::{AreaDefinition, PixelFormat};
@@ -194,39 +194,19 @@ pub fn write_pattern_cog(
     let is_big = writer.is_bigtiff();
     let ovs = writer.overview_dimensions().to_vec();
     let bpp = options.format.bytes_per_pixel();
-    let w = area.width();
-    let h = area.height();
-    let tw = options.tile_width;
-    let th = options.tile_height;
-
-    let mut tiles = Vec::new();
-    let mut ty = 0;
-    let mut y = 0;
-    while y < h {
-        let bh = (h - y).min(th);
-        let mut tx = 0;
-        let mut x = 0;
-        while x < w {
-            let bw = (w - x).min(tw);
-            tiles.push((tx, ty, x, y, bw, bh));
-            x += bw;
-            tx += 1;
-        }
-        y += bh;
-        ty += 1;
-    }
-    if reverse_order {
-        tiles.reverse();
-    }
-    for (tx, ty, x, y, bw, bh) in tiles {
-        let mut tile = vec![0u8; bw * bh * bpp];
-        for r in 0..bh {
-            let s0 = ((y + r) * w + x) * bpp;
-            let d0 = r * bw * bpp;
-            tile[d0..d0 + bw * bpp].copy_from_slice(&data[s0..s0 + bw * bpp]);
-        }
-        writer.write_tile(tx, ty, bw, bh, &tile).unwrap();
-    }
+    let layout = composat::TiffLayout::Tiled {
+        tile_width: options.tile_width,
+        tile_height: options.tile_height,
+    };
+    super::geotiff::write_blocks(
+        &mut writer,
+        area.width(),
+        area.height(),
+        bpp,
+        layout,
+        data,
+        reverse_order,
+    );
     writer.finish_owned().unwrap();
     (is_big, ovs)
 }

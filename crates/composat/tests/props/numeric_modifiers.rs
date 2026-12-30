@@ -115,6 +115,11 @@ proptest! {
         };
         let rout = sunz_reduce_pixel(refl, sza, rcfg);
         prop_assert!(!rout.is_infinite(), "sunz_reduce_pixel emitted inf: {rout}");
+        if !refl.is_finite() || !sza.is_finite() || !limit.is_finite() || !max_sza.is_finite() || !strength.is_finite() || strength <= 0.0 {
+            prop_assert!(rout.is_nan(), "expected NaN for sunz_reduce_pixel, got {rout}");
+        } else if sza >= limit && (sza >= max_sza || !(max_sza - limit).is_finite() || max_sza <= limit) {
+            prop_assert_eq!(rout, 0.0);
+        }
     }
 
     #[test]
@@ -162,6 +167,9 @@ proptest! {
         let mut dst = [0.0_f32];
         rayleigh_correct_slice(&[50.0], Some(&[redband]), &angles, &src, cfg, &mut dst);
         prop_assert!(!dst[0].is_infinite(), "rayleigh_correct_slice emitted inf: {}", dst[0]);
+        if !sunz.is_finite() || !satz.is_finite() || !azi.is_finite() {
+            prop_assert!(dst[0].is_nan());
+        }
     }
 
     #[test]
@@ -250,22 +258,74 @@ proptest! {
             let expected = (stretch.apply_pixel(day_val) * 255.0 + 0.5) as u8;
             prop_assert_eq!(out[0], expected);
         }
+
+        // Both valid in twilight -> opaque blend between day & night; pure day/night/both-NaN edges.
+        let day_arr = [day_val];
+        let night_arr = [night_val];
+        let nan_arr = [f32::NAN];
+        let mut both = BandTileMap::new();
+        both.insert(BandKey::new("B01"), &day_arr);
+        both.insert(BandKey::new("B02"), &day_arr);
+        both.insert(BandKey::new("B03"), &day_arr);
+        both.insert(BandKey::new("B13"), &night_arr);
+        evaluate_composite_tile_with_context(&recipe, &both, ctx, PixelFormat::Rgba8, &mut scratch, &mut out).unwrap();
+        let dv = (stretch.apply_pixel(day_val) * 255.0 + 0.5) as u8;
+        let nv = (n_stretch.apply_pixel(night_val) * 255.0 + 0.5) as u8;
+        prop_assert_eq!(out[3], 255);
+        prop_assert!(out[0] >= dv.min(nv).saturating_sub(1) && out[0] <= dv.max(nv).saturating_add(1));
+
+        let mut none_b = BandTileMap::new();
+        none_b.insert(BandKey::new("B01"), &nan_arr);
+        none_b.insert(BandKey::new("B02"), &nan_arr);
+        none_b.insert(BandKey::new("B03"), &nan_arr);
+        none_b.insert(BandKey::new("B13"), &nan_arr);
+        evaluate_composite_tile_with_context(&recipe, &none_b, ctx, PixelFormat::Rgba8, &mut scratch, &mut out).unwrap();
+        prop_assert_eq!(out[3], 0);
+
+        for (edge_sza, d_ok) in [(40.0_f32, true), (95.0_f32, false)] {
+            let ea = single_angle_tile(edge_sza);
+            let ectx = CompositeContext { tile_width: 1, tile_height: 1, angles: Some(&ea), ..CompositeContext::default() };
+            let mut bm = BandTileMap::new();
+            let v_day: &[f32] = if d_ok { &day_arr } else { &nan_arr };
+            let v_night: &[f32] = if d_ok { &nan_arr } else { &night_arr };
+            bm.insert(BandKey::new("B01"), v_day);
+            bm.insert(BandKey::new("B02"), v_day);
+            bm.insert(BandKey::new("B03"), v_day);
+            bm.insert(BandKey::new("B13"), v_night);
+            evaluate_composite_tile_with_context(&recipe, &bm, ectx, PixelFormat::Rgba8, &mut scratch, &mut out).unwrap();
+            prop_assert_eq!(out[3], 255);
+            prop_assert_eq!(out[0], if d_ok { dv } else { nv });
+        }
     }
 
     #[test]
-    fn synthetic_green_checks_modifiers_before_reuse(
+    fn synthetic_and_hybrid_green_check_modifiers_before_reuse(
         raw_r in 5.0_f32..30.0,
         raw_b in 5.0_f32..30.0,
         raw_n in 5.0_f32..30.0,
         sunz in 30.0_f32..75.0,
+        use_hybrid in any::<bool>(),
     ) {
-        // Red & blue have NO SunZ modifier, while SyntheticGreen requests SunzCorrected.
-        let green = TrueColorGreenSpec::SyntheticGreen {
-            red: BandKey::new("B03"),
-            blue: BandKey::new("B01"),
-            nir: BandKey::new("B04"),
-            weights: [0.45, 0.10, 0.45],
-            modifiers: vec![ModifierKind::SunzCorrected],
+        // Red & blue have NO SunZ modifier, while the green variant requests SunzCorrected.
+        let green = if use_hybrid {
+            TrueColorGreenSpec::NdviHybridGreen {
+                base: BandKey::new("B02"),
+                red: BandKey::new("B03"),
+                nir: BandKey::new("B04"),
+                ndvi_min: 0.0,
+                ndvi_max: 1.0,
+                limits: [0.15, 0.05],
+                strength: 0.15,
+                modifiers: vec![ModifierKind::SunzCorrected],
+            }
+        } else {
+            TrueColorGreenSpec::SyntheticGreen {
+                red: BandKey::new("B03"),
+                blue: BandKey::new("B01"),
+                nir: BandKey::new("B04"),
+                weights: [0.45, 0.10, 0.45],
+                modifiers: vec![ModifierKind::SunzCorrected],
+            }
         };
         let recipe = CompositeRecipe {
             name: "syn_mod_check".to_string(),
@@ -276,10 +336,12 @@ proptest! {
         };
 
         let r_arr = [raw_r];
+        let g_arr = [raw_r];
         let b_arr = [raw_b];
         let n_arr = [raw_n];
         let mut bands = BandTileMap::new();
         bands.insert(BandKey::new("B03"), &r_arr);
+        bands.insert(BandKey::new("B02"), &g_arr);
         bands.insert(BandKey::new("B01"), &b_arr);
         bands.insert(BandKey::new("B04"), &n_arr);
 
@@ -296,11 +358,40 @@ proptest! {
             .unwrap();
 
         let cfg = SunZenithConfig { correction_limit_deg: 85.0, max_sza_deg: Some(95.0) };
-        let expected_g = 0.45 * sunz_correct_pixel(raw_r, sunz, cfg)
-            + 0.10 * sunz_correct_pixel(raw_n, sunz, cfg)
-            + 0.45 * sunz_correct_pixel(raw_b, sunz, cfg);
-        let exp_u8 = (expected_g.clamp(0.0, 100.0) / 100.0 * 255.0 + 0.5) as u8;
-        prop_assert!((out[1] as i16 - exp_u8 as i16).abs() <= 1, "got {}, expected {}", out[1], exp_u8);
+        let cr = sunz_correct_pixel(raw_r, sunz, cfg);
+        let cb = sunz_correct_pixel(raw_b, sunz, cfg);
+        let cn = sunz_correct_pixel(raw_n, sunz, cfg);
+        if !use_hybrid {
+            let expected_g = 0.45 * cr + 0.10 * cn + 0.45 * cb;
+            let exp_u8 = (expected_g.clamp(0.0, 100.0) / 100.0 * 255.0 + 0.5) as u8;
+            prop_assert!((out[1] as i16 - exp_u8 as i16).abs() <= 1, "got {}, expected {}", out[1], exp_u8);
+        } else {
+            // Hybrid green must differ from raw un-corrected baseline whenever SunZ scales > 1.
+            let raw_recipe = CompositeRecipe {
+                name: "syn_mod_raw".to_string(),
+                description: String::new(),
+                native_resolution_m: None,
+                calibration: CalibrationTarget::Physical,
+                kind: CompositeKind::TrueColor(minimal_true_color(
+                    vec![],
+                    vec![],
+                    TrueColorGreenSpec::NdviHybridGreen {
+                        base: BandKey::new("B02"),
+                        red: BandKey::new("B03"),
+                        nir: BandKey::new("B04"),
+                        ndvi_min: 0.0,
+                        ndvi_max: 1.0,
+                        limits: [0.15, 0.05],
+                        strength: 0.15,
+                        modifiers: vec![],
+                    },
+                    SharpenSpec::default(),
+                )),
+            };
+            let mut out_raw = [0u8; 4];
+            evaluate_composite_tile_with_context(&raw_recipe, &bands, ctx, PixelFormat::Rgba8, &mut scratch, &mut out_raw).unwrap();
+            prop_assert!(out[1] >= out_raw[1], "SunZ-corrected hybrid green {} < raw {}", out[1], out_raw[1]);
+        }
     }
 }
 

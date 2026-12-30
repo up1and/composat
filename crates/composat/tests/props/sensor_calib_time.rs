@@ -8,61 +8,24 @@ use composat::reader::abi::AbiCalibParams;
 use composat::reader::fci::FciCalibParams;
 use composat::reader::hsd::header::{
     parse_hsd_header, BandCalibrationHeader, CalibrationInfo, IrCalibration, VnirCalibration,
-    BLOCK1_LEN, BLOCK2_LEN, BLOCK3_LEN, BLOCK4_LEN, BLOCK5_LEN, BLOCK6_LEN, BLOCK7_LEN,
 };
 use composat::reader::hsd::Calibrator;
 use composat::reader::mjd_to_utc_string;
+use composat::ComposatError;
 
+use crate::common::hsd::{build_hsd_bytes, HsdSegment};
 use super::any_f64_special;
 
 fn synth_hsd_header_bytes(bits_per_pixel: u16, compression_flag: u8) -> Vec<u8> {
-    let total_hdr = (BLOCK1_LEN + BLOCK2_LEN + BLOCK3_LEN + BLOCK4_LEN + BLOCK5_LEN + BLOCK6_LEN + BLOCK7_LEN) as u32;
-    let total_data = 16u32 * 2;
-    let mut out = Vec::with_capacity(total_hdr as usize);
-    let push_ascii = |buf: &mut Vec<u8>, s: &str, len: usize| {
-        let mut fixed = vec![b' '; len];
-        let b = s.as_bytes();
-        fixed[..b.len().min(len)].copy_from_slice(&b[..b.len().min(len)]);
-        buf.extend_from_slice(&fixed);
-    };
-
-    // Block #1
-    out.push(1);
-    out.extend_from_slice(&(BLOCK1_LEN as u16).to_le_bytes());
-    out.extend_from_slice(&11u16.to_le_bytes());
-    out.push(0);
-    push_ascii(&mut out, "Himawari-9", 16);
-    push_ascii(&mut out, "MSC", 16);
-    push_ascii(&mut out, "FLDK", 4);
-    push_ascii(&mut out, "  ", 2);
-    out.extend_from_slice(&220u16.to_le_bytes());
-    out.extend_from_slice(&61399.0f64.to_le_bytes());
-    out.extend_from_slice(&61399.1f64.to_le_bytes());
-    out.extend_from_slice(&61399.2f64.to_le_bytes());
-    out.extend_from_slice(&total_hdr.to_le_bytes());
-    out.extend_from_slice(&total_data.to_le_bytes());
-    out.extend_from_slice(&[0u8; 4]);
-    push_ascii(&mut out, "1.3", 32);
-    push_ascii(&mut out, "test.DAT", 128);
-    out.extend_from_slice(&[0u8; 40]);
-
-    // Block #2
-    out.push(2);
-    out.extend_from_slice(&(BLOCK2_LEN as u16).to_le_bytes());
-    out.extend_from_slice(&bits_per_pixel.to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes());
-    out.push(compression_flag);
-    out.extend_from_slice(&[0u8; 40]);
-
-    // Remaining blocks padded to exact declared lengths.
-    for (id, len) in [(3u8, BLOCK3_LEN), (4, BLOCK4_LEN), (5, BLOCK5_LEN), (6, BLOCK6_LEN), (7, BLOCK7_LEN)] {
-        let mut blk = vec![0u8; len];
-        blk[0] = id;
-        blk[1..3].copy_from_slice(&(len as u16).to_le_bytes());
-        out.extend_from_slice(&blk);
-    }
-    out
+    build_hsd_bytes(&HsdSegment {
+        filename: "test.DAT".to_string(),
+        width: 4,
+        lines: 4,
+        bits_per_pixel,
+        compression_flag,
+        pixels: vec![0u16; 16],
+        ..Default::default()
+    })
 }
 
 proptest! {
@@ -73,11 +36,15 @@ proptest! {
     ) {
         let hdr_bad_bpp = synth_hsd_header_bytes(bpp, 0);
         let mut cur_bpp = std::io::Cursor::new(&hdr_bad_bpp);
-        prop_assert!(parse_hsd_header(&mut cur_bpp, std::path::Path::new("bad_bpp.DAT")).is_err());
+        let err_bpp = parse_hsd_header(&mut cur_bpp, std::path::Path::new("bad_bpp.DAT")).unwrap_err();
+        let ok_bpp = matches!(err_bpp, ComposatError::InvalidHsdHeader { ref message, .. } if message.contains("bits_per_pixel"));
+        prop_assert!(ok_bpp, "unexpected err: {err_bpp}");
 
         let hdr_bad_comp = synth_hsd_header_bytes(16, comp);
         let mut cur_comp = std::io::Cursor::new(&hdr_bad_comp);
-        prop_assert!(parse_hsd_header(&mut cur_comp, std::path::Path::new("bad_comp.DAT")).is_err());
+        let err_comp = parse_hsd_header(&mut cur_comp, std::path::Path::new("bad_comp.DAT")).unwrap_err();
+        let ok_comp = matches!(err_comp, ComposatError::InvalidHsdHeader { ref message, .. } if message.contains("compression_flag"));
+        prop_assert!(ok_comp, "unexpected err: {err_comp}");
     }
 
     #[test]
@@ -167,6 +134,7 @@ proptest! {
         neg_fill in -32768_i16..=-1_i16,
         warm_dn in 4096_u16..=8191_u16,
         bad_warm_kind in 0u8..4,
+        signed_raw in any::<bool>(),
     ) {
         let (ws, wo) = match bad_warm_kind {
             0 => (None, Some(-94.0)),
@@ -174,6 +142,8 @@ proptest! {
             2 => (Some(f64::NAN), Some(-94.0)),
             _ => (Some(0.024), None),
         };
+        let fill_value = if signed_raw { neg_fill as i64 } else { 65_535 };
+        let valid_range = if signed_raw { (-32768, 8191) } else { (0, 8191) };
         let params = FciCalibParams {
             band: BandKey::new("ir_38"),
             is_vnir: false,
@@ -182,10 +152,10 @@ proptest! {
             add_offset: -0.25,
             warm_scale_factor: ws,
             warm_add_offset: wo,
-            fill_value: Some(neg_fill as i64),
-            valid_range: Some((-32768, 8191)),
+            fill_value: Some(fill_value),
+            valid_range: Some(valid_range),
             valid_cold_range: Some((0, 4095)),
-            signed_raw: true,
+            signed_raw,
             radiance_unit_conversion: Some(0.6972),
             solar_irradiance: Some(15.37),
             earth_sun_distance_au: 1.0,
@@ -196,10 +166,11 @@ proptest! {
             c2: Some(1.438_774_94),
         };
         let lut = params.build_lut(CalibMode::Nominal, CalibrationTarget::Physical).unwrap();
-        let fill_u16 = neg_fill as u16;
-        prop_assert!(lut.calibrate_pixel(fill_u16).is_nan(), "signed fill {neg_fill} must be NaN");
+        let fill_u16 = fill_value as u16;
+        prop_assert!(lut.calibrate_pixel(fill_u16).is_nan(), "fill {fill_value} must be NaN");
         prop_assert!(lut.calibrate_pixel(warm_dn).is_nan(), "warm dn {warm_dn} without valid warm coeffs must be NaN");
         prop_assert!(lut.calibrate_pixel(2000).is_finite());
+        prop_assert!(lut.calibrate_pixel(4095).is_finite());
     }
 
     #[test]

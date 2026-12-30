@@ -28,6 +28,28 @@ pub fn list_composat_tmp_files(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+pub fn make_f32_pattern(w: usize, h: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            if (x + 2 * y) % 13 == 0 {
+                out.push(f32::NAN);
+            } else {
+                out.push(200.0 + (x as f32) * 0.75 + (y as f32) * 1.125);
+            }
+        }
+    }
+    out
+}
+
+pub fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 pub fn bk(s: &str) -> BandKey {
     BandKey::new(s)
 }

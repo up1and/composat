@@ -271,6 +271,19 @@ proptest! {
                 }
             }
         }
+
+        // Also verify a non-zero sub-tile matches the corresponding full-tile slice bit-for-bit.
+        let (ox, oy) = (1usize, 1usize);
+        let (tw, th) = (dw - ox, dh - oy);
+        let mut sub = vec![0.0_f32; tw * th];
+        resampler.resample_tile(&dst_area, TileRect::new(ox, oy, tw, th), ResampleMethod::Bilinear, &mut scratch, &mut sub).unwrap();
+        for sy in 0..th {
+            for sx in 0..tw {
+                let a = sub[sy * tw + sx];
+                let b = got[(oy + sy) * dw + (ox + sx)];
+                prop_assert!((a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits());
+            }
+        }
     }
 }
 

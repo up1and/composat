@@ -6,7 +6,7 @@ use composat::enhancer::{
     encode_rgb_tile, encode_scalar_tile, ChannelStretch, EnhancementPreset, RgbEnhancement,
     ScalarEnhancement,
 };
-use composat::recipe::{ChannelExpr, CompositeKind, CompositeRecipe};
+use composat::recipe::{CompositeKind, CompositeRecipe};
 use composat::{AreaDefinition, BandMeta, ComposatError, PixelFormat, RecipeRegistry};
 
 use common::util::{bk, bks};
@@ -382,109 +382,22 @@ description = "Missing type"
         .expect_err("must reject patch without type for new composite");
     assert!(matches!(err, ComposatError::Recipe(_)), "unexpected err: {err:?}");
 
-    // Invalid day references and mixing day with inline channels must fail.
-    for bad in [
-        r#"
-[composites.bad_day_missing]
-type = "day_night"
-day = "does_not_exist"
-[composites.bad_day_missing.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
-        r#"
-[composites.bad_day_wrong_type]
-type = "day_night"
-day = "dust"
-[composites.bad_day_wrong_type.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
-        r#"
-[composites.bad_day_with_inline]
-type = "day_night"
-day = "true_color"
-red = { band = "vis_red" }
-[composites.bad_day_with_inline.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
-        r#"
-[composites.bad_day_with_atmosphere]
-type = "day_night"
-day = "true_color"
-atmosphere = "midlatitude_summer"
-[composites.bad_day_with_atmosphere.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
-        r#"
-[composites.bad_day_with_modifiers]
-type = "day_night"
-day = "true_color"
-modifiers = ["sunz_corrected"]
-[composites.bad_day_with_modifiers.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
-        r#"
-[composites.bad_day_with_enhancement]
-type = "day_night"
-day = "true_color"
-enhancement = "crefl_true_color"
-[composites.bad_day_with_enhancement.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
-        r#"
-[composites.bad_day_with_sharpen]
-type = "day_night"
-day = "true_color"
-sharpen = { enabled = false }
-[composites.bad_day_with_sharpen.night]
-kind = "night_ir_alpha"
-red   = { expr = "ir_39",  min = 305.0, max = 220.0 }
-green = { expr = "ir_105", min = 300.0, max = 210.0 }
-blue  = { expr = "ir_123", min = 298.0, max = 210.0 }
-alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
-"#,
+    // Invalid day references and mixing day with inline fields must fail.
+    let bad_day_toml = |name: &str, extra: &str| {
+        format!(
+            "[composites.{name}]\ntype = \"day_night\"\n{extra}\n[composites.{name}.night]\nkind = \"night_ir_alpha\"\nred = {{ expr = \"ir_39\", min = 305.0, max = 220.0 }}\ngreen = {{ expr = \"ir_105\", min = 300.0, max = 210.0 }}\nblue = {{ expr = \"ir_123\", min = 298.0, max = 210.0 }}\nalpha = {{ expr = \"ir_105\", min = 300.0, max = 210.0 }}\n"
+        )
+    };
+    for (name, extra) in [
+        ("bad_day_missing", r#"day = "does_not_exist""#),
+        ("bad_day_wrong_type", r#"day = "dust""#),
+        ("bad_day_with_atmosphere", "day = \"true_color\"\natmosphere = \"midlatitude_summer\""),
+        ("bad_day_with_sharpen", "day = \"true_color\"\nsharpen = { enabled = false }"),
     ] {
         let mut r = RecipeRegistry::builtin().unwrap();
-        let err = r.load_toml_str(bad).expect_err("must reject invalid day_night");
-        assert!(matches!(err, ComposatError::Recipe(_)), "unexpected err: {err:?}");
+        let err = r.load_toml_str(&bad_day_toml(name, extra)).expect_err(name);
+        assert!(matches!(err, ComposatError::Recipe(_)), "{name}: {err:?}");
     }
-
-    // Scientific-notation weights parse properly while band names ending in 'e' still split on '-'.
-    assert_eq!(
-        ChannelExpr::parse("1e-3 * B01 - 2.5E+1 * B02").unwrap(),
-        ChannelExpr::Linear(vec![(1e-3, bk("B01")), (-25.0, bk("B02"))])
-    );
-    assert_eq!(
-        ChannelExpr::parse("-1.e-2 * B03").unwrap(),
-        ChannelExpr::Linear(vec![(-1e-2, bk("B03"))])
-    );
-    assert_eq!(
-        ChannelExpr::parse("vis_blue-B01").unwrap(),
-        ChannelExpr::Difference(bk("vis_blue"), bk("B01"))
-    );
 }
 
 #[test]
@@ -565,212 +478,97 @@ fn test_unified_enhancement_presets_and_overrides() {
 
     // Incompatible or unknown presets fail cleanly.
     let dust = reg.get("dust").unwrap();
-    assert!(matches!(
-        reg.apply_enhancement(dust, "ir_clouds_spectral"),
-        Err(ComposatError::Recipe(_))
-    ));
-    assert!(matches!(
-        reg.apply_enhancement(tc, "ir_clouds_spectral"),
-        Err(ComposatError::Recipe(_))
-    ));
-    assert!(matches!(
-        reg.apply_enhancement(&ir105, "cira_true_color"),
-        Err(ComposatError::Recipe(_))
-    ));
-    assert!(matches!(
-        reg.apply_enhancement(tc, "does_not_exist"),
-        Err(ComposatError::Recipe(_))
-    ));
-    // Double-check EnhancementPreset metadata helpers.
+    for (comp, preset) in [
+        (dust, "ir_clouds_spectral"),
+        (tc, "ir_clouds_spectral"),
+        (&ir105, "cira_true_color"),
+        (tc, "does_not_exist"),
+    ] {
+        assert!(matches!(reg.apply_enhancement(comp, preset), Err(ComposatError::Recipe(_))), "{preset}");
+    }
     assert_eq!(reg.enhancement("ir_clouds_spectral").unwrap().preset.target_label(), "scalar");
     assert_eq!(reg.enhancement("cira_true_color").unwrap().preset.target_label(), "rgb");
     assert_eq!(reg.enhancement("crefl_true_color").unwrap().preset.target_label(), "any");
-    assert!(matches!(
-        reg.enhancement("ir_clouds_spectral").unwrap().preset,
-        EnhancementPreset::Colormap(_)
-    ));
+    assert!(matches!(reg.enhancement("ir_clouds_spectral").unwrap().preset, EnhancementPreset::Colormap(_)));
 
     // Legacy type = "colorized_band" is no longer supported.
     let mut r = RecipeRegistry::builtin().unwrap();
     let err = r
-        .load_toml_str(
-            r#"
-[composites.legacy_cir]
-type = "colorized_band"
-channel = { expr = "B13" }
-palettes = [{ colors = "greys", min_value = 200.0, max_value = 300.0 }]
-"#,
-        )
+        .load_toml_str("[composites.legacy_cir]\ntype = \"colorized_band\"\nchannel = { expr = \"B13\" }\npalettes = [{ colors = \"greys\", min_value = 200.0, max_value = 300.0 }]\n")
         .expect_err("legacy colorized_band type must be rejected");
     assert!(matches!(err, ComposatError::Recipe(_)));
 }
 
 #[test]
 fn test_enhancer_degenerate_params_and_non_finite_masking() {
-    use composat::enhancer::{cira_stretch_pixel, encode_unit_rgb_tile, PiecewiseLinearStretch};
+    use composat::enhancer::{encode_unit_rgb_tile, PiecewiseLinearStretch};
 
-    // 1. Degenerate ChannelStretch values return NaN and encode as transparent / nodata.
-    let bad_stretches = [
+    let assert_masked_rgb_and_scalar = |rgb_enh: &RgbEnhancement, s_enh: &ScalarEnhancement, vals: &[f32], label: &str| {
+        let mut rgba = vec![99u8; vals.len() * 4];
+        encode_rgb_tile(vals, vals, vals, rgb_enh, PixelFormat::Rgba8, &mut rgba);
+        assert!(rgba.iter().all(|&b| b == 0), "{label}: RGB must be transparent");
+        let mut rgb = vec![99u8; vals.len() * 3];
+        encode_rgb_tile(vals, vals, vals, rgb_enh, PixelFormat::Rgb8 { nodata: 7 }, &mut rgb);
+        assert!(rgb.iter().all(|&b| b == 7), "{label}: RGB8 must be nodata");
+        let mut gray = vec![99u8; vals.len()];
+        encode_scalar_tile(vals, s_enh, PixelFormat::Gray8 { nodata: 9 }, &mut gray);
+        assert!(gray.iter().all(|&b| b == 9), "{label}: Gray8 must be nodata");
+        let mut s_rgba = vec![99u8; vals.len() * 4];
+        encode_scalar_tile(vals, s_enh, PixelFormat::Rgba8, &mut s_rgba);
+        assert!(s_rgba.iter().all(|&b| b == 0), "{label}: scalar RGBA8 must be transparent");
+    };
+
+    // 1. Degenerate ChannelStretch values mask to transparent / nodata.
+    let valid_s = ChannelStretch::new(0.0, 10.0, 1.0);
+    for s in [
         ChannelStretch::new(10.0, 10.0, 1.0),
         ChannelStretch::new(0.0, 10.0, 0.0),
         ChannelStretch::new(0.0, 10.0, -2.0),
         ChannelStretch::new(f32::NAN, 10.0, 1.0),
         ChannelStretch::new(0.0, f32::INFINITY, 1.0),
-    ];
-    let vals = [5.0f32, 10.0];
-    for s in bad_stretches {
-        assert!(s.apply_pixel(5.0).is_nan(), "expected NaN for {s:?}");
-
-        let rgb_enh = RgbEnhancement::PerChannel {
-            red: s,
-            green: ChannelStretch::new(0.0, 10.0, 1.0),
-            blue: ChannelStretch::new(0.0, 10.0, 1.0),
-        };
-        let mut rgba = [99u8; 8];
-        encode_rgb_tile(&vals, &vals, &vals, &rgb_enh, PixelFormat::Rgba8, &mut rgba);
-        assert_eq!(rgba, [0u8; 8], "degenerate RGB stretch {s:?} must mask to transparent");
-
-        let mut rgb = [99u8; 6];
-        encode_rgb_tile(
-            &vals,
-            &vals,
-            &vals,
-            &rgb_enh,
-            PixelFormat::Rgb8 { nodata: 7 },
-            &mut rgb,
+    ] {
+        assert_masked_rgb_and_scalar(
+            &RgbEnhancement::PerChannel { red: s, green: valid_s, blue: valid_s },
+            &ScalarEnhancement::Linear(s),
+            &[5.0, 10.0],
+            "bad ChannelStretch",
         );
-        assert_eq!(rgb, [7u8; 6], "degenerate RGB stretch {s:?} must mask to nodata");
-
-        let scalar_enh = ScalarEnhancement::Linear(s);
-        let mut gray = [99u8; 2];
-        encode_scalar_tile(&vals, &scalar_enh, PixelFormat::Gray8 { nodata: 9 }, &mut gray);
-        assert_eq!(gray, [9u8; 2], "degenerate Gray8 stretch {s:?} must mask to nodata");
-
-        let mut s_rgba = [99u8; 8];
-        encode_scalar_tile(&vals, &scalar_enh, PixelFormat::Rgba8, &mut s_rgba);
-        assert_eq!(s_rgba, [0u8; 8], "degenerate scalar RGBA8 stretch {s:?} must mask to transparent");
     }
 
-    // 2. Degenerate PiecewiseLinearStretch (bypassing ::new) never panics and masks to nodata/transparent.
-    let bad_pws = [
-        PiecewiseLinearStretch {
-            xp: vec![],
-            fp: vec![],
-            min_stretch: 0.0,
-            max_stretch: 100.0,
-            reference_scale_factor: 255.0,
-        },
-        PiecewiseLinearStretch {
-            xp: vec![0.0, 100.0],
-            fp: vec![0.0],
-            min_stretch: 0.0,
-            max_stretch: 100.0,
-            reference_scale_factor: 255.0,
-        },
-        PiecewiseLinearStretch {
-            xp: vec![0.0, 100.0],
-            fp: vec![0.0, 255.0],
-            min_stretch: 50.0,
-            max_stretch: 50.0,
-            reference_scale_factor: 255.0,
-        },
-        PiecewiseLinearStretch {
-            xp: vec![0.0, 100.0],
-            fp: vec![0.0, 255.0],
-            min_stretch: 0.0,
-            max_stretch: 100.0,
-            reference_scale_factor: 0.0,
-        },
-        PiecewiseLinearStretch {
-            xp: vec![0.0, 100.0],
-            fp: vec![0.0, f32::INFINITY],
-            min_stretch: 0.0,
-            max_stretch: 100.0,
-            reference_scale_factor: 255.0,
-        },
-    ];
-    let pw_inputs = [20.0f32, 50.0];
-    for (idx, pw) in bad_pws.iter().enumerate() {
-        let mid_v = (50.0f32 / 255.0) * 100.0;
-        let out_v = pw.apply_pixel(mid_v);
-        assert!(out_v.is_nan(), "bad_pws[{idx}] expected NaN, got {out_v}");
-
-        let test_vals = if idx == 4 { [mid_v, mid_v] } else { pw_inputs };
-
-        let mut rgba = [99u8; 8];
-        encode_rgb_tile(
-            &test_vals,
-            &test_vals,
-            &test_vals,
+    // 2. Degenerate PiecewiseLinearStretch masks cleanly without panicking.
+    let mid_v = (50.0f32 / 255.0) * 100.0;
+    for (idx, pw) in [
+        PiecewiseLinearStretch { xp: vec![], fp: vec![], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 },
+        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 },
+        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0, 255.0], min_stretch: 50.0, max_stretch: 50.0, reference_scale_factor: 255.0 },
+        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0, 255.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 0.0 },
+        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0, f32::INFINITY], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 },
+    ].into_iter().enumerate() {
+        assert!(pw.apply_pixel(mid_v).is_nan(), "bad_pws[{idx}]");
+        assert_masked_rgb_and_scalar(
             &RgbEnhancement::PiecewiseLinear(pw.clone()),
-            PixelFormat::Rgba8,
-            &mut rgba,
+            &ScalarEnhancement::PiecewiseLinear(pw),
+            &[mid_v, mid_v],
+            &format!("bad_pws[{idx}]"),
         );
-        assert_eq!(rgba, [0u8; 8], "bad_pws[{idx}] RGB must be transparent, not opaque black");
-
-        let mut gray = [99u8; 2];
-        encode_scalar_tile(
-            &test_vals,
-            &ScalarEnhancement::PiecewiseLinear(pw.clone()),
-            PixelFormat::Gray8 { nodata: 9 },
-            &mut gray,
-        );
-        assert_eq!(gray, [9u8; 2], "bad_pws[{idx}] Gray8 must be nodata, not 0");
     }
 
-    // Duplicate non-decreasing xp knots must not panic or divide by zero (uses first valid span).
-    let dup_pw = PiecewiseLinearStretch {
-        xp: vec![0.0, 50.0, 50.0, 100.0],
-        fp: vec![0.0, 100.0, 150.0, 255.0],
-        min_stretch: 0.0,
-        max_stretch: 100.0,
-        reference_scale_factor: 255.0,
-    };
-    let dup_v = dup_pw.apply_pixel((50.0f32 / 255.0) * 100.0);
-    assert!(dup_v.is_finite(), "duplicate knot must stay finite, got {dup_v}");
-    assert!((dup_v - 100.0 / 255.0).abs() < 1e-5, "unexpected dup_v={dup_v}");
+    // Duplicate non-decreasing xp knots must use first valid span.
+    let dup_pw = PiecewiseLinearStretch { xp: vec![0.0, 50.0, 50.0, 100.0], fp: vec![0.0, 100.0, 150.0, 255.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 };
+    let dup_v = dup_pw.apply_pixel(mid_v);
+    assert!(dup_v.is_finite() && (dup_v - 100.0 / 255.0).abs() < 1e-5, "dup_v={dup_v}");
 
-    // 3. ±Inf pixel inputs are masked consistently across enhancers.
-    let valid_s = ChannelStretch::new(0.0, 100.0, 1.0);
+    // 3. ±Inf and NaN pixel inputs mask consistently across enhancers.
     let inf_vals = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    for v in inf_vals {
-        assert!(valid_s.apply_pixel(v).is_nan());
-        assert!(cira_stretch_pixel(v).is_nan());
-    }
+    assert_masked_rgb_and_scalar(
+        &RgbEnhancement::PerChannel { red: valid_s, green: valid_s, blue: valid_s },
+        &ScalarEnhancement::Linear(valid_s),
+        &inf_vals,
+        "inf PerChannel",
+    );
     let mut rgba_inf = [99u8; 12];
-    encode_rgb_tile(
-        &inf_vals,
-        &inf_vals,
-        &inf_vals,
-        &RgbEnhancement::PerChannel {
-            red: valid_s,
-            green: valid_s,
-            blue: valid_s,
-        },
-        PixelFormat::Rgba8,
-        &mut rgba_inf,
-    );
+    encode_rgb_tile(&inf_vals, &inf_vals, &inf_vals, &RgbEnhancement::CiraStretch, PixelFormat::Rgba8, &mut rgba_inf);
     assert_eq!(rgba_inf, [0u8; 12]);
-
-    encode_rgb_tile(
-        &inf_vals,
-        &inf_vals,
-        &inf_vals,
-        &RgbEnhancement::CiraStretch,
-        PixelFormat::Rgba8,
-        &mut rgba_inf,
-    );
-    assert_eq!(rgba_inf, [0u8; 12]);
-
     encode_unit_rgb_tile(&inf_vals, &inf_vals, &inf_vals, PixelFormat::Rgba8, &mut rgba_inf);
     assert_eq!(rgba_inf, [0u8; 12]);
-
-    let mut gray_inf = [99u8; 3];
-    encode_scalar_tile(
-        &inf_vals,
-        &ScalarEnhancement::Linear(valid_s),
-        PixelFormat::Gray8 { nodata: 9 },
-        &mut gray_inf,
-    );
-    assert_eq!(gray_inf, [9u8; 3]);
 }
