@@ -10,4 +10,4 @@ pub use header::{
     CalibrationInfo, DataInfo, HsdHeader, IrCalibration, NavigationInfo, ProjectionInfo,
     SegmentInfo, VnirCalibration,
 };
-pub use source::{HsdBandSource, HsdStripStream};
+pub use source::HsdBandSource;

@@ -9,7 +9,7 @@ use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::band::BandKey;
 use crate::error::{ComposatError, Result};
-use crate::reader::{BandAccessPattern, BandSource, RowStripStream, SatelliteDataset};
+use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 
 /// Default block height (in rows) for random-access LRU caching of sequential segments.
 pub const CACHE_BLOCK_ROWS: usize = 64;
@@ -57,13 +57,11 @@ pub fn parse_memory_limit_bytes(s: &str) -> std::result::Result<usize, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BandStoreMode {
     /// Use `SpillBacked` for sequential-segment datasets (HSD) and `ChunkCached` for random-chunk
-    /// datasets (HDF5/NetCDF-4). `NativeStreaming` is explicit opt-in only.
+    /// datasets (HDF5/NetCDF-4).
     Auto {
         cache_dir: Option<PathBuf>,
         lru_budget_bytes: usize,
     },
-    /// Strict zero-temp-file sequential streaming only; random access returns an error.
-    NativeStreaming,
     /// Decompress sequential compressed segments once to a temporary file and serve random reads via LRU.
     SpillBacked {
         cache_dir: Option<PathBuf>,
@@ -101,15 +99,6 @@ impl BandStoreMode {
                 cache_dir,
                 lru_budget_bytes: memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES),
             }),
-            Self::NativeStreaming => {
-                if memory_bytes.is_some() || cache_dir.is_some() {
-                    return Err(
-                        "store_mode='streaming' cannot be combined with memory limit or cache_dir"
-                            .to_string(),
-                    );
-                }
-                Ok(Self::NativeStreaming)
-            }
             Self::SpillBacked { .. } => Ok(Self::SpillBacked {
                 cache_dir,
                 lru_budget_bytes: memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES),
@@ -138,7 +127,6 @@ impl FromStr for BandStoreMode {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "auto" => Ok(Self::auto()),
-            "streaming" | "native_streaming" => Ok(Self::NativeStreaming),
             "spill" | "spill_backed" => Ok(Self::SpillBacked {
                 cache_dir: None,
                 lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
@@ -151,7 +139,7 @@ impl FromStr for BandStoreMode {
                 lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
             }),
             other => Err(format!(
-                "unsupported store_mode '{other}' (expected auto, streaming, spill, memory, or chunk_cached)"
+                "unsupported store_mode '{other}' (expected auto, spill, memory, or chunk_cached)"
             )),
         }
     }
@@ -492,7 +480,6 @@ impl BandStore {
             );
         }
         let (effective_mode, lru_budget) = match &mode {
-            BandStoreMode::NativeStreaming => (mode.clone(), 0),
             BandStoreMode::Auto {
                 lru_budget_bytes, ..
             }
@@ -576,20 +563,6 @@ impl BandStore {
         Ok(src)
     }
 
-    /// Open a zero-temp-file sequential strip reader from north to south.
-    pub fn stream_rows(&self, band: &BandKey, strip_rows: usize) -> Result<Box<dyn RowStripStream>> {
-        if strip_rows == 0 {
-            return Err(ComposatError::Store("strip_rows must be > 0".to_string()));
-        }
-        let src = self.open_band(band)?;
-        match src.stream_rows(strip_rows) {
-            Some(res) => res,
-            None => Err(ComposatError::Store(format!(
-                "band '{band}' does not support sequential row streaming"
-            ))),
-        }
-    }
-
     /// Read a contiguous horizontal row window `[start_row, start_row + row_count)`
     /// into `dst` (length must equal `width * row_count`).
     pub fn read_row_range(
@@ -615,16 +588,8 @@ impl BandStore {
         h: usize,
         dst: &mut [u16],
     ) -> Result<()> {
-        if matches!(self.mode, BandStoreMode::NativeStreaming) {
-            return Err(ComposatError::Store(
-                "random access read_rect/read_row_range is disabled in NativeStreaming mode; use stream_rows or SpillBacked/MemoryBounded/ChunkCached"
-                    .to_string(),
-            ));
-        }
-
         let src = self.open_band(band)?;
         if !crate::reader::validate_read_rect(
-            &self.mode,
             band,
             src.width(),
             src.height(),

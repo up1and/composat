@@ -12,7 +12,7 @@ use composat::writer::{
     ImageWriter, NetcdfMetadata, NetcdfOptions, NetcdfWriter, DEFAULT_NETCDF_DEFLATE_LEVEL,
 };
 use composat::{
-    AreaDefinition, BandStoreMode, Compression, OutputFormat, PixelFormat, RenderOptions, Scene,
+    AreaDefinition, Compression, OutputFormat, PixelFormat, RenderOptions, Scene,
     TiffLayout,
 };
 use hdf5_reader::Hdf5File;
@@ -756,7 +756,7 @@ fn test_netcdf_writer_validation_sanitization_and_atomic_cleanup() {
 }
 
 #[test]
-fn test_scene_netcdf_render_parity_streaming_and_validation() {
+fn test_scene_netcdf_render_parity_and_validation() {
     let dir = TempDir::new().unwrap();
     let w = 64u16;
     let h = 48u16;
@@ -881,28 +881,7 @@ fn test_scene_netcdf_render_parity_streaming_and_validation() {
     let nc_exp = open_nc_strict(&custom_out);
     assert_eq!(nc_exp.variable("B13").unwrap().shape(), &[16, 20]);
 
-    // 3. Reject NativeStreaming + NetCDF in both validate() and render().
-    let stream_scene = Scene::from_hsd_dir(dir.path())
-        .unwrap()
-        .with_band_store(BandStoreMode::NativeStreaming);
-    let stream_out = out_dir.join("b13_stream.nc");
-    let stream_val_opts = RenderOptions {
-        output_format: Some(OutputFormat::NetCdf),
-        layout: TiffLayout::Stripped { rows_per_strip: 16 },
-        format: PixelFormat::Float32.into(),
-        ..RenderOptions::default()
-    };
-    let stream_render_opts = RenderOptions {
-        output_format: None,
-        ..stream_val_opts.clone()
-    };
-    assert!(stream_scene.validate("B13", &stream_val_opts).is_err());
-    assert!(stream_scene
-        .render("B13", &stream_out, &stream_render_opts)
-        .is_err());
-    assert!(!stream_out.exists());
-
-    // 4. Reject invalid combinations in both validate() and render().
+    // 3. Reject invalid combinations in both validate() and render().
     for bad_opts in [
         RenderOptions {
             output_format: Some(OutputFormat::NetCdf),

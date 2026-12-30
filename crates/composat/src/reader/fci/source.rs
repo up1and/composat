@@ -9,7 +9,7 @@ use crate::reader::hdf5_util::{
     ChunkedCacheParams,
 };
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
-use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
+use crate::store::{AtomicStoreStats, BandStoreContext, SharedBlockCache};
 
 /// Streaming Meteosat-12 FCI `BandSource` backed by `hdf5-reader`, a bounded shared file-handle pool,
 /// and `composat`'s global `SharedBlockCache`. Performs South-to-North row flipping transparently so
@@ -17,7 +17,6 @@ use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBloc
 pub struct FciBandSource {
     entry: FciBandEntry,
     file_pool: Arc<FciFilePool>,
-    mode: BandStoreMode,
     band_slot: u32,
     cache: Arc<SharedBlockCache>,
     stats: Arc<AtomicStoreStats>,
@@ -32,7 +31,6 @@ impl FciBandSource {
         Self {
             entry,
             file_pool,
-            mode: ctx.mode().clone(),
             band_slot: ctx.band_slot(),
             cache: Arc::clone(ctx.cache()),
             stats: Arc::clone(ctx.stats()),
@@ -93,7 +91,6 @@ impl BandSource for FciBandSource {
         let width = self.width();
         let height = self.height();
         if !validate_read_rect(
-            &self.mode,
             &self.entry.meta.key,
             width,
             height,

@@ -298,8 +298,6 @@ class ComposatBindingTest(unittest.TestCase):
             auto_scene = composat.Scene.open([hsd_path])
             s1 = auto_scene.render("B13", root / "auto_s1.tif", stripped_rows=16, format="gray8")
             s2 = auto_scene.render("B13", root / "auto_s2.tif", stripped_rows=16, format="gray8")
-            self.assertFalse(s1.used_native_streaming)
-            self.assertFalse(s2.used_native_streaming)
             self.assertEqual(s1.store_stats.segments_decompressed, 1)
             self.assertEqual(s2.store_stats.segments_decompressed, 0)
             self.assertEqual(auto_scene.store_stats().segments_decompressed, 1)
@@ -320,13 +318,6 @@ class ComposatBindingTest(unittest.TestCase):
             auto_cached.render("B13", root / "ac1.tif", target_area=area, tile_size=16, format="gray8")
             auto_cached.render("B13", root / "ac2.tif", target_area=area, tile_size=16, format="gray8")
             self.assertGreater(auto_cached.store_stats().lru_hits, 0)
-
-            # Explicit store_mode="streaming" uses zero-temp-file NativeStreaming.
-            stream_scene = composat.Scene.open([hsd_path], store_mode="streaming")
-            sr = stream_scene.render("B13", root / "explicit_stream.tif", stripped_rows=16, format="float32")
-            self.assertTrue(sr.used_native_streaming)
-            self.assertEqual(sr.store_stats.bytes_spilled, 0)
-            self.assertEqual(sr.output_format, "geotiff")
 
             # PNG output inferred from extension and explicit override.
             png_out = root / "b13.png"

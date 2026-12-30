@@ -122,14 +122,8 @@ fn test_core_enum_from_str() {
     // BandStoreMode FromStr + parse_with_options
     use composat::store::{mib_to_bytes, parse_memory_limit_bytes, DEFAULT_LRU_BUDGET_BYTES};
     assert_eq!(BandStoreMode::from_str("auto").unwrap(), BandStoreMode::auto());
-    assert_eq!(
-        BandStoreMode::from_str("native-streaming").unwrap(),
-        BandStoreMode::NativeStreaming
-    );
-    assert_eq!(
-        BandStoreMode::from_str("streaming").unwrap(),
-        BandStoreMode::NativeStreaming
-    );
+    assert!(BandStoreMode::from_str("native-streaming").is_err());
+    assert!(BandStoreMode::from_str("streaming").is_err());
     assert_eq!(
         BandStoreMode::from_str("spill").unwrap(),
         BandStoreMode::SpillBacked {

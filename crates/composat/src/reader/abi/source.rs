@@ -12,7 +12,7 @@ use crate::reader::hdf5_util::{
     read_h5_u16_region_arc, ChunkedCacheParams,
 };
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
-use crate::store::{AtomicStoreStats, BandStoreContext, BandStoreMode, SharedBlockCache};
+use crate::store::{AtomicStoreStats, BandStoreContext, SharedBlockCache};
 
 /// Streaming GOES-R ABI `BandSource` backed by `hdf5-reader` and `composat`'s global `SharedBlockCache`.
 pub struct AbiBandSource {
@@ -21,7 +21,6 @@ pub struct AbiBandSource {
     chunk_shape: Option<(usize, usize)>,
     rad_dataset: H5Dataset,
     path: PathBuf,
-    mode: BandStoreMode,
     band_slot: u32,
     cache: Arc<SharedBlockCache>,
     stats: Arc<AtomicStoreStats>,
@@ -37,7 +36,6 @@ impl AbiBandSource {
             chunk_shape: entry.chunk_shape,
             rad_dataset,
             path: entry.path.clone(),
-            mode: ctx.mode().clone(),
             band_slot: ctx.band_slot(),
             cache: Arc::clone(ctx.cache()),
             stats: Arc::clone(ctx.stats()),
@@ -74,7 +72,7 @@ impl BandSource for AbiBandSource {
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
         let width = self.width();
         let height = self.height();
-        if !validate_read_rect(&self.mode, &self.meta.key, width, height, x, y, w, h, dst.len())? {
+        if !validate_read_rect(&self.meta.key, width, height, x, y, w, h, dst.len())? {
             return Ok(());
         }
 

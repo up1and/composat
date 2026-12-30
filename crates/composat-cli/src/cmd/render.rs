@@ -30,12 +30,9 @@ pub struct RenderArgs {
     pub output_format: Option<OutputFormat>,
     #[command(flatten)]
     pub area: AreaArgs,
-    /// Output block layout (`tiled` or `stripped`; defaults to `tiled`, or `stripped` when `--streaming` is set; PNG always normalizes to `stripped`, NetCDF aligns HDF5 chunk shape to the layout).
+    /// Output block layout (`tiled` or `stripped`; defaults to `tiled`; PNG always normalizes to `stripped`, NetCDF aligns HDF5 chunk shape to the layout).
     #[arg(long)]
     pub layout: Option<TiffLayout>,
-    /// Use zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`).
-    #[arg(long, default_value_t = false)]
-    pub streaming: bool,
     /// Tile edge size (multiple of 16) or strip height in rows.
     #[arg(long, default_value_t = 512)]
     pub tile_size: usize,
@@ -115,20 +112,8 @@ pub fn run(args: RenderArgs) -> CliResult {
         None => vec![None; names.len()],
     };
 
-    if args.streaming {
-        if args.cog {
-            return Err("--streaming cannot be combined with --cog (COG requires tiled layout)".into());
-        }
-        if args.memory_limit.is_some() || args.cache_dir.is_some() {
-            return Err("--streaming cannot be combined with --memory-limit or --cache-dir".into());
-        }
-        if args.layout.is_some_and(TiffLayout::is_tiled) {
-            return Err("--streaming requires stripped layout (cannot combine with --layout tiled)".into());
-        }
-    }
     let layout = match args.layout {
         Some(l) => l.with_block_size(args.tile_size)?,
-        None if args.streaming => TiffLayout::stripped(args.tile_size)?,
         None => TiffLayout::tiled(args.tile_size)?,
     };
 
@@ -137,9 +122,7 @@ pub fn run(args: RenderArgs) -> CliResult {
         .as_deref()
         .map(parse_memory_limit_bytes)
         .transpose()?;
-    let mode_name = if args.streaming {
-        "streaming"
-    } else if memory_bytes.is_some() {
+    let mode_name = if memory_bytes.is_some() {
         "memory"
     } else {
         "auto"
@@ -238,7 +221,7 @@ fn run_with_scene(
             "none"
         };
         println!(
-            "Rendered {:<26} -> {} | fmt={} | pix={} | {}x{} | bigtiff={} | cog={} | overviews={} | stream={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
+            "Rendered {:<26} -> {} | fmt={} | pix={} | {}x{} | bigtiff={} | cog={} | overviews={} | rayleigh={} | sharpen={} | size={:.2} MB | tiles={} | elapsed={:.2?}",
             r.composite,
             r.output_path.display(),
             r.output_format,
@@ -248,7 +231,6 @@ fn run_with_scene(
             r.is_bigtiff,
             opts.cog,
             r.overview_count,
-            r.used_native_streaming,
             rayleigh_label,
             r.sharpened,
             (r.file_bytes as f64) / (1024.0 * 1024.0),

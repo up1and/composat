@@ -11,22 +11,7 @@ use std::sync::Arc;
 use crate::band::{BandKey, BandMeta, CalibMode, CalibrationLut, CalibrationTarget, SensorKind};
 use crate::error::{ComposatError, Result};
 use crate::geo::SatellitePosition;
-use crate::store::{BandStoreContext, BandStoreMode};
-
-/// A borrowed horizontal strip yielded by `RowStripStream::next_strip`.
-pub struct StripRef<'a> {
-    pub start_row: usize,
-    pub rows: usize,
-    pub width: usize,
-    pub counts: &'a [u16],
-}
-
-/// Sequential north-to-south strip reader for formats that support zero-temp-file streaming.
-pub trait RowStripStream {
-    fn width(&self) -> usize;
-    fn height(&self) -> usize;
-    fn next_strip(&mut self) -> Result<Option<StripRef<'_>>>;
-}
+use crate::store::BandStoreContext;
 
 /// Underlying physical access pattern of a dataset or band source.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -60,11 +45,6 @@ pub trait BandSource: Send + Sync {
     /// Read a North-up rectangular window `[x..x+w, y..y+h]` of raw `u16` DN values into `dst`.
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()>;
 
-    /// Optional sequential streaming fast path (e.g. HSD `.DAT.bz2`).
-    fn stream_rows(&self, _strip_rows: usize) -> Option<Result<Box<dyn RowStripStream>>> {
-        None
-    }
-
     /// Build a 65536-entry DN-to-physical-unit calibration lookup table for this band.
     fn build_calibrator(&self, mode: CalibMode, target: CalibrationTarget)
         -> Result<CalibrationLut>;
@@ -79,10 +59,6 @@ pub trait SatelliteDataset: Send + Sync {
     fn available_bands(&self) -> Vec<BandKey>;
     fn band_meta(&self, band: &BandKey) -> Result<&BandMeta>;
 
-    fn band_supports_streaming(&self, _band: &BandKey) -> bool {
-        false
-    }
-
     fn access_pattern(&self) -> BandAccessPattern {
         BandAccessPattern::RandomChunks
     }
@@ -94,11 +70,10 @@ pub trait SatelliteDataset: Send + Sync {
     ) -> Result<Arc<dyn BandSource>>;
 }
 
-/// Validate mode, rectangle bounds, and destination buffer length for random-access reads.
+/// Validate rectangle bounds and destination buffer length for random-access reads.
 /// Returns `Ok(false)` when the rectangle is empty (`w * h == 0`), or `Ok(true)` when ready to read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_read_rect(
-    mode: &BandStoreMode,
     band: &BandKey,
     width: usize,
     height: usize,
@@ -108,11 +83,6 @@ pub(crate) fn validate_read_rect(
     h: usize,
     dst_len: usize,
 ) -> Result<bool> {
-    if matches!(mode, BandStoreMode::NativeStreaming) {
-        return Err(ComposatError::Store(
-            "random access read_rect_raw is disabled in NativeStreaming mode".to_string(),
-        ));
-    }
     if x.checked_add(w).is_none_or(|end| end > width)
         || y.checked_add(h).is_none_or(|end| end > height)
     {
@@ -166,9 +136,6 @@ mod tests {
     #[test]
     fn validate_read_rect_rejects_dimension_overflow() {
         let err = validate_read_rect(
-            &BandStoreMode::ChunkCached {
-                lru_budget_bytes: 0,
-            },
             &BandKey::new("B13"),
             usize::MAX,
             usize::MAX,

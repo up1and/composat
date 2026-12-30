@@ -9,7 +9,7 @@ use composat::reader::hsd::header::{
 };
 use composat::writer::{ImageWriter, WebpOptions, WebpWriter, MAX_WEBP_DIMENSION};
 use composat::{
-    AreaDefinition, BandStoreMode, OutputFormat, PixelFormat, RenderOptions, Scene, TiffLayout,
+    AreaDefinition, OutputFormat, PixelFormat, RenderOptions, Scene, TiffLayout,
 };
 use image_webp::WebPDecoder;
 use tempfile::TempDir;
@@ -397,7 +397,7 @@ fn test_webp_writer_validation_and_atomic_cleanup() {
 }
 
 #[test]
-fn test_scene_webp_render_parity_streaming_and_validation() {
+fn test_scene_webp_render_parity_and_validation() {
     let dir = TempDir::new().unwrap();
     let w = 64u16;
     let h = 48u16;
@@ -466,28 +466,7 @@ fn test_scene_webp_render_parity_streaming_and_validation() {
     assert_eq!(exp_dims, (20, 16));
     assert!(!exp_alpha);
 
-    // 3. Reject NativeStreaming + WebP in both validate() and render().
-    let stream_scene = Scene::from_hsd_dir(dir.path())
-        .unwrap()
-        .with_band_store(BandStoreMode::NativeStreaming);
-    let stream_out = out_dir.join("b13_stream.webp");
-    let stream_val_opts = RenderOptions {
-        output_format: Some(OutputFormat::Webp),
-        layout: TiffLayout::Stripped { rows_per_strip: 16 },
-        format: PixelFormat::Rgba8.into(),
-        ..RenderOptions::default()
-    };
-    let stream_render_opts = RenderOptions {
-        output_format: None,
-        ..stream_val_opts.clone()
-    };
-    assert!(stream_scene.validate("B13", &stream_val_opts).is_err());
-    assert!(stream_scene
-        .render("B13", &stream_out, &stream_render_opts)
-        .is_err());
-    assert!(!stream_out.exists());
-
-    // 4. Reject invalid combinations in both validate() and render().
+    // 3. Reject invalid combinations in both validate() and render().
     let gray_opts = RenderOptions {
         output_format: Some(OutputFormat::Webp),
         format: PixelFormat::Gray8 { nodata: 0 }.into(),

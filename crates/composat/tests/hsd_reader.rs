@@ -437,23 +437,7 @@ fn test_multisegment_modes_parity_and_single_decompression() {
 
     let ds_dyn: Arc<dyn SatelliteDataset> = Arc::clone(&ds) as Arc<dyn SatelliteDataset>;
 
-    // 1. NativeStreaming strip_rows across segment boundaries (strip=4 doesn't divide 5)
-    let stream_store = BandStore::new(Arc::clone(&ds_dyn), BandStoreMode::NativeStreaming);
-    let mut streamed = Vec::with_capacity(expected.len());
-    let mut stream = stream_store.stream_rows(&b13, 4).unwrap();
-    while let Some(strip) = stream.next_strip().unwrap() {
-        streamed.extend_from_slice(strip.counts);
-    }
-    assert_eq!(streamed, expected);
-
-    // Random read must fail in NativeStreaming mode
-    let mut dummy = vec![0u16; width * 2];
-    assert!(matches!(
-        stream_store.read_row_range(&b13, 0, 2, &mut dummy),
-        Err(ComposatError::Store(_))
-    ));
-
-    // 2. SpillBacked: repeated reads must decompress each segment strictly once
+    // 1. SpillBacked: repeated reads must decompress each segment strictly once
     let spill_store = BandStore::new(
         Arc::clone(&ds_dyn),
         BandStoreMode::SpillBacked {
@@ -577,14 +561,6 @@ fn test_multimember_bzip2_stream() {
 
     let ds: Arc<dyn SatelliteDataset> = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
     let b13 = BandKey::new("B13");
-    let stream_store = BandStore::new(Arc::clone(&ds), BandStoreMode::NativeStreaming);
-    let mut out = Vec::new();
-    let mut stream = stream_store.stream_rows(&b13, 4).unwrap();
-    while let Some(strip) = stream.next_strip().unwrap() {
-        out.extend_from_slice(strip.counts);
-    }
-    assert_eq!(out, pixels);
-
     let spill_store = BandStore::new(
         ds,
         BandStoreMode::SpillBacked {
@@ -662,14 +638,13 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     assert!((sub_area.extent()[3] - full_y_top).abs() < 1e-6);
     assert!((sub_area.extent()[1] - full_y_bot).abs() < 1e-6);
 
-    // Partial contiguous subsets are supported by default for both SpillBacked and NativeStreaming.
+    // Partial contiguous subsets are supported by default for SpillBacked.
     let contig_partial: Arc<dyn SatelliteDataset> = Arc::new(contig_ds);
     assert!(contig_partial.band_meta(&b13).is_ok());
-    assert!(contig_partial.band_supports_streaming(&b13));
 
     let expected_s02_s03 = &full_pixels[4 * width..12 * width];
     let spill_store = BandStore::new(
-        Arc::clone(&contig_partial),
+        contig_partial,
         BandStoreMode::SpillBacked {
             cache_dir: None,
             lru_budget_bytes: 4096,
@@ -681,14 +656,6 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
         .unwrap();
     assert_eq!(got_spill, expected_s02_s03);
 
-    let stream_store = BandStore::new(contig_partial, BandStoreMode::NativeStreaming);
-    let mut got_stream = Vec::new();
-    let mut stream = stream_store.stream_rows(&b13, 3).unwrap();
-    while let Some(strip) = stream.next_strip().unwrap() {
-        got_stream.extend_from_slice(strip.counts);
-    }
-    assert_eq!(got_stream, expected_s02_s03);
-
     // 2. Non-contiguous subset S02 + S04 (rows 4..16 with gap at 8..12)
     let gap_ds = HsdDataset::from_paths(&[paths[1].clone(), paths[3].clone()]).unwrap();
     let gap_segs = gap_ds.band(&b13).unwrap();
@@ -696,16 +663,9 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     assert!(!gap_segs.is_contiguous());
     assert_eq!(gap_segs.first_line_0(), 4);
     assert_eq!(gap_segs.height(), 12);
-    assert!(!gap_ds.band_supports_streaming(&b13));
     let fill = gap_segs.invalid_fill_count();
 
     let gap_dyn: Arc<dyn SatelliteDataset> = Arc::new(gap_ds);
-    let gap_stream = BandStore::new(Arc::clone(&gap_dyn), BandStoreMode::NativeStreaming);
-    assert!(matches!(
-        gap_stream.stream_rows(&b13, 4),
-        Err(ComposatError::Store(_))
-    ));
-
     let gap_spill = BandStore::new(
         gap_dyn,
         BandStoreMode::SpillBacked {

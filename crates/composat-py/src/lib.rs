@@ -337,11 +337,6 @@ impl RenderReport {
     }
 
     #[getter]
-    fn used_native_streaming(&self) -> bool {
-        self.inner.used_native_streaming
-    }
-
-    #[getter]
     fn used_analytic_rayleigh(&self) -> bool {
         self.inner.used_analytic_rayleigh
     }
@@ -391,7 +386,6 @@ impl RenderReport {
         d.set_item("is_bigtiff", self.inner.is_bigtiff)?;
         d.set_item("overview_count", self.inner.overview_count)?;
         d.set_item("tiles_written", self.inner.tiles_written)?;
-        d.set_item("used_native_streaming", self.inner.used_native_streaming)?;
         d.set_item("used_analytic_rayleigh", self.inner.used_analytic_rayleigh)?;
         d.set_item("sharpened", self.inner.sharpened)?;
         d.set_item("prepare_seconds", self.inner.timings.prepare.as_secs_f64())?;

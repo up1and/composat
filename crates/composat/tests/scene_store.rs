@@ -12,7 +12,7 @@ use common::hsd::{write_synth_ir_bz2};
 use common::tiff::{decode_u8_tiff};
 
 #[test]
-fn test_scene_shared_bandstore_and_explicit_native_streaming() {
+fn test_scene_shared_bandstore() {
     let tmp = TempDir::new().unwrap();
     let hsd_dir = tmp.path().join("hsd");
     std::fs::create_dir_all(&hsd_dir).unwrap();
@@ -66,35 +66,6 @@ fn test_scene_shared_bandstore_and_explicit_native_streaming() {
         // Interior pixel must be opaque.
         assert_eq!(img[4 + 3], 255);
     }
-
-    // Explicit NativeStreaming uses zero-temp-file streaming for native GEOS stripped output.
-    let stream_scene = Scene::from_hsd_dir(&hsd_dir)
-        .unwrap()
-        .with_band_store(BandStoreMode::NativeStreaming);
-    let bad_tiled = out_dir.join("dust_stream_bad_tiled.tif");
-    assert!(stream_scene.validate("dust", &opts).is_err());
-    assert!(stream_scene.render("dust", &bad_tiled, &opts).is_err());
-    assert!(!bad_tiled.exists(), "output file must not be created on error");
-
-    let stream_out = out_dir.join("dust_stream.tif");
-    let stream_rep = stream_scene
-        .render(
-            "dust",
-            &stream_out,
-            &RenderOptions {
-                layout: TiffLayout::Stripped { rows_per_strip: 16 },
-                compression: Compression::Deflate,
-                format: PixelFormat::Rgba8.into(),
-                threads: 2,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(stream_rep.used_native_streaming);
-    assert_eq!(stream_rep.store_stats.bytes_spilled, 0);
-    let stream_img = decode_u8_tiff(&stream_out);
-    assert_eq!(&stream_img[0..4], &[0, 0, 0, 0]);
-    assert_eq!(stream_img[7], 255);
 }
 
 #[test]
@@ -195,14 +166,12 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     let strip_rep1 = scene
         .render("dust", out_dir.join("dust_strip_1.tif"), &stripped_opts)
         .unwrap();
-    assert!(!strip_rep1.used_native_streaming);
     assert_eq!(strip_rep1.store_stats.segments_decompressed, 3);
     assert_eq!(scene.store_stats().segments_decompressed, 3);
 
     let strip_rep2 = scene
         .render("ash", out_dir.join("ash_strip_2.tif"), &stripped_opts)
         .unwrap();
-    assert!(!strip_rep2.used_native_streaming);
     assert_eq!(strip_rep2.store_stats.segments_decompressed, 0);
     assert!(strip_rep2.store_stats.lru_hits > 0);
     assert_eq!(scene.store_stats().segments_decompressed, 3);
@@ -406,18 +375,4 @@ fn test_scene_validate_for_path_infers_output_format() {
 
     // Unknown extension.
     assert!(scene.validate_for_path("B13", "out.xyz", &base).is_err());
-
-    // NativeStreaming disallowed on .webp and .nc.
-    let stream_scene = Scene::from_hsd_dir(dir.path())
-        .unwrap()
-        .with_band_store(BandStoreMode::NativeStreaming);
-    let stream_opts = RenderOptions {
-        output_format: None,
-        layout: TiffLayout::Stripped { rows_per_strip: 16 },
-        ..RenderOptions::default()
-    };
-    assert!(stream_scene.validate("B13", &stream_opts).is_ok());
-    assert!(stream_scene.validate_for_path("B13", "out.webp", &stream_opts).is_err());
-    assert!(stream_scene.validate_for_path("B13", "out.nc", &stream_opts).is_err());
-    assert!(stream_scene.validate_for_path("B13", "out.tif", &stream_opts).is_ok());
 }

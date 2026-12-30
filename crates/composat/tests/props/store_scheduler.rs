@@ -175,6 +175,7 @@ proptest! {
 
 #[test]
 fn store_mode_parse_rejects_invalid_option_combos() {
+    assert!(BandStoreMode::parse_with_options("streaming", None, None).is_err());
     assert!(BandStoreMode::parse_with_options("streaming", Some(1024), None).is_err());
     assert!(BandStoreMode::parse_with_options("streaming", None, Some("cache".into())).is_err());
     assert!(BandStoreMode::parse_with_options("chunk_cached", None, Some("cache".into())).is_err());

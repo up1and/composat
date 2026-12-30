@@ -34,7 +34,7 @@ pub struct VerifyReadArgs {
     /// Band identifier (e.g. B01, B03, B13, C02, C13, vis_06, ir_105).
     #[arg(short, long)]
     pub band: BandKey,
-    /// BandStore access mode (`auto`, `streaming`, `spill`, `memory`, or `chunk_cached`).
+    /// BandStore access mode (`auto`, `spill`, `memory`, or `chunk_cached`).
     #[arg(long, default_value = "auto")]
     pub mode: BandStoreMode,
     /// Rows per strip/window (must be >= 1).
@@ -111,12 +111,14 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
     };
     let store_mode = match args.mode {
         BandStoreMode::Auto { .. } => match ds.access_pattern() {
-            BandAccessPattern::SequentialSegments => BandStoreMode::NativeStreaming,
+            BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked {
+                cache_dir: args.cache_dir,
+                lru_budget_bytes: effective_budget,
+            },
             BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
                 lru_budget_bytes: effective_budget,
             },
         },
-        BandStoreMode::NativeStreaming => BandStoreMode::NativeStreaming,
         BandStoreMode::SpillBacked { .. } => BandStoreMode::SpillBacked {
             cache_dir: args.cache_dir,
             lru_budget_bytes: effective_budget,
@@ -129,17 +131,12 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
             lru_budget_bytes: effective_budget,
         },
     };
-    let is_streaming = matches!(store_mode, BandStoreMode::NativeStreaming);
     let mode_label = format!("{store_mode:?}");
 
     let store = BandStore::new(ds, store_mode);
     let band_src = store.open_band(&args.band)?;
     let lut = band_src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)?;
-    let passes = if args.repeat && !is_streaming {
-        2
-    } else {
-        1
-    };
+    let passes = if args.repeat { 2 } else { 1 };
 
     let mut phys_buf = vec![0.0f32; width * args.strip_rows];
     let mut raw_buf = Vec::new();
@@ -153,42 +150,24 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
         let mut sum_val = 0.0f64;
 
         let tp = Instant::now();
-        if is_streaming {
-            let mut stream = store.stream_rows(&args.band, args.strip_rows)?;
-            while let Some(strip) = stream.next_strip()? {
-                let n = strip.counts.len();
-                phys_buf.resize(n, 0.0);
-                lut.calibrate_slice(strip.counts, &mut phys_buf[..n]);
-                accumulate_stats(
-                    &phys_buf[..n],
-                    &mut total_pixels,
-                    &mut valid_pixels,
-                    &mut nan_pixels,
-                    &mut min_val,
-                    &mut max_val,
-                    &mut sum_val,
-                );
-            }
-        } else {
-            let mut y = 0usize;
-            while y < height {
-                let rows = (height - y).min(args.strip_rows);
-                let n = width * rows;
-                raw_buf.resize(n, 0);
-                store.read_row_range(&args.band, y, rows, &mut raw_buf[..n])?;
-                phys_buf.resize(n, 0.0);
-                lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
-                accumulate_stats(
-                    &phys_buf[..n],
-                    &mut total_pixels,
-                    &mut valid_pixels,
-                    &mut nan_pixels,
-                    &mut min_val,
-                    &mut max_val,
-                    &mut sum_val,
-                );
-                y += rows;
-            }
+        let mut y = 0usize;
+        while y < height {
+            let rows = (height - y).min(args.strip_rows);
+            let n = width * rows;
+            raw_buf.resize(n, 0);
+            store.read_row_range(&args.band, y, rows, &mut raw_buf[..n])?;
+            phys_buf.resize(n, 0.0);
+            lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
+            accumulate_stats(
+                &phys_buf[..n],
+                &mut total_pixels,
+                &mut valid_pixels,
+                &mut nan_pixels,
+                &mut min_val,
+                &mut max_val,
+                &mut sum_val,
+            );
+            y += rows;
         }
         let stats = store.stats();
         let mean = if valid_pixels > 0 {

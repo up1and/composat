@@ -3,7 +3,7 @@ mod common;
 use std::fs::File;
 
 use composat::{
-    AreaDefinition, BandStoreMode, Compression, PixelFormat, RenderOptions, Scene,
+    AreaDefinition, Compression, PixelFormat, RenderOptions, Scene,
     TiffLayout,
 };
 use tempfile::TempDir;
@@ -74,14 +74,12 @@ fn test_scene_render_single_bands_float32_and_gray8() {
         other => panic!("expected F32 image, got {other:?}"),
     }
 
-    // Explicit NativeStreaming stripped Float32 for B13
-    let stream_out = out_dir.join("B13_stream_f32.tif");
-    let stream_rep = Scene::from_hsd_dir(&hsd_dir)
-        .unwrap()
-        .with_band_store(BandStoreMode::NativeStreaming)
+    // Stripped Float32 for B13
+    let stripped_out = out_dir.join("B13_stripped_f32.tif");
+    scene
         .render(
             "B13",
-            &stream_out,
+            &stripped_out,
             &RenderOptions {
                 layout: TiffLayout::Stripped { rows_per_strip: 16 },
                 compression: Compression::Deflate,
@@ -91,8 +89,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
             },
         )
         .unwrap();
-    assert!(stream_rep.used_native_streaming);
-    let mut dec = Decoder::new(File::open(&stream_out).unwrap()).unwrap();
+    let mut dec = Decoder::new(File::open(&stripped_out).unwrap()).unwrap();
     match dec.read_image().unwrap() {
         DecodingResult::F32(vals) => {
             assert!(vals[0].is_nan());
@@ -236,7 +233,7 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
     )
     .unwrap();
     let gap_out = out_dir.join("gap_s02_s04.tif");
-    let gap_report = Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[3].clone()])
+    Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[3].clone()])
         .unwrap()
         .render(
             "B13",
@@ -247,7 +244,6 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
             },
         )
         .unwrap();
-    assert!(!gap_report.used_native_streaming);
     let gap_rgba = decode_u8_tiff(&gap_out);
     let opaque_count = gap_rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
     let transparent_count = gap_rgba.chunks_exact(4).filter(|px| px[3] == 0).count();

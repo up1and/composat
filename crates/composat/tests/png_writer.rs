@@ -9,7 +9,7 @@ use composat::reader::hsd::header::{
 };
 use composat::writer::{ImageWriter, PngOptions, PngWriter};
 use composat::{
-    AreaDefinition, BandStoreMode, OutputFormat, PixelFormat, RenderOptions, Scene, TiffLayout,
+    AreaDefinition, OutputFormat, PixelFormat, RenderOptions, Scene, TiffLayout,
 };
 use tempfile::TempDir;
 use tiff::decoder::{Decoder as TiffDecoder, DecodingResult};
@@ -318,7 +318,7 @@ fn test_png_writer_validation_and_atomic_cleanup() {
 }
 
 #[test]
-fn test_scene_png_render_parity_streaming_and_validation() {
+fn test_scene_png_render_parity_and_validation() {
     let dir = TempDir::new().unwrap();
     let w = 64u16;
     let h = 48u16;
@@ -383,26 +383,22 @@ fn test_scene_png_render_parity_streaming_and_validation() {
     assert_eq!((exp_info.width, exp_info.height), (20, 16));
     assert_eq!(exp_info.color_type, png::ColorType::Grayscale);
 
-    // 3. NativeStreaming + PNG works even with default tiled RenderOptions.
-    let stream_scene = Scene::from_hsd_dir(dir.path())
-        .unwrap()
-        .with_band_store(BandStoreMode::NativeStreaming);
-    let stream_out = out_dir.join("b13_stream.png");
-    let r_stream = stream_scene
+    // 3. RGB8 PNG works even with default tiled RenderOptions.
+    let rgb_out = out_dir.join("b13_rgb.png");
+    let r_rgb = scene
         .render(
             "B13",
-            &stream_out,
+            &rgb_out,
             &RenderOptions {
                 format: PixelFormat::Rgb8 { nodata: 0 }.into(),
                 ..RenderOptions::default()
             },
         )
         .unwrap();
-    assert!(r_stream.used_native_streaming);
-    assert_eq!(r_stream.output_format, OutputFormat::Png);
-    let (stream_info, _) = decode_png(&stream_out);
-    assert_eq!((stream_info.width, stream_info.height), (w as u32, h as u32));
-    assert_eq!(stream_info.color_type, png::ColorType::Rgb);
+    assert_eq!(r_rgb.output_format, OutputFormat::Png);
+    let (rgb_info, _) = decode_png(&rgb_out);
+    assert_eq!((rgb_info.width, rgb_info.height), (w as u32, h as u32));
+    assert_eq!(rgb_info.color_type, png::ColorType::Rgb);
 
     // 4. Reject invalid combinations via validate and render without creating output files.
     let f32_png_opts = RenderOptions {

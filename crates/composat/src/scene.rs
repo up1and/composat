@@ -15,7 +15,7 @@ use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
 use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
-use crate::resample::{detect_strategy, ResampleMethod, ResampleStrategy};
+use crate::resample::ResampleMethod;
 use crate::scheduler::{resolve_thread_count, ScheduleOptions, TileScheduler};
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
@@ -96,7 +96,6 @@ pub struct RenderReport {
     pub is_bigtiff: bool,
     pub overview_count: usize,
     pub tiles_written: usize,
-    pub used_native_streaming: bool,
     pub used_analytic_rayleigh: bool,
     pub sharpened: bool,
     pub timings: RenderTimings,
@@ -528,38 +527,6 @@ impl Scene {
             )));
         }
 
-        if matches!(self.store_mode, BandStoreMode::NativeStreaming) {
-            if matches!(output_format, OutputFormat::Webp | OutputFormat::NetCdf) {
-                return Err(ComposatError::Store(format!(
-                    "NativeStreaming mode is not supported with {output_format} output (requires full-frame in-memory buffering; use geotiff or png for streaming)"
-                )));
-            }
-            if self.dataset.access_pattern() != BandAccessPattern::SequentialSegments {
-                return Err(ComposatError::Store(
-                    "NativeStreaming mode requires a sequential-segment dataset (e.g. HSD)"
-                        .to_string(),
-                ));
-            }
-            if !matches!(effective_layout, TiffLayout::Stripped { .. }) {
-                return Err(ComposatError::Store(
-                    "NativeStreaming mode requires stripped layout".to_string(),
-                ));
-            }
-            for band in &req_bands {
-                if !self.dataset.band_supports_streaming(band) {
-                    return Err(ComposatError::Store(format!(
-                        "band '{band}' does not support NativeStreaming mode"
-                    )));
-                }
-                let meta = self.dataset.band_meta(band)?;
-                if detect_strategy(&meta.area, &target_area) != ResampleStrategy::NativeDirect {
-                    return Err(ComposatError::Store(format!(
-                        "NativeStreaming mode requires native-resolution direct mapping (band '{band}' needs resampling/reprojection)"
-                    )));
-                }
-            }
-        }
-
         Ok(PreparedRender {
             recipe,
             target_area,
@@ -644,19 +611,8 @@ impl Scene {
             other => other.clone(),
         };
 
-        let is_native_streaming = matches!(effective_mode, BandStoreMode::NativeStreaming);
-        let store = if is_native_streaming {
-            // NativeStreaming is stateless (lru_budget = 0, zero temp files); keep it ephemeral
-            // so it never locks the Scene out of subsequent random-access renders.
-            Arc::new(BandStore::new(Arc::clone(&self.dataset), effective_mode))
-        } else {
-            self.get_or_init_store(effective_mode)?
-        };
-        let thread_pool = if is_native_streaming {
-            None
-        } else {
-            Some(self.thread_pool.get_or_init(options.threads)?)
-        };
+        let store = self.get_or_init_store(effective_mode)?;
+        let thread_pool = Some(self.thread_pool.get_or_init(options.threads)?);
         let sched_opts = ScheduleOptions {
             layout: prepared.effective_layout,
             resample_method: options.resample_method,
@@ -833,7 +789,6 @@ impl Scene {
             is_bigtiff,
             overview_count,
             tiles_written: stats.tiles_written,
-            used_native_streaming: stats.used_native_streaming,
             used_analytic_rayleigh: stats.used_analytic_rayleigh,
             sharpened: stats.sharpened,
             timings,

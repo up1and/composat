@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,7 @@ use crate::error::{Result, ComposatError};
 use crate::reader::hsd::calibration::Calibrator;
 use crate::reader::hsd::discovery::{BandSegments, HsdSegmentFile};
 use crate::reader::hsd::header::skip_exact;
-use crate::reader::{validate_read_rect, BandAccessPattern, BandSource, RowStripStream, StripRef};
+use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{
     AtomicStoreStats, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
     CACHE_BLOCK_ROWS,
@@ -32,8 +32,8 @@ enum SegmentBacking {
     },
 }
 
-/// Himawari HSD `BandSource` supporting both zero-temp-file sequential streaming
-/// and single-decompression random reads backed by `SharedBlockCache`.
+/// Himawari HSD `BandSource` supporting single-decompression random reads backed by
+/// `SharedBlockCache`.
 pub struct HsdBandSource {
     meta: BandMeta,
     segs: BandSegments,
@@ -244,7 +244,7 @@ impl BandSource for HsdBandSource {
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
         let width = self.segs.width();
         let height = self.segs.height();
-        if !validate_read_rect(&self.mode, &self.meta.key, width, height, x, y, w, h, dst.len())? {
+        if !validate_read_rect(&self.meta.key, width, height, x, y, w, h, dst.len())? {
             return Ok(());
         }
 
@@ -332,22 +332,6 @@ impl BandSource for HsdBandSource {
         Ok(())
     }
 
-    fn stream_rows(&self, strip_rows: usize) -> Option<Result<Box<dyn RowStripStream>>> {
-        if strip_rows == 0 {
-            return Some(Err(ComposatError::Store("strip_rows must be > 0".to_string())));
-        }
-        if !self.segs.is_contiguous() {
-            return Some(Err(ComposatError::Store(format!(
-                "sequential streaming requires contiguous HSD segments for {}",
-                self.meta.key
-            ))));
-        }
-        Some(Ok(Box::new(HsdStripStream::new(
-            self.segs.clone(),
-            strip_rows,
-        ))))
-    }
-
     fn build_calibrator(
         &self,
         mode: CalibMode,
@@ -355,103 +339,6 @@ impl BandSource for HsdBandSource {
     ) -> Result<CalibrationLut> {
         let cal = Calibrator::from_header_with_target(self.segs.first_header(), mode, target)?;
         Ok(cal.build_lut())
-    }
-}
-
-/// Zero-temp-file sequential strip reader across all segments of an HSD band.
-pub struct HsdStripStream {
-    segs: BandSegments,
-    strip_rows: usize,
-    seg_idx: usize,
-    seg_reader: Option<Box<dyn Read>>,
-    seg_rows_remaining: usize,
-    seg_byte_order: ByteOrder,
-    current_y: usize,
-    raw_row_buf: Vec<u8>,
-    out_buf: Vec<u16>,
-}
-
-impl HsdStripStream {
-    pub fn new(segs: BandSegments, strip_rows: usize) -> Self {
-        let width = segs.width();
-        let byte_order = segs.first_header().byte_order();
-        Self {
-            segs,
-            strip_rows,
-            seg_idx: 0,
-            seg_reader: None,
-            seg_rows_remaining: 0,
-            seg_byte_order: byte_order,
-            current_y: 0,
-            raw_row_buf: vec![0u8; width * 2],
-            out_buf: Vec::with_capacity(width * strip_rows),
-        }
-    }
-}
-
-impl RowStripStream for HsdStripStream {
-    #[inline]
-    fn width(&self) -> usize {
-        self.segs.width()
-    }
-
-    #[inline]
-    fn height(&self) -> usize {
-        self.segs.height()
-    }
-
-    fn next_strip(&mut self) -> Result<Option<StripRef<'_>>> {
-        let width = self.segs.width();
-        let height = self.segs.height();
-        if self.current_y >= height {
-            return Ok(None);
-        }
-
-        let start_row = self.current_y;
-        let rows_to_read = (height - start_row).min(self.strip_rows);
-        self.out_buf.resize(width * rows_to_read, 0);
-
-        for r in 0..rows_to_read {
-            while self.seg_rows_remaining == 0 {
-                // Close previous segment decoder immediately before opening the next one.
-                self.seg_reader = None;
-                let Some(seg) = self.segs.segments().get(self.seg_idx) else {
-                    return Err(ComposatError::Store(format!(
-                        "unexpected end of segments for {} at row {}",
-                        self.segs.band(),
-                        start_row + r
-                    )));
-                };
-                self.seg_idx += 1;
-                let mut file = File::open(&seg.path)?;
-                let data_offset = seg.header.data_offset();
-                let reader: Box<dyn Read> = if seg.is_bzip2 {
-                    let mut dec = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, file));
-                    skip_exact(&mut dec, data_offset as u64)?;
-                    Box::new(dec)
-                } else {
-                    file.seek(SeekFrom::Start(data_offset as u64))?;
-                    Box::new(BufReader::with_capacity(128 * 1024, file))
-                };
-                self.seg_reader = Some(reader);
-                self.seg_rows_remaining = seg.header.data.num_lines as usize;
-                self.seg_byte_order = seg.header.byte_order();
-            }
-
-            let reader = self.seg_reader.as_mut().expect("segment reader open");
-            reader.read_exact(&mut self.raw_row_buf)?;
-            let dst = &mut self.out_buf[r * width..(r + 1) * width];
-            self.seg_byte_order.decode_u16_slice(&self.raw_row_buf, dst);
-            self.seg_rows_remaining -= 1;
-        }
-
-        self.current_y += rows_to_read;
-        Ok(Some(StripRef {
-            start_row,
-            rows: rows_to_read,
-            width,
-            counts: &self.out_buf,
-        }))
     }
 }
 
@@ -510,6 +397,7 @@ fn positioned_read_exact(file: &File, offset: u64, mut buf: &mut [u8]) -> std::i
 
 #[cfg(not(any(windows, unix)))]
 fn positioned_read_exact(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
     let mut f = file.try_clone()?;
     f.seek(SeekFrom::Start(offset))?;
     f.read_exact(buf)

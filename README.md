@@ -162,8 +162,7 @@ Use `--format gray8` / `--format float32` for explicit single-band output, `--fo
 | `--size` | Target raster size `WxH` | derived from `--resolution` |
 | `--method` | Resampling kernel: `nearest` / `bilinear` | `bilinear` |
 | `--compression` | Codec: `deflate` / `zstd` / `lzw` / `none` (NetCDF supports `deflate` and `none`; ignored by PNG/WebP) | `deflate` |
-| `--layout` | Block layout: `tiled` / `stripped` (PNG normalizes to `stripped`; NetCDF aligns HDF5 chunks to block size) | `tiled` (`stripped` with `--streaming`) |
-| `--streaming` | Zero-temp-file sequential streaming for native GEOS HSD (implies `--layout stripped`) | `false` |
+| `--layout` | Block layout: `tiled` / `stripped` (PNG normalizes to `stripped`; NetCDF aligns HDF5 chunks to block size) | `tiled` |
 | `--tile-size` | Tile edge size (multiple of 16) or strip height in rows | `512` |
 | `--format` | Output pixel format: `auto` / `rgba8` / `rgb8` / `gray8` / `float32` (`auto` picks `gray8` for uncolored single bands and `rgba8` for RGB, colormapped, or WebP; `gray8`/`float32` require single band) | `auto` |
 | `--nodata` | `GDAL_NODATA` value in `rgb8` and `gray8` modes | `0` |

@@ -17,12 +17,11 @@ use crate::geo::{
     CrsDescriptor, SatellitePosition, SolarPosition, TileAngles, DEFAULT_ANGLE_COARSE_STEP,
 };
 use crate::modifier::{RayleighBandSet, RayleighMode};
-use crate::reader::BandAccessPattern;
 use crate::recipe::CompositeRecipe;
 use crate::resample::{
     BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy, TileCoordMap, TileRect,
 };
-use crate::store::{BandStore, BandStoreMode};
+use crate::store::BandStore;
 use crate::writer::{ImageWriter, TiffLayout};
 
 /// Resolve effective worker thread count (`0` = auto, clamped to `1..=8`).
@@ -82,7 +81,6 @@ pub struct RenderStats {
     pub tiles_written: usize,
     pub width: usize,
     pub height: usize,
-    pub used_native_streaming: bool,
     pub used_analytic_rayleigh: bool,
     pub sharpened: bool,
     pub prepare_elapsed: Duration,
@@ -116,7 +114,7 @@ struct RenderedTile {
     bytes: Vec<u8>,
 }
 
-/// Shared immutable inputs for evaluating one tile/strip across tiled and streaming modes.
+/// Shared immutable inputs for evaluating one tile/strip.
 #[derive(Copy, Clone)]
 struct TileEvalEnv<'a> {
     recipe: &'a CompositeRecipe,
@@ -272,36 +270,6 @@ impl TileScheduler {
             sun_earth_distance_au,
             format: options.format,
         };
-
-        // Zero-temp-file fast path for stripped native GEOS same-resolution streaming.
-        let all_native_direct = band_resamplers
-            .iter()
-            .all(|r| r.strategy_for(target_area) == ResampleStrategy::NativeDirect);
-        if let TiffLayout::Stripped { rows_per_strip } = options.layout {
-            if all_native_direct
-                && matches!(store.mode(), BandStoreMode::NativeStreaming)
-                && dataset.access_pattern() == BandAccessPattern::SequentialSegments
-            {
-                let prepare_elapsed = t_prep.elapsed();
-                let t_render = Instant::now();
-                let mut stats = Self::render_native_streaming(
-                    store,
-                    rows_per_strip,
-                    options.calib_mode,
-                    &eval_env,
-                    used_analytic_rayleigh,
-                    writer.as_mut(),
-                )?;
-                let t_fin = Instant::now();
-                let render_elapsed = t_fin.saturating_duration_since(t_render);
-                writer.finish()?;
-                let finalize_elapsed = t_fin.elapsed();
-                stats.prepare_elapsed = prepare_elapsed;
-                stats.render_elapsed = render_elapsed;
-                stats.finalize_elapsed = finalize_elapsed;
-                return Ok(stats);
-            }
-        }
 
         let width = target_area.width();
         let height = target_area.height();
@@ -501,102 +469,11 @@ impl TileScheduler {
             tiles_written: written,
             width,
             height,
-            used_native_streaming: false,
             used_analytic_rayleigh,
             sharpened: enable_sharpen,
             prepare_elapsed,
             render_elapsed,
             finalize_elapsed,
-        })
-    }
-
-    fn render_native_streaming(
-        store: &BandStore,
-        rows_per_strip: usize,
-        calib_mode: CalibMode,
-        eval_env: &TileEvalEnv<'_>,
-        used_analytic_rayleigh: bool,
-        writer: &mut dyn ImageWriter,
-    ) -> Result<RenderStats> {
-        let width = eval_env.target_area.width();
-        let height = eval_env.target_area.height();
-        let bpp = eval_env.format.bytes_per_pixel();
-        let calib_target = eval_env.recipe.calibration_target();
-
-        let mut streams = Vec::with_capacity(eval_env.required_bands.len());
-        let mut luts = Vec::with_capacity(eval_env.required_bands.len());
-        for band in eval_env.required_bands {
-            let source = store.open_band(band)?;
-            luts.push(source.build_calibrator(calib_mode, calib_target)?);
-            streams.push(store.stream_rows(band, rows_per_strip)?);
-        }
-
-        let mut band_planes = vec![Vec::<f32>::new(); eval_env.required_bands.len()];
-        let mut comp_scratch = CompositeScratch::new();
-        let mut angles_buf = TileAngles::new();
-        let mut out_bytes = Vec::new();
-        let mut strip_idx = 0usize;
-        let mut cur_y = 0usize;
-
-        loop {
-            let mut active_rows = None;
-            for (bi, stream) in streams.iter_mut().enumerate() {
-                match stream.next_strip()? {
-                    Some(strip) => {
-                        let px_count = strip.counts.len();
-                        band_planes[bi].resize(px_count, 0.0);
-                        luts[bi].calibrate_slice(strip.counts, &mut band_planes[bi][..px_count]);
-                        if let Some(prev) = active_rows {
-                            if prev != strip.rows {
-                                return Err(ComposatError::Store(format!(
-                                    "stream strip height mismatch: {prev} vs {}",
-                                    strip.rows
-                                )));
-                            }
-                        } else {
-                            active_rows = Some(strip.rows);
-                        }
-                    }
-                    None => {
-                        if active_rows.is_some() {
-                            return Err(ComposatError::Store(format!(
-                                "band {} ended early at strip {strip_idx}",
-                                eval_env.required_bands[bi]
-                            )));
-                        }
-                    }
-                }
-            }
-
-            let Some(rows) = active_rows else {
-                break;
-            };
-
-            let px_count = width * rows;
-            out_bytes.resize(px_count * bpp, 0);
-            let rect = TileRect::new(0, cur_y, width, rows);
-            eval_env.eval_rect(
-                rect,
-                &band_planes,
-                &mut angles_buf,
-                &mut comp_scratch,
-                &mut out_bytes,
-            )?;
-            writer.write_tile(0, strip_idx, width, rows, &out_bytes)?;
-            strip_idx += 1;
-            cur_y += rows;
-        }
-
-        Ok(RenderStats {
-            tiles_written: strip_idx,
-            width,
-            height,
-            used_native_streaming: true,
-            used_analytic_rayleigh,
-            sharpened: eval_env.enable_sharpen,
-            prepare_elapsed: Duration::ZERO,
-            render_elapsed: Duration::ZERO,
-            finalize_elapsed: Duration::ZERO,
         })
     }
 }
@@ -826,7 +703,7 @@ mod tests {
             fail_after_y0,
         });
         let dataset = Arc::new(MockDataset { meta, source });
-        let store = BandStore::new(dataset, BandStoreMode::auto());
+        let store = BandStore::new(dataset, crate::store::BandStoreMode::auto());
         let recipe = CompositeRecipe {
             name: "mock_b13".to_string(),
             description: "mock single band".to_string(),

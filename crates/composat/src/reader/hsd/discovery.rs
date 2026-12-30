@@ -387,10 +387,6 @@ impl SatelliteDataset for HsdDataset {
             .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
     }
 
-    fn band_supports_streaming(&self, band: &BandKey) -> bool {
-        self.band(band).map(|s| s.is_contiguous()).unwrap_or(false)
-    }
-
     #[inline]
     fn access_pattern(&self) -> BandAccessPattern {
         BandAccessPattern::SequentialSegments
