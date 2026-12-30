@@ -189,7 +189,8 @@ impl FromStr for CalibMode {
 }
 
 /// Radiometric calibration output quantity selector.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CalibrationTarget {
     /// Default physical unit (`%` reflectance for VNIR, `K` brightness temperature for IR).
     #[default]

@@ -2,10 +2,17 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::enhancer::{
-    ChannelStretch, Colormap, ColormapSegmentSpec, EnhancementPreset, PiecewiseLinearStretch,
-};
-use crate::error::{ComposatError, Result};
+use super::types::ModifierKind;
+use crate::band::CalibrationTarget;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CompositeType {
+    RgbDiff,
+    SingleBand,
+    TrueColor,
+    DayNight,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,26 +46,37 @@ pub(super) struct RecipeFile {
 pub(super) struct RawStretchParams {
     pub(super) min: f32,
     pub(super) max: f32,
-    #[serde(default = "default_gamma")]
-    pub(super) gamma: f32,
+    pub(super) gamma: Option<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawEnhancementSpec {
-    pub(super) kind: String,
-    #[serde(default)]
-    pub(super) description: String,
-    pub(super) min: Option<f32>,
-    pub(super) max: Option<f32>,
-    pub(super) gamma: Option<f32>,
-    pub(super) xp: Option<Vec<f32>>,
-    pub(super) fp: Option<Vec<f32>>,
-    pub(super) reference_scale_factor: Option<f32>,
-    pub(super) palettes: Option<Vec<RawPaletteSegment>>,
-    pub(super) red: Option<RawStretchParams>,
-    pub(super) green: Option<RawStretchParams>,
-    pub(super) blue: Option<RawStretchParams>,
+pub(super) struct RawPaletteSegment {
+    pub(super) colors: String,
+    pub(super) min_value: f32,
+    pub(super) max_value: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RawEnhancementSpec {
+    Linear { #[serde(default)] description: String, min: f32, max: f32, gamma: Option<f32> },
+    CiraStretch { #[serde(default)] description: String },
+    PiecewiseLinear {
+        #[serde(default)] description: String,
+        xp: Option<Vec<f32>>,
+        fp: Option<Vec<f32>>,
+        min: Option<f32>,
+        max: Option<f32>,
+        reference_scale_factor: Option<f32>,
+    },
+    Colormap { #[serde(default)] description: String, palettes: Vec<RawPaletteSegment> },
+    PerChannel {
+        #[serde(default)] description: String,
+        red: RawStretchParams,
+        green: RawStretchParams,
+        blue: RawStretchParams,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -71,8 +89,7 @@ pub(super) enum RawEnhancementRef {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawSharpenSpec {
-    #[serde(default = "default_true")]
-    pub(super) enabled: bool,
+    pub(super) enabled: Option<bool>,
     pub(super) high_res_band: Option<String>,
     pub(super) max_ratio: Option<f32>,
     pub(super) min_ratio: Option<f32>,
@@ -80,68 +97,105 @@ pub(super) struct RawSharpenSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawNightLayerSpec {
-    pub(super) kind: String,
-    // night_ir_alpha fields
-    pub(super) red: Option<RawChannelSpec>,
-    pub(super) green: Option<RawChannelSpec>,
-    pub(super) blue: Option<RawChannelSpec>,
-    pub(super) alpha: Option<RawChannelSpec>,
-    pub(super) background_rgb: Option<[f32; 3]>,
-    // geo_color_night fields
-    pub(super) low_btd: Option<String>,
-    pub(super) window_band: Option<String>,
-    pub(super) low_range: Option<[f32; 2]>,
-    pub(super) low_gamma: Option<f32>,
-    pub(super) low_min_bt_k: Option<f32>,
-    pub(super) low_color_rgb: Option<[f32; 3]>,
-    pub(super) high_bt_min_limits: Option<[f32; 2]>,
-    pub(super) high_lat_limits: Option<[f32; 2]>,
-    pub(super) high_bt_max: Option<f32>,
-    pub(super) high_gamma: Option<f32>,
-    pub(super) high_stretch_min: Option<f32>,
-    pub(super) high_stretch_max: Option<f32>,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RawNightLayerSpec {
+    NightIrAlpha {
+        red: RawChannelSpec,
+        green: RawChannelSpec,
+        blue: RawChannelSpec,
+        alpha: RawChannelSpec,
+        background_rgb: Option<[f32; 3]>,
+    },
+    GeoColorNight {
+        low_btd: String,
+        window_band: String,
+        low_range: Option<[f32; 2]>,
+        low_gamma: Option<f32>,
+        low_min_bt_k: Option<f32>,
+        low_color_rgb: Option<[f32; 3]>,
+        high_bt_min_limits: Option<[f32; 2]>,
+        high_lat_limits: Option<[f32; 2]>,
+        high_bt_max: Option<f32>,
+        high_gamma: Option<f32>,
+        high_stretch_min: Option<f32>,
+        high_stretch_max: Option<f32>,
+        background_rgb: Option<[f32; 3]>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RawTaggedChannel {
+    NirReflectance {
+        nir: String,
+        thermal: String,
+        co2: Option<String>,
+        sunz_threshold: Option<f32>,
+        masking_limit: Option<f32>,
+        min: Option<f32>,
+        max: Option<f32>,
+        gamma: Option<f32>,
+        #[serde(default)]
+        modifiers: Vec<ModifierKind>,
+    },
+    HybridGreen { base: String, nir: String, fraction: Option<f32>, modifiers: Option<Vec<ModifierKind>> },
+    NdviHybridGreen {
+        base: String,
+        red: String,
+        nir: String,
+        ndvi_min: Option<f32>,
+        ndvi_max: Option<f32>,
+        limits: Option<[f32; 2]>,
+        strength: Option<f32>,
+        modifiers: Option<Vec<ModifierKind>>,
+    },
+    SyntheticGreen {
+        red: String,
+        nir: String,
+        blue: String,
+        weights: Option<[f32; 3]>,
+        modifiers: Option<Vec<ModifierKind>>,
+    },
+}
+
+/// Intentionally omits `kind` so invalid `kind` values fail both variants under `deny_unknown_fields`.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawPaletteSegment {
-    pub(super) colors: String,
-    pub(super) min_value: f32,
-    pub(super) max_value: f32,
+pub(super) struct RawPlainChannel {
+    pub(super) expr: Option<String>,
+    pub(super) band: Option<String>,
+    pub(super) min: Option<f32>,
+    pub(super) max: Option<f32>,
+    pub(super) gamma: Option<f32>,
+    pub(super) modifiers: Option<Vec<ModifierKind>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RawChannelSpec {
+    Tagged(RawTaggedChannel),
+    Plain(RawPlainChannel),
 }
 
 macro_rules! define_raw_composite_spec {
     ( $( $(#[$meta:meta])* $field:ident : $ty:ty ),* $(,)? ) => {
         #[derive(Clone, Debug, Default, Deserialize)]
         #[serde(deny_unknown_fields)]
-        pub(super) struct RawCompositeSpec {
-            $(
-                $(#[$meta])*
-                pub(super) $field: Option<$ty>,
-            )*
-        }
-
+        pub(super) struct RawCompositeSpec { $( $(#[$meta])* pub(super) $field: Option<$ty>, )* }
         impl RawCompositeSpec {
             pub(super) fn apply_patch(&mut self, patch: Self) {
-                $(
-                    if patch.$field.is_some() {
-                        self.$field = patch.$field;
-                    }
-                )*
+                $( if patch.$field.is_some() { self.$field = patch.$field; } )*
             }
         }
     };
 }
 
 define_raw_composite_spec! {
-    #[serde(rename = "type")]
-    kind: String,
+    #[serde(rename = "type")] kind: CompositeType,
     description: String,
     native_resolution_m: u32,
-    calibration: String,
-    modifiers: Vec<String>,
+    calibration: CalibrationTarget,
+    modifiers: Vec<ModifierKind>,
     day: String,
     red: RawChannelSpec,
     green: RawChannelSpec,
@@ -155,162 +209,18 @@ define_raw_composite_spec! {
     sunz_reduce_limit: f32,
     sunz_reduce_max_sza: f32,
     sunz_reduce_strength: f32,
-    // day_night fields
     lim_low: f32,
     lim_high: f32,
     night: RawNightLayerSpec,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawChannelSpec {
-    pub(super) expr: Option<String>,
-    pub(super) min: Option<f32>,
-    pub(super) max: Option<f32>,
-    pub(super) gamma: Option<f32>,
-    pub(super) band: Option<String>,
-    pub(super) kind: Option<String>,
-    pub(super) base: Option<String>,
-    pub(super) red: Option<String>,
-    pub(super) blue: Option<String>,
-    pub(super) nir: Option<String>,
-    pub(super) thermal: Option<String>,
-    pub(super) co2: Option<String>,
-    pub(super) weights: Option<[f32; 3]>,
-    pub(super) sunz_threshold: Option<f32>,
-    pub(super) masking_limit: Option<f32>,
-    pub(super) fraction: Option<f32>,
-    pub(super) ndvi_min: Option<f32>,
-    pub(super) ndvi_max: Option<f32>,
-    pub(super) limits: Option<[f32; 2]>,
-    pub(super) strength: Option<f32>,
-    pub(super) modifiers: Option<Vec<String>>,
-}
-
-fn default_gamma() -> f32 {
-    1.0
-}
-
-fn default_true() -> bool {
-    true
-}
-
-pub(super) fn validate_stretch(label: &str, stretch: ChannelStretch) -> Result<ChannelStretch> {
-    if !stretch.min.is_finite() || !stretch.max.is_finite() {
-        return Err(ComposatError::Recipe(format!(
-            "{label}: min/max must be finite (got min={}, max={})",
-            stretch.min, stretch.max
-        )));
+impl RawCompositeSpec {
+    pub(super) fn has_inline_tc(&self) -> bool {
+        self.red.is_some() || self.green.is_some() || self.blue.is_some()
+            || self.modifiers.is_some() || self.atmosphere.is_some()
+            || self.sharpen.is_some() || self.enhancement.is_some()
+            || self.sunz_correction_limit.is_some() || self.sunz_max_sza.is_some()
+            || self.sunz_reduce_limit.is_some() || self.sunz_reduce_max_sza.is_some()
+            || self.sunz_reduce_strength.is_some()
     }
-    if (stretch.max - stretch.min).abs() == 0.0 {
-        return Err(ComposatError::Recipe(format!(
-            "{label}: min and max must differ (both {})",
-            stretch.min
-        )));
-    }
-    if !stretch.gamma.is_finite() || stretch.gamma <= 0.0 {
-        return Err(ComposatError::Recipe(format!(
-            "{label}: gamma must be finite and > 0 (got {})",
-            stretch.gamma
-        )));
-    }
-    Ok(stretch)
-}
-
-pub(super) fn parse_enhancement_spec(label: &str, raw: &RawEnhancementSpec) -> Result<EnhancementPreset> {
-    match raw.kind.trim() {
-        "linear" => {
-            let min = raw.min.ok_or_else(|| {
-                ComposatError::Recipe(format!("{label}: linear enhancement requires 'min'"))
-            })?;
-            let max = raw.max.ok_or_else(|| {
-                ComposatError::Recipe(format!("{label}: linear enhancement requires 'max'"))
-            })?;
-            let stretch = validate_stretch(
-                label,
-                ChannelStretch {
-                    min,
-                    max,
-                    gamma: raw.gamma.unwrap_or(1.0),
-                },
-            )?;
-            Ok(EnhancementPreset::Linear(stretch))
-        }
-        "cira_stretch" => Ok(EnhancementPreset::CiraStretch),
-        "piecewise_linear" => {
-            let pw = match (&raw.xp, &raw.fp) {
-                (Some(xp), Some(fp)) => PiecewiseLinearStretch::new(
-                    xp.clone(),
-                    fp.clone(),
-                    raw.min.unwrap_or(0.0),
-                    raw.max.unwrap_or(100.0),
-                    raw.reference_scale_factor.unwrap_or(255.0),
-                )?,
-                (None, None) => PiecewiseLinearStretch::crefl_true_color(),
-                _ => {
-                    return Err(ComposatError::Recipe(format!(
-                        "{label}: piecewise_linear requires both 'xp' and 'fp' (or neither for default)"
-                    )));
-                }
-            };
-            Ok(EnhancementPreset::PiecewiseLinear(pw))
-        }
-        "colormap" => {
-            let raw_pals = raw.palettes.as_ref().ok_or_else(|| {
-                ComposatError::Recipe(format!("{label}: colormap enhancement requires 'palettes'"))
-            })?;
-            let segments: Vec<ColormapSegmentSpec> = raw_pals
-                .iter()
-                .map(|p| ColormapSegmentSpec {
-                    palette: p.colors.clone(),
-                    min_value: p.min_value,
-                    max_value: p.max_value,
-                })
-                .collect();
-            let colormap = Colormap::from_segments(&segments)?;
-            Ok(EnhancementPreset::Colormap(colormap))
-        }
-        "per_channel" => {
-            let conv = |ch: &str, p: Option<&RawStretchParams>| -> Result<ChannelStretch> {
-                let p = p.ok_or_else(|| {
-                    ComposatError::Recipe(format!(
-                        "{label}: per_channel enhancement requires '{ch}'"
-                    ))
-                })?;
-                validate_stretch(
-                    &format!("{label}.{ch}"),
-                    ChannelStretch {
-                        min: p.min,
-                        max: p.max,
-                        gamma: p.gamma,
-                    },
-                )
-            };
-            Ok(EnhancementPreset::PerChannel {
-                red: conv("red", raw.red.as_ref())?,
-                green: conv("green", raw.green.as_ref())?,
-                blue: conv("blue", raw.blue.as_ref())?,
-            })
-        }
-        other => Err(ComposatError::Recipe(format!(
-            "{label}: unknown enhancement kind '{other}' (expected 'linear', 'cira_stretch', 'piecewise_linear', 'colormap', or 'per_channel')"
-        ))),
-    }
-}
-
-pub(super) fn parse_inline_stretch(label: &str, raw: &RawChannelSpec) -> Result<ChannelStretch> {
-    let min = raw
-        .min
-        .ok_or_else(|| ComposatError::Recipe(format!("{label}: missing 'min'")))?;
-    let max = raw
-        .max
-        .ok_or_else(|| ComposatError::Recipe(format!("{label}: missing 'max'")))?;
-    validate_stretch(
-        label,
-        ChannelStretch {
-            min,
-            max,
-            gamma: raw.gamma.unwrap_or(1.0),
-        },
-    )
 }

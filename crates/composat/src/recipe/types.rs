@@ -2,13 +2,9 @@ use std::collections::BTreeSet;
 
 use super::expr::ChannelExpr;
 use crate::band::{BandKey, BandMeta, CalibrationTarget, PhysicalQuantity};
-use crate::enhancer::{
-    ChannelStretch, EnhancementPreset, PixelFormat, RgbEnhancement, ScalarEnhancement,
-};
+use crate::enhancer::{ChannelStretch, EnhancementPreset, PixelFormat, RgbEnhancement, ScalarEnhancement};
 use crate::error::{ComposatError, Result};
-use crate::modifier::{
-    RayleighConfig, SunZenithConfig, SunZenithReducerConfig, DEFAULT_ATMOSPHERE,
-};
+use crate::modifier::{RayleighConfig, SunZenithConfig, SunZenithReducerConfig, DEFAULT_ATMOSPHERE};
 use crate::reader::SatelliteDataset;
 
 /// A single physical channel definition (expression + optional angle-aware modifiers).
@@ -26,7 +22,8 @@ pub struct NightChannelSpec {
 }
 
 /// Modifier applied to solar channels inside a `true_color` composite.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModifierKind {
     SunzCorrected,
     RayleighCorrected,
@@ -44,31 +41,47 @@ pub struct TrueColorBandSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrueColorGreenSpec {
     Single(TrueColorBandSpec),
-    HybridGreen {
-        base: BandKey,
-        nir: BandKey,
-        fraction: f32,
-        modifiers: Vec<ModifierKind>,
-    },
+    HybridGreen { base: BandKey, nir: BandKey, fraction: f32, modifiers: Vec<ModifierKind> },
     NdviHybridGreen {
-        base: BandKey,
-        red: BandKey,
-        nir: BandKey,
-        ndvi_min: f32,
-        ndvi_max: f32,
-        limits: [f32; 2],
-        strength: f32,
+        base: BandKey, red: BandKey, nir: BandKey,
+        ndvi_min: f32, ndvi_max: f32, limits: [f32; 2], strength: f32,
         modifiers: Vec<ModifierKind>,
     },
-    /// Three-band synthetic green for sensors without a native ~0.51 um green band (ABI, AGRI).
-    /// `weights` are ordered `[w_red, w_nir, w_blue]`.
-    SyntheticGreen {
-        red: BandKey,
-        blue: BandKey,
-        nir: BandKey,
-        weights: [f32; 3],
-        modifiers: Vec<ModifierKind>,
-    },
+    /// Three-band synthetic green for sensors without a native ~0.51 um green band (`weights`: `[r, nir, b]`).
+    SyntheticGreen { red: BandKey, blue: BandKey, nir: BandKey, weights: [f32; 3], modifiers: Vec<ModifierKind> },
+}
+
+impl TrueColorGreenSpec {
+    fn modifiers(&self) -> &[ModifierKind] {
+        match self {
+            Self::Single(ch) => &ch.modifiers,
+            Self::HybridGreen { modifiers, .. }
+            | Self::NdviHybridGreen { modifiers, .. }
+            | Self::SyntheticGreen { modifiers, .. } => modifiers,
+        }
+    }
+
+    fn push_bands(&self, set: &mut BTreeSet<BandKey>) {
+        match self {
+            Self::Single(ch) => { set.insert(ch.band.clone()); }
+            Self::HybridGreen { base, nir, .. } => set.extend([base.clone(), nir.clone()]),
+            Self::NdviHybridGreen { base, red, nir, .. } => set.extend([base.clone(), red.clone(), nir.clone()]),
+            Self::SyntheticGreen { red, blue, nir, .. } => set.extend([red.clone(), blue.clone(), nir.clone()]),
+        }
+    }
+
+    fn push_rayleigh_bands(&self, set: &mut BTreeSet<BandKey>) {
+        if !self.modifiers().contains(&ModifierKind::RayleighCorrected) {
+            return;
+        }
+        match self {
+            Self::Single(ch) => { set.insert(ch.band.clone()); }
+            Self::HybridGreen { base, .. } => { set.insert(base.clone()); }
+            Self::NdviHybridGreen { base, red, .. } => set.extend([base.clone(), red.clone()]),
+            // Rayleigh applies to red and blue only, never to the NIR band.
+            Self::SyntheticGreen { red, blue, .. } => set.extend([red.clone(), blue.clone()]),
+        }
+    }
 }
 
 /// Configuration for optional high-resolution `RatioSharpenedRGB` spatial sharpening.
@@ -83,13 +96,7 @@ pub struct SharpenSpec {
 
 impl Default for SharpenSpec {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            high_res_band: BandKey::new(""),
-            max_ratio: 1.5,
-            min_ratio: 0.0,
-            min_low_res_refl: 1e-3,
-        }
+        Self { enabled: false, high_res_band: BandKey::new(""), max_ratio: 1.5, min_ratio: 0.0, min_low_res_refl: 1e-3 }
     }
 }
 
@@ -105,6 +112,25 @@ pub struct TrueColorSpec {
     pub rayleigh: RayleighConfig,
     pub sharpen: SharpenSpec,
     pub enhancement: RgbEnhancement,
+}
+
+impl TrueColorSpec {
+    fn push_required_bands(&self, set: &mut BTreeSet<BandKey>) {
+        set.extend([self.red.band.clone(), self.blue.band.clone()]);
+        self.green.push_bands(set);
+        if self.sharpen.enabled {
+            set.insert(self.sharpen.high_res_band.clone());
+        }
+    }
+
+    fn push_rayleigh_bands(&self, set: &mut BTreeSet<BandKey>) {
+        for ch in [&self.red, &self.blue] {
+            if ch.modifiers.contains(&ModifierKind::RayleighCorrected) {
+                set.insert(ch.band.clone());
+            }
+        }
+        self.green.push_rayleigh_bands(set);
+    }
 }
 
 /// Nighttime IR alpha-composited layer specification (e.g. `true_color_with_night_ir`).
@@ -146,18 +172,14 @@ impl NightLayerSpec {
     pub fn required_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
         match self {
-            Self::NightIrAlpha(spec) => {
-                for ch in [&spec.red, &spec.green, &spec.blue, &spec.alpha] {
-                    for b in ch.expr.required_bands() {
-                        set.insert(b);
-                    }
+            Self::NightIrAlpha(s) => {
+                for ch in [&s.red, &s.green, &s.blue, &s.alpha] {
+                    set.extend(ch.expr.required_bands());
                 }
             }
-            Self::GeoColorNight(spec) => {
-                for b in spec.low_btd.required_bands() {
-                    set.insert(b);
-                }
-                set.insert(spec.window_band.clone());
+            Self::GeoColorNight(s) => {
+                set.extend(s.low_btd.required_bands());
+                set.insert(s.window_band.clone());
             }
         }
         set.into_iter().collect()
@@ -176,16 +198,8 @@ pub struct DayNightSpec {
 /// Strongly-typed composite recipe variants.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompositeKind {
-    RgbDiff {
-        red: ChannelSpec,
-        green: ChannelSpec,
-        blue: ChannelSpec,
-        enhancement: RgbEnhancement,
-    },
-    SingleBand {
-        channel: ChannelSpec,
-        enhancement: ScalarEnhancement,
-    },
+    RgbDiff { red: ChannelSpec, green: ChannelSpec, blue: ChannelSpec, enhancement: RgbEnhancement },
+    SingleBand { channel: ChannelSpec, enhancement: ScalarEnhancement },
     TrueColor(TrueColorSpec),
     DayNight(DayNightSpec),
 }
@@ -210,70 +224,49 @@ pub struct CompositeRecipe {
 }
 
 impl CompositeRecipe {
-    /// True if this recipe has a single scalar physical channel (`CompositeKind::SingleBand`).
+    #[inline]
+    fn true_color(&self) -> Option<&TrueColorSpec> {
+        match &self.kind {
+            CompositeKind::TrueColor(spec) => Some(spec),
+            CompositeKind::DayNight(spec) => Some(&spec.day),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn is_single_band(&self) -> bool {
         matches!(self.kind, CompositeKind::SingleBand { .. })
     }
 
-    /// True if this recipe produces an uncolored 1-channel raster eligible for `Gray8`
-    /// (as opposed to [`is_single_band`](Self::is_single_band), which also includes colormapped single-band recipes).
     #[inline]
     pub fn is_scalar(&self) -> bool {
-        matches!(
-            &self.kind,
-            CompositeKind::SingleBand { enhancement, .. } if !enhancement.is_colormap()
-        )
+        matches!(&self.kind, CompositeKind::SingleBand { enhancement, .. } if !enhancement.is_colormap())
     }
 
     /// Validate that this recipe (and its enhancement) can be encoded in `format`.
     pub fn validate_format(&self, format: PixelFormat) -> Result<()> {
-        match format {
-            PixelFormat::Float32 => match &self.kind {
-                CompositeKind::SingleBand { .. } => Ok(()),
-                _ => Err(ComposatError::Recipe(format!(
-                    "composite '{}' is multi-band and cannot be encoded as Float32",
-                    self.name
-                ))),
-            },
-            PixelFormat::Gray8 { .. } => match &self.kind {
-                CompositeKind::SingleBand { enhancement, .. } if enhancement.is_colormap() => {
-                    Err(ComposatError::Recipe(format!(
-                        "composite '{}' uses a colormap enhancement and cannot be encoded as Gray8",
-                        self.name
-                    )))
-                }
-                CompositeKind::SingleBand { .. } => Ok(()),
-                _ => Err(ComposatError::Recipe(format!(
-                    "composite '{}' is multi-band and cannot be encoded as Gray8",
-                    self.name
-                ))),
-            },
-            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => Ok(()),
+        match (format, &self.kind) {
+            (PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. }, _)
+            | (PixelFormat::Float32, CompositeKind::SingleBand { .. }) => Ok(()),
+            (PixelFormat::Gray8 { .. }, CompositeKind::SingleBand { enhancement, .. })
+                if !enhancement.is_colormap() => Ok(()),
+            (PixelFormat::Gray8 { .. }, CompositeKind::SingleBand { .. }) => Err(ComposatError::Recipe(format!(
+                "composite '{}' uses a colormap enhancement and cannot be encoded as Gray8", self.name
+            ))),
+            (fmt, _) => Err(ComposatError::Recipe(format!(
+                "composite '{}' is multi-band and cannot be encoded as {fmt:?}", self.name
+            ))),
         }
     }
 
     /// Return a clone of this recipe with its visual enhancement replaced by `preset`.
-    /// For `DayNight` composites, replaces the daytime `TrueColorSpec` enhancement.
-    pub fn with_enhancement(
-        &self,
-        preset_name: &str,
-        preset: &EnhancementPreset,
-    ) -> Result<Self> {
+    pub fn with_enhancement(&self, preset_name: &str, preset: &EnhancementPreset) -> Result<Self> {
         let mut cloned = self.clone();
         match &mut cloned.kind {
-            CompositeKind::SingleBand { enhancement, .. } => {
-                *enhancement = preset.to_scalar(preset_name)?;
-            }
-            CompositeKind::RgbDiff { enhancement, .. } => {
-                *enhancement = preset.to_rgb(preset_name)?;
-            }
-            CompositeKind::TrueColor(spec) => {
-                spec.enhancement = preset.to_rgb(preset_name)?;
-            }
-            CompositeKind::DayNight(spec) => {
-                spec.day.enhancement = preset.to_rgb(preset_name)?;
-            }
+            CompositeKind::SingleBand { enhancement, .. } => *enhancement = preset.to_scalar(preset_name)?,
+            CompositeKind::RgbDiff { enhancement, .. } => *enhancement = preset.to_rgb(preset_name)?,
+            CompositeKind::TrueColor(spec) => spec.enhancement = preset.to_rgb(preset_name)?,
+            CompositeKind::DayNight(spec) => spec.day.enhancement = preset.to_rgb(preset_name)?,
         }
         Ok(cloned)
     }
@@ -281,24 +274,15 @@ impl CompositeRecipe {
     /// Build a single-band recipe for any discovered satellite band using its `BandMeta`.
     pub fn for_band_meta(meta: &BandMeta) -> Self {
         let (min, max) = match meta.quantity {
-            PhysicalQuantity::ReflectancePercent => (0.0, 100.0),
-            PhysicalQuantity::Radiance => (0.0, 100.0),
-            PhysicalQuantity::BrightnessTemperatureK => {
-                let wl = meta.central_wavelength_um;
-                if (3.0..5.0).contains(&wl) {
-                    (330.0, 200.0)
-                } else if (5.5..6.6).contains(&wl) {
-                    (260.0, 195.0)
-                } else if (6.6..7.1).contains(&wl) {
-                    (275.0, 200.0)
-                } else if (7.1..8.0).contains(&wl) {
-                    (285.0, 205.0)
-                } else if (9.0..10.0).contains(&wl) || wl >= 12.8 {
-                    (290.0, 195.0)
-                } else {
-                    (320.0, 190.0)
-                }
-            }
+            PhysicalQuantity::ReflectancePercent | PhysicalQuantity::Radiance => (0.0, 100.0),
+            PhysicalQuantity::BrightnessTemperatureK => match meta.central_wavelength_um {
+                wl if (3.0..5.0).contains(&wl) => (330.0, 200.0),
+                wl if (5.5..6.6).contains(&wl) => (260.0, 195.0),
+                wl if (6.6..7.1).contains(&wl) => (275.0, 200.0),
+                wl if (7.1..8.0).contains(&wl) => (285.0, 205.0),
+                wl if (9.0..10.0).contains(&wl) || wl >= 12.8 => (290.0, 195.0),
+                _ => (320.0, 190.0),
+            },
         };
         Self {
             name: meta.key.as_str().to_string(),
@@ -306,10 +290,7 @@ impl CompositeRecipe {
             native_resolution_m: Some(meta.nominal_resolution_m),
             calibration: CalibrationTarget::Physical,
             kind: CompositeKind::SingleBand {
-                channel: ChannelSpec {
-                    expr: ChannelExpr::Band(meta.key.clone()),
-                    modifiers: Vec::new(),
-                },
+                channel: ChannelSpec { expr: ChannelExpr::Band(meta.key.clone()), modifiers: Vec::new() },
                 enhancement: ScalarEnhancement::Linear(ChannelStretch::new(min, max, 1.0)),
             },
         }
@@ -318,55 +299,15 @@ impl CompositeRecipe {
     /// Sorted, deduplicated list of all input bands required by this composite.
     pub fn required_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
-        fn insert_tc_bands(spec: &TrueColorSpec, set: &mut BTreeSet<BandKey>) {
-            set.insert(spec.red.band.clone());
-            match &spec.green {
-                TrueColorGreenSpec::Single(ch) => {
-                    set.insert(ch.band.clone());
-                }
-                TrueColorGreenSpec::HybridGreen { base, nir, .. } => {
-                    set.insert(base.clone());
-                    set.insert(nir.clone());
-                }
-                TrueColorGreenSpec::NdviHybridGreen { base, red, nir, .. } => {
-                    set.insert(base.clone());
-                    set.insert(red.clone());
-                    set.insert(nir.clone());
-                }
-                TrueColorGreenSpec::SyntheticGreen { red, blue, nir, .. } => {
-                    set.insert(red.clone());
-                    set.insert(blue.clone());
-                    set.insert(nir.clone());
-                }
-            }
-            set.insert(spec.blue.band.clone());
-            if spec.sharpen.enabled {
-                set.insert(spec.sharpen.high_res_band.clone());
-            }
-        }
         match &self.kind {
-            CompositeKind::RgbDiff {
-                red, green, blue, ..
-            } => {
-                for ch in [red, green, blue] {
-                    for b in ch.expr.required_bands() {
-                        set.insert(b);
-                    }
-                }
+            CompositeKind::RgbDiff { red, green, blue, .. } => {
+                for ch in [red, green, blue] { set.extend(ch.expr.required_bands()); }
             }
-            CompositeKind::SingleBand { channel, .. } => {
-                for b in channel.expr.required_bands() {
-                    set.insert(b);
-                }
-            }
-            CompositeKind::TrueColor(spec) => {
-                insert_tc_bands(spec, &mut set);
-            }
+            CompositeKind::SingleBand { channel, .. } => set.extend(channel.expr.required_bands()),
+            CompositeKind::TrueColor(spec) => spec.push_required_bands(&mut set),
             CompositeKind::DayNight(spec) => {
-                insert_tc_bands(&spec.day, &mut set);
-                for b in spec.night.required_bands() {
-                    set.insert(b);
-                }
+                spec.day.push_required_bands(&mut set);
+                set.extend(spec.night.required_bands());
             }
         }
         set.into_iter().collect()
@@ -374,143 +315,53 @@ impl CompositeRecipe {
 
     /// Return the 3.7–3.9 um NIR band referenced by a `NirReflectance` channel expression, if any.
     pub fn nir_reflectance_band(&self) -> Option<&BandKey> {
-        fn find_in_expr(expr: &ChannelExpr) -> Option<&BandKey> {
+        fn find(expr: &ChannelExpr) -> Option<&BandKey> {
             match expr {
                 ChannelExpr::NirReflectance { nir_band, .. } => Some(nir_band),
                 _ => None,
             }
         }
         match &self.kind {
-            CompositeKind::RgbDiff {
-                red, green, blue, ..
-            } => find_in_expr(&red.expr)
-                .or_else(|| find_in_expr(&green.expr))
-                .or_else(|| find_in_expr(&blue.expr)),
-            CompositeKind::SingleBand { channel, .. } => find_in_expr(&channel.expr),
+            CompositeKind::RgbDiff { red, green, blue, .. } => [red, green, blue].into_iter().find_map(|c| find(&c.expr)),
+            CompositeKind::SingleBand { channel, .. } => find(&channel.expr),
             CompositeKind::TrueColor(_) | CompositeKind::DayNight(_) => None,
         }
     }
 
-    /// Calibration target (`Physical` by default, `Radiance` for e.g. `fire_temperature`).
-    pub fn calibration_target(&self) -> CalibrationTarget {
-        self.calibration
-    }
+    #[inline]
+    pub fn calibration_target(&self) -> CalibrationTarget { self.calibration }
 
     /// True if any modifier, NIR reflectance, or day/night blending requires observation angles.
     pub fn requires_angles(&self) -> bool {
         match &self.kind {
-            CompositeKind::RgbDiff {
-                red, green, blue, ..
-            } => [red, green, blue]
-                .iter()
-                .any(|ch| ch.expr.requires_angles() || !ch.modifiers.is_empty()),
-            CompositeKind::SingleBand { channel, .. } => {
-                channel.expr.requires_angles() || !channel.modifiers.is_empty()
-            }
-            CompositeKind::TrueColor(spec) => {
-                !spec.red.modifiers.is_empty()
-                    || !spec.blue.modifiers.is_empty()
-                    || match &spec.green {
-                        TrueColorGreenSpec::Single(ch) => !ch.modifiers.is_empty(),
-                        TrueColorGreenSpec::HybridGreen { modifiers, .. }
-                        | TrueColorGreenSpec::NdviHybridGreen { modifiers, .. }
-                        | TrueColorGreenSpec::SyntheticGreen { modifiers, .. } => {
-                            !modifiers.is_empty()
-                        }
-                    }
-            }
+            CompositeKind::RgbDiff { red, green, blue, .. } => [red, green, blue].iter().any(|c| c.expr.requires_angles() || !c.modifiers.is_empty()),
+            CompositeKind::SingleBand { channel, .. } => channel.expr.requires_angles() || !channel.modifiers.is_empty(),
+            CompositeKind::TrueColor(s) => !s.red.modifiers.is_empty() || !s.blue.modifiers.is_empty() || !s.green.modifiers().is_empty(),
             CompositeKind::DayNight(_) => true,
         }
     }
 
-    /// True if this composite can utilize an optional static nighttime background image.
-    pub fn uses_night_background(&self) -> bool {
-        matches!(self.kind, CompositeKind::DayNight(_))
-    }
+    #[inline]
+    pub fn uses_night_background(&self) -> bool { matches!(self.kind, CompositeKind::DayNight(_)) }
 
-    /// Sorted, deduplicated list of bands requiring Rayleigh scattering correction.
     pub fn rayleigh_bands(&self) -> Vec<BandKey> {
         let mut set = BTreeSet::new();
-        let tc = match &self.kind {
-            CompositeKind::TrueColor(spec) => Some(spec),
-            CompositeKind::DayNight(spec) => Some(&spec.day),
-            _ => None,
-        };
-        if let Some(spec) = tc {
-            if spec.red.modifiers.contains(&ModifierKind::RayleighCorrected) {
-                set.insert(spec.red.band.clone());
-            }
-            match &spec.green {
-                TrueColorGreenSpec::Single(ch) => {
-                    if ch.modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(ch.band.clone());
-                    }
-                }
-                TrueColorGreenSpec::HybridGreen {
-                    base, modifiers, ..
-                } => {
-                    if modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(base.clone());
-                    }
-                }
-                TrueColorGreenSpec::NdviHybridGreen {
-                    base,
-                    red,
-                    modifiers,
-                    ..
-                } => {
-                    if modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(base.clone());
-                        set.insert(red.clone());
-                    }
-                }
-                TrueColorGreenSpec::SyntheticGreen {
-                    red,
-                    blue,
-                    modifiers,
-                    ..
-                } => {
-                    // Rayleigh applies to red and blue only, never to the NIR band.
-                    if modifiers.contains(&ModifierKind::RayleighCorrected) {
-                        set.insert(red.clone());
-                        set.insert(blue.clone());
-                    }
-                }
-            }
-            if spec.blue.modifiers.contains(&ModifierKind::RayleighCorrected) {
-                set.insert(spec.blue.band.clone());
-            }
-        }
+        if let Some(spec) = self.true_color() { spec.push_rayleigh_bands(&mut set); }
         set.into_iter().collect()
     }
 
-    /// Returns the atmosphere identifier if this recipe uses Rayleigh correction.
-    pub fn atmosphere(&self) -> &str {
-        match &self.kind {
-            CompositeKind::TrueColor(spec) => &spec.atmosphere,
-            CompositeKind::DayNight(spec) => &spec.day.atmosphere,
-            _ => DEFAULT_ATMOSPHERE,
-        }
-    }
+    pub fn atmosphere(&self) -> &str { self.true_color().map_or(DEFAULT_ATMOSPHERE, |s| s.atmosphere.as_str()) }
 
-    /// True if this composite enables ratio sharpening when rendered at high resolution.
-    pub fn sharpen_enabled(&self) -> bool {
-        match &self.kind {
-            CompositeKind::TrueColor(spec) => spec.sharpen.enabled,
-            CompositeKind::DayNight(spec) => spec.day.sharpen.enabled,
-            _ => false,
-        }
-    }
+    pub fn sharpen_enabled(&self) -> bool { self.true_color().is_some_and(|s| s.sharpen.enabled) }
 
     /// Resolve the default native output resolution in meters using metadata from `dataset`.
     pub fn default_native_resolution_m_for(&self, dataset: &dyn SatelliteDataset) -> u32 {
-        if let Some(res) = self.native_resolution_m {
-            return res;
-        }
-        self.required_bands()
-            .iter()
-            .filter_map(|b| dataset.band_meta(b).ok().map(|m| m.nominal_resolution_m))
-            .min()
-            .unwrap_or(2000)
+        self.native_resolution_m.unwrap_or_else(|| {
+            self.required_bands()
+                .iter()
+                .filter_map(|b| dataset.band_meta(b).ok().map(|m| m.nominal_resolution_m))
+                .min()
+                .unwrap_or(2000)
+        })
     }
 }
