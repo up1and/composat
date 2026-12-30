@@ -448,10 +448,54 @@ fn test_rayleigh_and_sunz_non_finite_and_limit_guards() {
         assert!(sunz_correct_pixel(20.0, inf, default_cfg).is_nan());
     }
 
-    // 5. sunz_reduce_pixel rejects ±Inf inputs.
+    // 5. sunz_reduce_pixel rejects ±Inf inputs, non-finite config fields, and strength <= 0.
     let rcfg = SunZenithReducerConfig::default();
     for inf in [f32::INFINITY, f32::NEG_INFINITY] {
         assert!(sunz_reduce_pixel(inf, 85.0, rcfg).is_nan());
         assert!(sunz_reduce_pixel(20.0, inf, rcfg).is_nan());
     }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad_lim = SunZenithReducerConfig {
+            correction_limit_deg: bad,
+            ..rcfg
+        };
+        let bad_max = SunZenithReducerConfig {
+            max_sza_deg: bad,
+            ..rcfg
+        };
+        let bad_str = SunZenithReducerConfig {
+            strength: bad,
+            ..rcfg
+        };
+        for sza in [50.0f32, 85.0, 95.0] {
+            assert!(sunz_reduce_pixel(20.0, sza, bad_lim).is_nan(), "bad_lim={bad} sza={sza}");
+            assert!(sunz_reduce_pixel(20.0, sza, bad_max).is_nan(), "bad_max={bad} sza={sza}");
+            assert!(sunz_reduce_pixel(20.0, sza, bad_str).is_nan(), "bad_str={bad} sza={sza}");
+        }
+    }
+    for bad_s in [0.0f32, -1.0] {
+        let bad_str = SunZenithReducerConfig {
+            strength: bad_s,
+            ..rcfg
+        };
+        for sza in [50.0f32, 85.0, 95.0] {
+            assert!(
+                sunz_reduce_pixel(20.0, sza, bad_str).is_nan(),
+                "strength={bad_s} sza={sza}"
+            );
+        }
+    }
+    let inverted_rcfg = SunZenithReducerConfig {
+        correction_limit_deg: 85.0,
+        max_sza_deg: 80.0,
+        strength: 1.3,
+    };
+    assert_eq!(sunz_reduce_pixel(20.0, 85.0, inverted_rcfg), 0.0);
+    assert_eq!(sunz_reduce_pixel(20.0, 90.0, inverted_rcfg), 0.0);
+    let eq_rcfg = SunZenithReducerConfig {
+        correction_limit_deg: 85.0,
+        max_sza_deg: 85.0,
+        strength: 1.3,
+    };
+    assert_eq!(sunz_reduce_pixel(20.0, 85.0, eq_rcfg), 0.0);
 }

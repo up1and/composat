@@ -21,18 +21,39 @@ impl ChannelStretch {
         Self { min, max, gamma }
     }
 
+    #[inline]
+    fn validated_params(self) -> Option<(f32, bool, f32)> {
+        if !self.min.is_finite()
+            || !self.max.is_finite()
+            || !self.gamma.is_finite()
+            || self.gamma <= 0.0
+        {
+            return None;
+        }
+        let span = self.max - self.min;
+        let inv_span = 1.0 / span;
+        let inv_gamma = 1.0 / self.gamma;
+        if !span.is_finite() || !inv_span.is_finite() || !inv_gamma.is_finite() {
+            return None;
+        }
+        Some((inv_span, (self.gamma - 1.0).abs() > 1e-6, inv_gamma))
+    }
+
     /// Normalize `v` into `[0, 1]` and apply `t.powf(1.0 / gamma)`.
-    /// Preserves `NaN`.
+    /// Returns `NaN` for non-finite inputs or invalid stretch parameters.
     #[inline]
     pub fn apply_pixel(self, v: f32) -> f32 {
-        if v.is_nan() {
+        if !v.is_finite() {
             return f32::NAN;
         }
-        let t = ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0);
-        if (self.gamma - 1.0).abs() <= 1e-6 {
-            t
+        let Some((inv_span, use_gamma, inv_gamma)) = self.validated_params() else {
+            return f32::NAN;
+        };
+        let t = ((v - self.min) * inv_span).clamp(0.0, 1.0);
+        if use_gamma {
+            t.powf(inv_gamma)
         } else {
-            t.powf(1.0 / self.gamma)
+            t
         }
     }
 }
@@ -280,21 +301,22 @@ fn encode_per_channel_rgb_tile(
     debug_assert_eq!(g.len(), n);
     debug_assert_eq!(b.len(), n);
 
-    let inv_span_r = 1.0 / (stretch_r.max - stretch_r.min);
-    let inv_span_g = 1.0 / (stretch_g.max - stretch_g.min);
-    let inv_span_b = 1.0 / (stretch_b.max - stretch_b.min);
-    let use_gamma_r = (stretch_r.gamma - 1.0).abs() > 1e-6;
-    let use_gamma_g = (stretch_g.gamma - 1.0).abs() > 1e-6;
-    let use_gamma_b = (stretch_b.gamma - 1.0).abs() > 1e-6;
-    let inv_gamma_r = 1.0 / stretch_r.gamma;
-    let inv_gamma_g = 1.0 / stretch_g.gamma;
-    let inv_gamma_b = 1.0 / stretch_b.gamma;
+    let (Some((inv_span_r, use_gamma_r, inv_gamma_r)),
+         Some((inv_span_g, use_gamma_g, inv_gamma_g)),
+         Some((inv_span_b, use_gamma_b, inv_gamma_b))) = (
+        stretch_r.validated_params(),
+        stretch_g.validated_params(),
+        stretch_b.validated_params(),
+    ) else {
+        pack_rgb_tile(n, format, out, |_| None);
+        return;
+    };
 
     pack_rgb_tile(n, format, out, |i| {
         let rv = r[i];
         let gv = g[i];
         let bv = b[i];
-        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+        if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
             return None;
         }
         let mut tr = ((rv - stretch_r.min) * inv_span_r).clamp(0.0, 1.0);
@@ -353,9 +375,16 @@ pub fn encode_scalar_tile(
 
     match enhancement {
         ScalarEnhancement::Linear(stretch) => {
-            let inv_span = 1.0 / (stretch.max - stretch.min);
-            let use_gamma = (stretch.gamma - 1.0).abs() > 1e-6;
-            let inv_gamma = 1.0 / stretch.gamma;
+            let Some((inv_span, use_gamma, inv_gamma)) = stretch.validated_params() else {
+                match format {
+                    PixelFormat::Gray8 { nodata } => out.fill(nodata),
+                    PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                        pack_rgb_tile(n, format, out, |_| None);
+                    }
+                    PixelFormat::Float32 => unreachable!(),
+                }
+                return;
+            };
             let eval = |v: f32| {
                 let mut t = ((v - stretch.min) * inv_span).clamp(0.0, 1.0);
                 if use_gamma {
@@ -367,7 +396,7 @@ pub fn encode_scalar_tile(
                 PixelFormat::Gray8 { nodata } => {
                     for (i, dst) in out.iter_mut().enumerate() {
                         let v = values[i];
-                        *dst = if v.is_nan() {
+                        *dst = if !v.is_finite() {
                             nodata
                         } else {
                             quantize_unit_to_u8(eval(v))
@@ -377,7 +406,7 @@ pub fn encode_scalar_tile(
                 PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
                     pack_rgb_tile(n, format, out, |i| {
                         let v = values[i];
-                        if v.is_nan() {
+                        if !v.is_finite() {
                             None
                         } else {
                             let t = eval(v);
@@ -391,21 +420,20 @@ pub fn encode_scalar_tile(
         ScalarEnhancement::PiecewiseLinear(pw) => match format {
             PixelFormat::Gray8 { nodata } => {
                 for (i, dst) in out.iter_mut().enumerate() {
-                    let v = values[i];
-                    *dst = if v.is_nan() {
+                    let t = pw.apply_pixel(values[i]);
+                    *dst = if !t.is_finite() {
                         nodata
                     } else {
-                        quantize_unit_to_u8(pw.apply_pixel(v))
+                        quantize_unit_to_u8(t)
                     };
                 }
             }
             PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
                 pack_rgb_tile(n, format, out, |i| {
-                    let v = values[i];
-                    if v.is_nan() {
+                    let t = pw.apply_pixel(values[i]);
+                    if !t.is_finite() {
                         None
                     } else {
-                        let t = pw.apply_pixel(v);
                         Some([t, t, t])
                     }
                 });
@@ -434,7 +462,7 @@ pub fn encode_scalar_tile(
 /// Preserves `NaN`.
 #[inline]
 pub fn cira_stretch_pixel(refl_pct: f32) -> f32 {
-    if refl_pct.is_nan() {
+    if !refl_pct.is_finite() {
         return f32::NAN;
     }
     let x = refl_pct * 0.01;
@@ -520,13 +548,27 @@ impl PiecewiseLinearStretch {
         }
     }
 
-    /// Apply crude normalization followed by piecewise linear interpolation. Preserves `NaN`.
+    /// Apply crude normalization followed by piecewise linear interpolation.
+    /// Returns `NaN` for non-finite inputs or invalid stretch configuration.
     #[inline]
     pub fn apply_pixel(&self, v: f32) -> f32 {
-        if v.is_nan() {
+        if !v.is_finite()
+            || self.xp.len() < 2
+            || self.xp.len() != self.fp.len()
+            || !self.min_stretch.is_finite()
+            || !self.max_stretch.is_finite()
+            || !self.reference_scale_factor.is_finite()
+            || self.reference_scale_factor <= 0.0
+        {
             return f32::NAN;
         }
-        let norm = ((v - self.min_stretch) / (self.max_stretch - self.min_stretch)).clamp(0.0, 1.0);
+        let span = self.max_stretch - self.min_stretch;
+        let inv_span = 1.0 / span;
+        let inv_scale = 1.0 / self.reference_scale_factor;
+        if !span.is_finite() || !inv_span.is_finite() || !inv_scale.is_finite() {
+            return f32::NAN;
+        }
+        let norm = ((v - self.min_stretch) * inv_span).clamp(0.0, 1.0);
         let scaled = norm * self.reference_scale_factor;
         let last = self.xp.len() - 1;
         let interp = if scaled <= self.xp[0] {
@@ -537,10 +579,17 @@ impl PiecewiseLinearStretch {
             let upper = self.xp.partition_point(|&k| k < scaled);
             let i0 = upper.saturating_sub(1);
             let i1 = upper.min(last);
-            let t = (scaled - self.xp[i0]) / (self.xp[i1] - self.xp[i0]);
+            let dx = self.xp[i1] - self.xp[i0];
+            if !dx.is_finite() || dx <= 0.0 {
+                return f32::NAN;
+            }
+            let t = (scaled - self.xp[i0]) / dx;
             self.fp[i0] + (self.fp[i1] - self.fp[i0]) * t
         };
-        (interp / self.reference_scale_factor).clamp(0.0, 1.0)
+        if !interp.is_finite() {
+            return f32::NAN;
+        }
+        (interp * inv_scale).clamp(0.0, 1.0)
     }
 }
 
@@ -675,7 +724,7 @@ pub fn encode_unit_rgb_tile(
     debug_assert_eq!(b.len(), n);
     pack_rgb_tile(n, format, out, |i| {
         let (rv, gv, bv) = (r[i], g[i], b[i]);
-        if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+        if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
             None
         } else {
             Some([rv, gv, bv])
@@ -811,10 +860,10 @@ impl Colormap {
         &self.stops
     }
 
-    /// Map a scalar physical value to normalized `[0.0, 1.0]` RGB. Returns `None` for `NaN`.
+    /// Map a scalar physical value to normalized `[0.0, 1.0]` RGB. Returns `None` for non-finite values.
     #[inline]
     pub fn map_pixel(&self, v: f32) -> Option<[f32; 3]> {
-        if v.is_nan() {
+        if !v.is_finite() {
             return None;
         }
         let first = &self.stops[0];
@@ -865,7 +914,7 @@ pub fn encode_rgb_tile(
         RgbEnhancement::CiraStretch => {
             pack_rgb_tile(n, format, out, |i| {
                 let (rv, gv, bv) = (r[i], g[i], b[i]);
-                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+                if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
                     None
                 } else {
                     Some([
@@ -878,11 +927,15 @@ pub fn encode_rgb_tile(
         }
         RgbEnhancement::PiecewiseLinear(pw) => {
             pack_rgb_tile(n, format, out, |i| {
-                let (rv, gv, bv) = (r[i], g[i], b[i]);
-                if rv.is_nan() || gv.is_nan() || bv.is_nan() {
+                let (tr, tg, tb) = (
+                    pw.apply_pixel(r[i]),
+                    pw.apply_pixel(g[i]),
+                    pw.apply_pixel(b[i]),
+                );
+                if !tr.is_finite() || !tg.is_finite() || !tb.is_finite() {
                     None
                 } else {
-                    Some([pw.apply_pixel(rv), pw.apply_pixel(gv), pw.apply_pixel(bv)])
+                    Some([tr, tg, tb])
                 }
             });
         }

@@ -5,7 +5,6 @@ use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 
 use crate::error::{Result, ComposatError};
-use crate::geo::wrap_lon_180;
 use crate::writer::{TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT};
 
 const DEFAULT_GLOBAL_EXTENT_DEG: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
@@ -156,9 +155,16 @@ impl NightBackground {
         if !lon_deg.is_finite() || !lat_deg.is_finite() {
             return [0.0, 0.0, 0.0];
         }
-        let lon = wrap_lon_180(lon_deg);
         let [min_lon, min_lat, max_lon, max_lat] = self.extent_deg;
-        if lon < min_lon || lon > max_lon || lat_deg < min_lat || lat_deg > max_lat {
+        if lat_deg < min_lat || lat_deg > max_lat {
+            return [0.0, 0.0, 0.0];
+        }
+        let lon = if lon_deg >= min_lon && lon_deg <= max_lon {
+            lon_deg
+        } else {
+            min_lon + (lon_deg - min_lon).rem_euclid(360.0)
+        };
+        if lon < min_lon || lon > max_lon {
             return [0.0, 0.0, 0.0];
         }
 
@@ -302,5 +308,69 @@ mod tests {
         assert!((c31[0] - 220.0 / 255.0).abs() < 1e-5);
         assert!((c31[1] - 230.0 / 255.0).abs() < 1e-5);
         assert!((c31[2] - 240.0 / 255.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sample_lonlat_wraps_relative_to_background_extent() {
+        let assert_rgb_u8 = |got: [f32; 3], expected: [u8; 3], ctx: &str| {
+            for c in 0..3 {
+                let exp = expected[c] as f32 / 255.0;
+                assert!(
+                    (got[c] - exp).abs() < 1e-4,
+                    "{ctx} ch {c}: got {} vs expected {exp}",
+                    got[c]
+                );
+            }
+        };
+
+        // 1. [0, 360] background sampled at both western (negative) and eastern longitudes.
+        // 4 pixels wide: centers at 45, 135, 225 (-135), 315 (-45).
+        let bg_0_360 = NightBackground::from_rgb(
+            4,
+            1,
+            [0.0, -90.0, 360.0, 90.0],
+            vec![10, 0, 0, 20, 0, 0, 30, 0, 0, 40, 0, 0],
+        )
+        .unwrap();
+        assert_rgb_u8(bg_0_360.sample_lonlat(45.0, 0.0), [10, 0, 0], "[0,360] lon=45");
+        assert_rgb_u8(bg_0_360.sample_lonlat(135.0, 0.0), [20, 0, 0], "[0,360] lon=135");
+        assert_rgb_u8(bg_0_360.sample_lonlat(-135.0, 0.0), [30, 0, 0], "[0,360] lon=-135");
+        assert_rgb_u8(bg_0_360.sample_lonlat(-45.0, 0.0), [40, 0, 0], "[0,360] lon=-45");
+        assert_rgb_u8(bg_0_360.sample_lonlat(0.0, 0.0), [10, 0, 0], "[0,360] lon=0 edge");
+        assert_rgb_u8(bg_0_360.sample_lonlat(360.0, 0.0), [40, 0, 0], "[0,360] lon=360 edge");
+        assert!(bg_0_360.sample_lonlat(-0.5, 0.0)[0] > 35.0 / 255.0);
+        assert_eq!(bg_0_360.sample_lonlat(120.0, 95.0), [0.0, 0.0, 0.0]);
+
+        // 2. Cropped antimeridian-crossing [100, 260] background.
+        // 2 pixels wide: centers at 140 and 220 (-140).
+        let bg_cross = NightBackground::from_rgb(
+            2,
+            1,
+            [100.0, -60.0, 260.0, 60.0],
+            vec![100, 10, 20, 200, 30, 40],
+        )
+        .unwrap();
+        assert_rgb_u8(bg_cross.sample_lonlat(140.0, 0.0), [100, 10, 20], "[100,260] lon=140");
+        assert_rgb_u8(bg_cross.sample_lonlat(-140.0, 0.0), [200, 30, 40], "[100,260] lon=-140->220");
+        let mid_cross = bg_cross.sample_lonlat(-155.0, 0.0); // wraps to 205 -> tx = 65/80 = 0.8125
+        assert!((mid_cross[0] - 181.25 / 255.0).abs() < 1e-4, "mid_cross[0]={}", mid_cross[0]);
+        assert!((mid_cross[1] - 26.25 / 255.0).abs() < 1e-4, "mid_cross[1]={}", mid_cross[1]);
+        assert!((mid_cross[2] - 36.25 / 255.0).abs() < 1e-4, "mid_cross[2]={}", mid_cross[2]);
+        assert_rgb_u8(bg_cross.sample_lonlat(-100.0, 0.0), [200, 30, 40], "[100,260] lon=-100->260");
+        assert_eq!(bg_cross.sample_lonlat(0.0, 0.0), [0.0, 0.0, 0.0]);
+
+        // 3. Standard [-180, 180] background wraps out-of-range longitudes cleanly.
+        // 4 pixels wide: centers at -135, -45, 45, 135.
+        let bg_180 = NightBackground::from_rgb(
+            4,
+            1,
+            [-180.0, -90.0, 180.0, 90.0],
+            vec![10, 0, 0, 20, 0, 0, 30, 0, 0, 40, 0, 0],
+        )
+        .unwrap();
+        assert_rgb_u8(bg_180.sample_lonlat(200.0, 0.0), [10, 0, 0], "[-180,180] lon=200->-160");
+        assert_rgb_u8(bg_180.sample_lonlat(-200.0, 0.0), [40, 0, 0], "[-180,180] lon=-200->160");
+        assert_rgb_u8(bg_180.sample_lonlat(-180.0, 0.0), [10, 0, 0], "[-180,180] lon=-180");
+        assert_rgb_u8(bg_180.sample_lonlat(180.0, 0.0), [40, 0, 0], "[-180,180] lon=180");
     }
 }

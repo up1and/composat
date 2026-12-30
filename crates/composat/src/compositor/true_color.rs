@@ -324,6 +324,11 @@ fn eval_hybrid_green(
     pixel_count: usize,
     scratch: &mut CompositeScratch,
 ) -> Result<()> {
+    if !fraction.is_finite() {
+        return Err(ComposatError::Recipe(format!(
+            "hybrid_green fraction must be finite (got {fraction})"
+        )));
+    }
     let raw_base = require_band_plane(bands, base, pixel_count)?;
     apply_solar_modifiers(
         raw_base,
@@ -373,6 +378,29 @@ fn eval_ndvi_hybrid_green(
     pixel_count: usize,
     scratch: &mut CompositeScratch,
 ) -> Result<()> {
+    let ndvi_span = ndvi_max - ndvi_min;
+    let inv_ndvi_span = 1.0 / ndvi_span;
+    if !ndvi_min.is_finite()
+        || !ndvi_max.is_finite()
+        || ndvi_max <= ndvi_min
+        || !ndvi_span.is_finite()
+        || !inv_ndvi_span.is_finite()
+    {
+        return Err(ComposatError::Recipe(format!(
+            "ndvi_hybrid_green requires finite ndvi_max > ndvi_min (got {ndvi_min}, {ndvi_max})"
+        )));
+    }
+    if !limits[0].is_finite() || !limits[1].is_finite() {
+        return Err(ComposatError::Recipe(format!(
+            "ndvi_hybrid_green limits must be finite (got {limits:?})"
+        )));
+    }
+    if !strength.is_finite() || strength <= 0.0 {
+        return Err(ComposatError::Recipe(format!(
+            "ndvi_hybrid_green strength must be finite and > 0 (got {strength})"
+        )));
+    }
+
     let raw_base = require_band_plane(bands, base, pixel_count)?;
     apply_solar_modifiers(
         raw_base,
@@ -417,7 +445,6 @@ fn eval_ndvi_hybrid_green(
         &scratch.aux_ndvi_red[..pixel_count]
     };
 
-    let inv_ndvi_span = 1.0 / (ndvi_max - ndvi_min);
     let lim0 = limits[0];
     let lim_span = limits[1] - limits[0];
     let use_strength = (strength - 1.0).abs() > 1e-6;
@@ -442,7 +469,7 @@ fn eval_ndvi_hybrid_green(
             let us = u.powf(s);
             let omus = (1.0 - u).powf(s);
             let d = us + omus;
-            u = if d > 0.0 { us / d } else { 0.0 };
+            u = if d > 0.0 && d.is_finite() { us / d } else { 0.0 };
         }
         let f = lim0 + u * lim_span;
         scratch.g[i] = (1.0 - f) * gb + f * nv;
@@ -464,6 +491,11 @@ fn eval_synthetic_green(
     pixel_count: usize,
     scratch: &mut CompositeScratch,
 ) -> Result<()> {
+    if !weights.iter().all(|w| w.is_finite()) {
+        return Err(ComposatError::Recipe(format!(
+            "synthetic_green weights must be finite (got {weights:?})"
+        )));
+    }
     // Reuse already-corrected red & blue planes when matching `spec.red`/`spec.blue` and modifiers.
     let red_plane: &[f32] =
         if red == &spec.red.band && solar_modifiers_match(modifiers, &spec.red.modifiers) {

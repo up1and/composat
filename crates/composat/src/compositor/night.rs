@@ -35,6 +35,12 @@ fn eval_night_ir_alpha(
     pixel_count: usize,
     scratch: &mut CompositeScratch,
 ) -> Result<()> {
+    if !spec.background_rgb.iter().all(|c| c.is_finite()) {
+        return Err(ComposatError::Recipe(format!(
+            "night_ir_alpha background_rgb must be finite (got {:?})",
+            spec.background_rgb
+        )));
+    }
     eval_channel_expr(&spec.red.expr, bands, &mut scratch.night_r[..pixel_count])?;
     eval_channel_expr(&spec.green.expr, bands, &mut scratch.night_g[..pixel_count])?;
     eval_channel_expr(&spec.blue.expr, bands, &mut scratch.night_b[..pixel_count])?;
@@ -77,14 +83,100 @@ fn eval_geo_color_night(
     eval_channel_expr(&spec.low_btd, bands, &mut scratch.night_aux[..pixel_count])?;
     let win = require_band_plane(bands, &spec.window_band, pixel_count)?;
 
-    let low_inv_span = 1.0 / (spec.low_range[1] - spec.low_range[0]);
+    let low_span = spec.low_range[1] - spec.low_range[0];
+    let low_inv_span = 1.0 / low_span;
+    if !spec.low_range[0].is_finite()
+        || !spec.low_range[1].is_finite()
+        || !low_span.is_finite()
+        || low_span <= 0.0
+        || !low_inv_span.is_finite()
+    {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night low_range requires finite low_range[1] > low_range[0] (got {:?})",
+            spec.low_range
+        )));
+    }
+    if !spec.low_gamma.is_finite() || spec.low_gamma <= 0.0 {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night low_gamma must be finite and > 0 (got {})",
+            spec.low_gamma
+        )));
+    }
+    if !spec.low_min_bt_k.is_finite() {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night low_min_bt_k must be finite (got {})",
+            spec.low_min_bt_k
+        )));
+    }
+    if !spec.low_color_rgb.iter().all(|c| c.is_finite()) {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night low_color_rgb must be finite (got {:?})",
+            spec.low_color_rgb
+        )));
+    }
+    if !spec.background_rgb.iter().all(|c| c.is_finite()) {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night background_rgb must be finite (got {:?})",
+            spec.background_rgb
+        )));
+    }
+
+    let lat_lo = spec.high_lat_limits[0];
+    let lat_span = spec.high_lat_limits[1] - lat_lo;
+    let lat_inv_span = 1.0 / lat_span;
+    if !lat_lo.is_finite()
+        || !spec.high_lat_limits[1].is_finite()
+        || !lat_span.is_finite()
+        || lat_span <= 0.0
+        || !lat_inv_span.is_finite()
+    {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night high_lat_limits requires finite high_lat_limits[1] > high_lat_limits[0] (got {:?})",
+            spec.high_lat_limits
+        )));
+    }
+
+    let bt_min_lo = spec.high_bt_min_limits[0];
+    let bt_min_hi = spec.high_bt_min_limits[1];
+    let bt_min_span = bt_min_hi - bt_min_lo;
+    let min_high_bt_denom = spec.high_bt_max - bt_min_lo.max(bt_min_hi);
+    if !bt_min_lo.is_finite()
+        || !bt_min_hi.is_finite()
+        || !bt_min_span.is_finite()
+        || !spec.high_bt_max.is_finite()
+        || spec.high_bt_max <= bt_min_lo
+        || spec.high_bt_max <= bt_min_hi
+        || !min_high_bt_denom.is_finite()
+        || !(1.0 / min_high_bt_denom).is_finite()
+    {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night high_bt_max ({}) must be finite and exceed both high_bt_min_limits ({:?})",
+            spec.high_bt_max, spec.high_bt_min_limits
+        )));
+    }
+    if !spec.high_gamma.is_finite() || spec.high_gamma <= 0.0 {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night high_gamma must be finite and > 0 (got {})",
+            spec.high_gamma
+        )));
+    }
+
+    let high_stretch_span = spec.high_stretch_max - spec.high_stretch_min;
+    let high_stretch_inv_span = 1.0 / high_stretch_span;
+    if !spec.high_stretch_min.is_finite()
+        || !spec.high_stretch_max.is_finite()
+        || !high_stretch_span.is_finite()
+        || high_stretch_span == 0.0
+        || !high_stretch_inv_span.is_finite()
+    {
+        return Err(ComposatError::Recipe(format!(
+            "geo_color_night high_stretch_min/max must be finite and distinct (got {}, {})",
+            spec.high_stretch_min, spec.high_stretch_max
+        )));
+    }
+
     let use_low_gamma = (spec.low_gamma - 1.0).abs() > 1e-6;
     let use_high_gamma = (spec.high_gamma - 1.0).abs() > 1e-6;
-    let lat_lo = spec.high_lat_limits[0];
-    let lat_inv_span = 1.0 / (spec.high_lat_limits[1] - lat_lo);
-    let bt_min_lo = spec.high_bt_min_limits[0];
-    let bt_min_span = spec.high_bt_min_limits[1] - bt_min_lo;
-    let high_stretch_inv_span = 1.0 / (spec.high_stretch_max - spec.high_stretch_min);
 
     for i in 0..pixel_count {
         let btd = scratch.night_aux[i];
@@ -116,7 +208,12 @@ fn eval_geo_color_night(
         // Latitude-dependent high-level cloud layer.
         let t_lat = ((lat.abs() - lat_lo) * lat_inv_span).clamp(0.0, 1.0);
         let t_min = bt_min_lo + t_lat * bt_min_span;
-        let mut a_high = ((spec.high_bt_max - bt_win) / (spec.high_bt_max - t_min)).clamp(0.0, 1.0);
+        let high_bt_denom = spec.high_bt_max - t_min;
+        let mut a_high = if high_bt_denom > 0.0 && high_bt_denom.is_finite() {
+            ((spec.high_bt_max - bt_win) / high_bt_denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if use_high_gamma && a_high > 0.0 {
             a_high = a_high.powf(spec.high_gamma);
         }
@@ -139,6 +236,28 @@ pub(super) fn eval_day_night_tile(
     scratch: &mut CompositeScratch,
     out_bytes: &mut [u8],
 ) -> Result<()> {
+    if !spec.lim_low_deg.is_finite()
+        || !spec.lim_high_deg.is_finite()
+        || !(0.0..=180.0).contains(&spec.lim_low_deg)
+        || !(0.0..=180.0).contains(&spec.lim_high_deg)
+        || spec.lim_low_deg >= spec.lim_high_deg
+    {
+        return Err(ComposatError::Recipe(format!(
+            "day_night requires 0 <= lim_low_deg < lim_high_deg <= 180 (got {}, {})",
+            spec.lim_low_deg, spec.lim_high_deg
+        )));
+    }
+    let cos_low = spec.lim_low_deg.to_radians().cos();
+    let cos_high = spec.lim_high_deg.to_radians().cos();
+    let cos_span = cos_low - cos_high;
+    let inv_span = 1.0 / cos_span;
+    if !cos_span.is_finite() || cos_span <= 0.0 || !inv_span.is_finite() {
+        return Err(ComposatError::Recipe(format!(
+            "day_night lim_low_deg/lim_high_deg cosine span must be finite and > 0 (got {}, {})",
+            spec.lim_low_deg, spec.lim_high_deg
+        )));
+    }
+
     let angles = require_angles(ctx, pixel_count)?;
     scratch.resize_day_night(pixel_count);
 
@@ -162,10 +281,6 @@ pub(super) fn eval_day_night_tile(
     }
 
     // 3. Blend day and night layers via cosine solar zenith angle weight.
-    let cos_low = spec.lim_low_deg.to_radians().cos();
-    let cos_high = spec.lim_high_deg.to_radians().cos();
-    let inv_span = 1.0 / (cos_low - cos_high);
-
     for i in 0..pixel_count {
         let sunz = angles.sun_zenith[i];
         if !sunz.is_finite() {

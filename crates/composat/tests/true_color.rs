@@ -1022,3 +1022,152 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
         assert_eq!(out_b2[px * 4 + 2], q, "px={px} B");
     }
 }
+
+#[test]
+fn test_degenerate_true_color_and_day_night_specs_return_recipe_error() {
+    use composat::compositor::{
+        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
+    };
+    use composat::geo::TileAngles;
+    use composat::recipe::{NightLayerSpec, TrueColorGreenSpec};
+
+    let reg = RecipeRegistry::builtin().unwrap();
+    let base_geo = reg.get("geo_color").unwrap();
+    let base_dn = match &base_geo.kind {
+        CompositeKind::DayNight(dn) => dn.clone(),
+        _ => panic!("expected geo_color to be DayNight"),
+    };
+
+    let b01 = [20.0f32];
+    let b02 = [25.0f32];
+    let b03 = [30.0f32];
+    let b04 = [35.0f32];
+    let b07 = [280.0f32];
+    let b13 = [285.0f32];
+    let mut map = BandTileMap::new();
+    map.insert(BandKey::new("B01"), &b01);
+    map.insert(BandKey::new("B02"), &b02);
+    map.insert(BandKey::new("B03"), &b03);
+    map.insert(BandKey::new("B04"), &b04);
+    map.insert(BandKey::new("B07"), &b07);
+    map.insert(BandKey::new("B13"), &b13);
+
+    let angles = TileAngles {
+        width: 1,
+        height: 1,
+        sun_zenith: vec![85.0],
+        sat_zenith: vec![10.0],
+        relative_azimuth: vec![45.0],
+        latitude: vec![30.0],
+    };
+    let ctx = CompositeContext {
+        tile_width: 1,
+        tile_height: 1,
+        angles: Some(&angles),
+        rayleigh: None,
+        enable_sharpen: false,
+        target_area: None,
+        tile_origin: (0, 0),
+        night_background: None,
+        nir_wavelength_um: 3.885,
+        sun_earth_distance_au: 1.0,
+    };
+
+    let run_expect_recipe_err = |label: &str, recipe: &composat::recipe::CompositeRecipe| {
+        let mut scratch = CompositeScratch::new();
+        let mut out = [0u8; 4];
+        let err = evaluate_composite_tile_with_context(
+            recipe,
+            &map,
+            ctx,
+            PixelFormat::Rgba8,
+            &mut scratch,
+            &mut out,
+        )
+        .expect_err(&format!("{label} should return Err"));
+        assert!(
+            matches!(err, ComposatError::Recipe(_)),
+            "{label}: expected ComposatError::Recipe, got {err:?}"
+        );
+    };
+
+    // 1. Degenerate NdviHybridGreen parameters (no Rayleigh needed).
+    let mut tc_base = base_dn.day.clone();
+    tc_base.red.modifiers.clear();
+    tc_base.blue.modifiers.clear();
+    if let TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } = &mut tc_base.green {
+        modifiers.clear();
+    }
+
+    let mut tc_ndvi_eq = tc_base.clone();
+    if let TrueColorGreenSpec::NdviHybridGreen {
+        ndvi_min, ndvi_max, ..
+    } = &mut tc_ndvi_eq.green
+    {
+        *ndvi_min = 0.5;
+        *ndvi_max = 0.5;
+    }
+    let mut r_ndvi_eq = base_geo.clone();
+    r_ndvi_eq.kind = CompositeKind::TrueColor(tc_ndvi_eq);
+    run_expect_recipe_err("ndvi_min == ndvi_max", &r_ndvi_eq);
+
+    let mut tc_ndvi_str = tc_base.clone();
+    if let TrueColorGreenSpec::NdviHybridGreen { strength, .. } = &mut tc_ndvi_str.green {
+        *strength = 0.0;
+    }
+    let mut r_ndvi_str = base_geo.clone();
+    r_ndvi_str.kind = CompositeKind::TrueColor(tc_ndvi_str);
+    run_expect_recipe_err("ndvi strength == 0.0", &r_ndvi_str);
+
+    // 2. Degenerate DayNight lim_low_deg / lim_high_deg.
+    let mut dn_eq = base_dn.clone();
+    dn_eq.day = tc_base.clone();
+    dn_eq.lim_low_deg = 85.0;
+    dn_eq.lim_high_deg = 85.0;
+    let mut r_dn_eq = base_geo.clone();
+    r_dn_eq.kind = CompositeKind::DayNight(dn_eq);
+    run_expect_recipe_err("lim_low_deg == lim_high_deg", &r_dn_eq);
+
+    let mut dn_tiny = base_dn.clone();
+    dn_tiny.day = tc_base.clone();
+    dn_tiny.lim_low_deg = 0.0;
+    dn_tiny.lim_high_deg = 1e-6;
+    let mut r_dn_tiny = base_geo.clone();
+    r_dn_tiny.kind = CompositeKind::DayNight(dn_tiny);
+    run_expect_recipe_err("lim_low/lim_high cos_low == cos_high", &r_dn_tiny);
+
+    // 3. Degenerate GeoColorNightSpec parameters.
+    let make_geo_dn = |mutate: fn(&mut composat::recipe::GeoColorNightSpec)| {
+        let mut dn = base_dn.clone();
+        dn.day = tc_base.clone();
+        if let NightLayerSpec::GeoColorNight(ref mut g) = dn.night {
+            mutate(g);
+        }
+        let mut r = base_geo.clone();
+        r.kind = CompositeKind::DayNight(dn);
+        r
+    };
+
+    run_expect_recipe_err(
+        "low_range[0] == low_range[1]",
+        &make_geo_dn(|g| g.low_range = [2.0, 2.0]),
+    );
+    run_expect_recipe_err(
+        "high_lat_limits[0] == high_lat_limits[1]",
+        &make_geo_dn(|g| g.high_lat_limits = [45.0, 45.0]),
+    );
+    run_expect_recipe_err(
+        "high_bt_max <= high_bt_min_limits",
+        &make_geo_dn(|g| {
+            g.high_bt_min_limits = [210.0, 240.0];
+            g.high_bt_max = 240.0;
+        }),
+    );
+    run_expect_recipe_err(
+        "high_stretch_min == high_stretch_max",
+        &make_geo_dn(|g| {
+            g.high_stretch_min = 250.0;
+            g.high_stretch_max = 250.0;
+        }),
+    );
+}

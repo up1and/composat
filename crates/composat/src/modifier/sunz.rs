@@ -101,23 +101,32 @@ impl Default for SunZenithReducerConfig {
 /// Preserves `NaN` from either input.
 #[inline]
 pub fn sunz_reduce_pixel(val: f32, sun_zenith_deg: f32, cfg: SunZenithReducerConfig) -> f32 {
-    if !val.is_finite() || !sun_zenith_deg.is_finite() {
+    if !val.is_finite()
+        || !sun_zenith_deg.is_finite()
+        || !cfg.correction_limit_deg.is_finite()
+        || !cfg.max_sza_deg.is_finite()
+        || !cfg.strength.is_finite()
+        || cfg.strength <= 0.0
+    {
         return f32::NAN;
     }
     if sun_zenith_deg < cfg.correction_limit_deg {
         return val;
     }
-    if sun_zenith_deg >= cfg.max_sza_deg || cfg.max_sza_deg <= cfg.correction_limit_deg {
+    let span = cfg.max_sza_deg - cfg.correction_limit_deg;
+    if sun_zenith_deg >= cfg.max_sza_deg || !span.is_finite() || span <= 0.0 {
         return 0.0;
     }
-    let t = ((sun_zenith_deg - cfg.correction_limit_deg)
-        / (cfg.max_sza_deg - cfg.correction_limit_deg))
-        .clamp(0.0, 1.0);
+    let t = ((sun_zenith_deg - cfg.correction_limit_deg) / span).clamp(0.0, 1.0);
     let r = (1.0 - (t + 1.0).log2()).clamp(0.0, 1.0);
     let rs = r.powf(cfg.strength);
     let omrs = (1.0 - r).powf(cfg.strength);
     let denom = rs + omrs;
-    let factor = if denom > 0.0 { rs / denom } else { 0.0 };
+    let factor = if denom > 0.0 && denom.is_finite() {
+        rs / denom
+    } else {
+        0.0
+    };
     val * factor
 }
 

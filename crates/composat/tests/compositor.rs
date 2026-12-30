@@ -604,3 +604,173 @@ palettes = [{ colors = "greys", min_value = 200.0, max_value = 300.0 }]
         .expect_err("legacy colorized_band type must be rejected");
     assert!(matches!(err, ComposatError::Recipe(_)));
 }
+
+#[test]
+fn test_enhancer_degenerate_params_and_non_finite_masking() {
+    use composat::enhancer::{cira_stretch_pixel, encode_unit_rgb_tile, PiecewiseLinearStretch};
+
+    // 1. Degenerate ChannelStretch values return NaN and encode as transparent / nodata.
+    let bad_stretches = [
+        ChannelStretch::new(10.0, 10.0, 1.0),
+        ChannelStretch::new(0.0, 10.0, 0.0),
+        ChannelStretch::new(0.0, 10.0, -2.0),
+        ChannelStretch::new(f32::NAN, 10.0, 1.0),
+        ChannelStretch::new(0.0, f32::INFINITY, 1.0),
+    ];
+    let vals = [5.0f32, 10.0];
+    for s in bad_stretches {
+        assert!(s.apply_pixel(5.0).is_nan(), "expected NaN for {s:?}");
+
+        let rgb_enh = RgbEnhancement::PerChannel {
+            red: s,
+            green: ChannelStretch::new(0.0, 10.0, 1.0),
+            blue: ChannelStretch::new(0.0, 10.0, 1.0),
+        };
+        let mut rgba = [99u8; 8];
+        encode_rgb_tile(&vals, &vals, &vals, &rgb_enh, PixelFormat::Rgba8, &mut rgba);
+        assert_eq!(rgba, [0u8; 8], "degenerate RGB stretch {s:?} must mask to transparent");
+
+        let mut rgb = [99u8; 6];
+        encode_rgb_tile(
+            &vals,
+            &vals,
+            &vals,
+            &rgb_enh,
+            PixelFormat::Rgb8 { nodata: 7 },
+            &mut rgb,
+        );
+        assert_eq!(rgb, [7u8; 6], "degenerate RGB stretch {s:?} must mask to nodata");
+
+        let scalar_enh = ScalarEnhancement::Linear(s);
+        let mut gray = [99u8; 2];
+        encode_scalar_tile(&vals, &scalar_enh, PixelFormat::Gray8 { nodata: 9 }, &mut gray);
+        assert_eq!(gray, [9u8; 2], "degenerate Gray8 stretch {s:?} must mask to nodata");
+
+        let mut s_rgba = [99u8; 8];
+        encode_scalar_tile(&vals, &scalar_enh, PixelFormat::Rgba8, &mut s_rgba);
+        assert_eq!(s_rgba, [0u8; 8], "degenerate scalar RGBA8 stretch {s:?} must mask to transparent");
+    }
+
+    // 2. Degenerate PiecewiseLinearStretch (bypassing ::new) never panics and masks to nodata/transparent.
+    let bad_pws = [
+        PiecewiseLinearStretch {
+            xp: vec![],
+            fp: vec![],
+            min_stretch: 0.0,
+            max_stretch: 100.0,
+            reference_scale_factor: 255.0,
+        },
+        PiecewiseLinearStretch {
+            xp: vec![0.0, 100.0],
+            fp: vec![0.0],
+            min_stretch: 0.0,
+            max_stretch: 100.0,
+            reference_scale_factor: 255.0,
+        },
+        PiecewiseLinearStretch {
+            xp: vec![0.0, 100.0],
+            fp: vec![0.0, 255.0],
+            min_stretch: 50.0,
+            max_stretch: 50.0,
+            reference_scale_factor: 255.0,
+        },
+        PiecewiseLinearStretch {
+            xp: vec![0.0, 100.0],
+            fp: vec![0.0, 255.0],
+            min_stretch: 0.0,
+            max_stretch: 100.0,
+            reference_scale_factor: 0.0,
+        },
+        PiecewiseLinearStretch {
+            xp: vec![0.0, 100.0],
+            fp: vec![0.0, f32::INFINITY],
+            min_stretch: 0.0,
+            max_stretch: 100.0,
+            reference_scale_factor: 255.0,
+        },
+    ];
+    let pw_inputs = [20.0f32, 50.0];
+    for (idx, pw) in bad_pws.iter().enumerate() {
+        let mid_v = (50.0f32 / 255.0) * 100.0;
+        let out_v = pw.apply_pixel(mid_v);
+        assert!(out_v.is_nan(), "bad_pws[{idx}] expected NaN, got {out_v}");
+
+        let test_vals = if idx == 4 { [mid_v, mid_v] } else { pw_inputs };
+
+        let mut rgba = [99u8; 8];
+        encode_rgb_tile(
+            &test_vals,
+            &test_vals,
+            &test_vals,
+            &RgbEnhancement::PiecewiseLinear(pw.clone()),
+            PixelFormat::Rgba8,
+            &mut rgba,
+        );
+        assert_eq!(rgba, [0u8; 8], "bad_pws[{idx}] RGB must be transparent, not opaque black");
+
+        let mut gray = [99u8; 2];
+        encode_scalar_tile(
+            &test_vals,
+            &ScalarEnhancement::PiecewiseLinear(pw.clone()),
+            PixelFormat::Gray8 { nodata: 9 },
+            &mut gray,
+        );
+        assert_eq!(gray, [9u8; 2], "bad_pws[{idx}] Gray8 must be nodata, not 0");
+    }
+
+    // Duplicate non-decreasing xp knots must not panic or divide by zero (uses first valid span).
+    let dup_pw = PiecewiseLinearStretch {
+        xp: vec![0.0, 50.0, 50.0, 100.0],
+        fp: vec![0.0, 100.0, 150.0, 255.0],
+        min_stretch: 0.0,
+        max_stretch: 100.0,
+        reference_scale_factor: 255.0,
+    };
+    let dup_v = dup_pw.apply_pixel((50.0f32 / 255.0) * 100.0);
+    assert!(dup_v.is_finite(), "duplicate knot must stay finite, got {dup_v}");
+    assert!((dup_v - 100.0 / 255.0).abs() < 1e-5, "unexpected dup_v={dup_v}");
+
+    // 3. ±Inf pixel inputs are masked consistently across enhancers.
+    let valid_s = ChannelStretch::new(0.0, 100.0, 1.0);
+    let inf_vals = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    for v in inf_vals {
+        assert!(valid_s.apply_pixel(v).is_nan());
+        assert!(cira_stretch_pixel(v).is_nan());
+    }
+    let mut rgba_inf = [99u8; 12];
+    encode_rgb_tile(
+        &inf_vals,
+        &inf_vals,
+        &inf_vals,
+        &RgbEnhancement::PerChannel {
+            red: valid_s,
+            green: valid_s,
+            blue: valid_s,
+        },
+        PixelFormat::Rgba8,
+        &mut rgba_inf,
+    );
+    assert_eq!(rgba_inf, [0u8; 12]);
+
+    encode_rgb_tile(
+        &inf_vals,
+        &inf_vals,
+        &inf_vals,
+        &RgbEnhancement::CiraStretch,
+        PixelFormat::Rgba8,
+        &mut rgba_inf,
+    );
+    assert_eq!(rgba_inf, [0u8; 12]);
+
+    encode_unit_rgb_tile(&inf_vals, &inf_vals, &inf_vals, PixelFormat::Rgba8, &mut rgba_inf);
+    assert_eq!(rgba_inf, [0u8; 12]);
+
+    let mut gray_inf = [99u8; 3];
+    encode_scalar_tile(
+        &inf_vals,
+        &ScalarEnhancement::Linear(valid_s),
+        PixelFormat::Gray8 { nodata: 9 },
+        &mut gray_inf,
+    );
+    assert_eq!(gray_inf, [9u8; 3]);
+}
