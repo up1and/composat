@@ -570,12 +570,46 @@ impl Scene {
         })
     }
 
+    #[inline]
+    fn resolve_output_format(
+        output_path: &Path,
+        options: &RenderOptions,
+    ) -> Result<OutputFormat> {
+        match options.output_format {
+            Some(fmt) => Ok(fmt),
+            None => OutputFormat::from_path(output_path),
+        }
+    }
+
     /// Validate a composite render request without opening any output file.
+    ///
+    /// When `options.output_format` is `None`, this defaults to `OutputFormat::GeoTiff`.
+    /// Callers inferring the container format from an output file extension should use
+    /// [`validate_for_path`](Self::validate_for_path) so container-specific rules match
+    /// [`render`](Self::render).
     ///
     /// Also warms the `Scene`-level Rayleigh LUT cache so a subsequent [`render`](Self::render)
     /// call does not reload `.rlut` files from disk.
     pub fn validate(&self, composite: &str, options: &RenderOptions) -> Result<()> {
         let output_format = options.output_format.unwrap_or(OutputFormat::GeoTiff);
+        self.prepare_render(composite, options, output_format)?;
+        Ok(())
+    }
+
+    /// Validate a composite render request against `output_path` without opening any output file.
+    ///
+    /// Resolves `OutputFormat` using the same rule as [`render`](Self::render): `options.output_format`
+    /// if set, otherwise inferred from `output_path`'s extension.
+    ///
+    /// Also warms the `Scene`-level Rayleigh LUT cache so a subsequent [`render`](Self::render)
+    /// call does not reload `.rlut` files from disk.
+    pub fn validate_for_path(
+        &self,
+        composite: &str,
+        output_path: impl AsRef<Path>,
+        options: &RenderOptions,
+    ) -> Result<()> {
+        let output_format = Self::resolve_output_format(output_path.as_ref(), options)?;
         self.prepare_render(composite, options, output_format)?;
         Ok(())
     }
@@ -590,10 +624,7 @@ impl Scene {
     ) -> Result<RenderReport> {
         let t_total = Instant::now();
         let out_path = output_path.as_ref();
-        let output_format = match options.output_format {
-            Some(fmt) => fmt,
-            None => OutputFormat::from_path(out_path)?,
-        };
+        let output_format = Self::resolve_output_format(out_path, options)?;
         let prepared = self.prepare_render(composite, options, output_format)?;
 
         // Resolve adaptive BandStoreMode based on dataset access pattern.

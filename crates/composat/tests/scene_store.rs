@@ -342,3 +342,82 @@ fn test_auto_store_mode_forwards_cache_dir_and_lru_budget() {
     assert_eq!(scene.store_stats().segments_decompressed, 1);
     assert_eq!(rep2.store_stats.lru_hits, 0, "expected lru_budget_bytes=0 to disable LRU hits");
 }
+
+#[test]
+fn test_scene_validate_for_path_infers_output_format() {
+    use composat::OutputFormat;
+
+    let dir = TempDir::new().unwrap();
+    let hsd_name = "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2";
+    let pixels = vec![1000u16; 32 * 32];
+    write_synth_ir_bz2(dir.path(), hsd_name, 13, 10.4, 32, 32, &pixels);
+
+    let scene = Scene::from_hsd_dir(dir.path()).unwrap();
+    let base = RenderOptions {
+        output_format: None,
+        layout: TiffLayout::Tiled {
+            tile_width: 16,
+            tile_height: 16,
+        },
+        ..RenderOptions::default()
+    };
+
+    // Valid combinations inferred from extension.
+    assert!(scene.validate_for_path("B13", "out.tif", &base).is_ok());
+    assert!(scene.validate_for_path("B13", "out.png", &base).is_ok());
+    assert!(scene.validate_for_path("B13", "out.webp", &base).is_ok());
+    assert!(scene.validate_for_path("B13", "out.nc", &base).is_ok());
+
+    // Float32 on .png (validate() defaults to GeoTiff and accepts; validate_for_path() rejects).
+    let f32_opts = RenderOptions {
+        format: PixelFormat::Float32.into(),
+        ..base.clone()
+    };
+    assert!(scene.validate("B13", &f32_opts).is_ok());
+    assert!(scene.validate_for_path("B13", "out.png", &f32_opts).is_err());
+
+    // Explicit output_format overrides path extension.
+    let explicit_gtiff = RenderOptions {
+        output_format: Some(OutputFormat::GeoTiff),
+        ..f32_opts
+    };
+    assert!(scene.validate_for_path("B13", "out.png", &explicit_gtiff).is_ok());
+
+    // COG on .png.
+    let cog_opts = RenderOptions {
+        cog: true,
+        ..base.clone()
+    };
+    assert!(scene.validate_for_path("B13", "out.png", &cog_opts).is_err());
+
+    // Gray8 on .webp.
+    let gray_opts = RenderOptions {
+        format: PixelFormat::Gray8 { nodata: 0 }.into(),
+        ..base.clone()
+    };
+    assert!(scene.validate_for_path("B13", "out.webp", &gray_opts).is_err());
+
+    // Zstd compression on .nc.
+    let zstd_opts = RenderOptions {
+        compression: Compression::Zstd,
+        ..base.clone()
+    };
+    assert!(scene.validate_for_path("B13", "out.nc", &zstd_opts).is_err());
+
+    // Unknown extension.
+    assert!(scene.validate_for_path("B13", "out.xyz", &base).is_err());
+
+    // NativeStreaming disallowed on .webp and .nc.
+    let stream_scene = Scene::from_hsd_dir(dir.path())
+        .unwrap()
+        .with_band_store(BandStoreMode::NativeStreaming);
+    let stream_opts = RenderOptions {
+        output_format: None,
+        layout: TiffLayout::Stripped { rows_per_strip: 16 },
+        ..RenderOptions::default()
+    };
+    assert!(stream_scene.validate("B13", &stream_opts).is_ok());
+    assert!(stream_scene.validate_for_path("B13", "out.webp", &stream_opts).is_err());
+    assert!(stream_scene.validate_for_path("B13", "out.nc", &stream_opts).is_err());
+    assert!(stream_scene.validate_for_path("B13", "out.tif", &stream_opts).is_ok());
+}

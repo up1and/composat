@@ -10,7 +10,9 @@ use composat::geo::{
 use composat::reader::{mjd_to_utc_string, BandAccessPattern};
 use composat::resample::{BandResampler, ResampleScratch, TileRect};
 use composat::store::{mib_to_bytes, BandStore, DEFAULT_LRU_BUDGET_BYTES};
-use composat::{BandKey, BandStoreMode, CalibMode, ResampleMethod, SatelliteDataset, Scene};
+use composat::{
+    AreaDefinition, BandKey, BandStoreMode, CalibMode, ResampleMethod, SatelliteDataset, Scene,
+};
 
 use super::{AreaArgs, CliResult};
 
@@ -54,14 +56,41 @@ pub struct VerifyGeoArgs {
     /// Path to a directory containing satellite dataset files (HSD, GOES ABI, or Meteosat-12 FCI).
     #[arg(short, long)]
     pub input: PathBuf,
-    /// Band identifier (e.g. B01, B03, B13).
-    #[arg(short, long, default_value = "B13")]
-    pub band: BandKey,
+    /// Band identifier (e.g. B01, B03, B13, C13, ir_105; defaults to B13 if available, otherwise the first available band).
+    #[arg(short, long)]
+    pub band: Option<BandKey>,
     #[command(flatten)]
     pub area: AreaArgs,
     /// Resampling kernel (`nearest` or `bilinear`).
     #[arg(long, default_value = "bilinear")]
     pub method: ResampleMethod,
+}
+
+fn select_verify_band(
+    ds: &dyn SatelliteDataset,
+    requested: Option<BandKey>,
+) -> Result<BandKey, Box<dyn std::error::Error>> {
+    if let Some(band) = requested {
+        return Ok(band);
+    }
+    let b13 = BandKey::new("B13");
+    if ds.band_meta(&b13).is_ok() {
+        return Ok(b13);
+    }
+    ds.available_bands()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "dataset contains no available bands".into())
+}
+
+fn select_default_target_area(
+    ds: &dyn SatelliteDataset,
+    native_area: &AreaDefinition,
+) -> AreaDefinition {
+    ds.available_bands()
+        .into_iter()
+        .find_map(|b| ds.band_meta(&b).ok().map(|m| m.area.clone()))
+        .unwrap_or_else(|| native_area.clone())
 }
 
 pub fn run_read(args: VerifyReadArgs) -> CliResult {
@@ -191,7 +220,8 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
 
 pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
     let ds: Arc<dyn SatelliteDataset> = Scene::open(&args.input)?.dataset_arc();
-    let meta = ds.band_meta(&args.band)?.clone();
+    let band = select_verify_band(ds.as_ref(), args.band)?;
+    let meta = ds.band_meta(&band)?.clone();
 
     println!("=== Native GEOS AreaDefinitions ===");
     for b in ds.available_bands() {
@@ -259,11 +289,16 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
     ];
     for (name, lon, lat) in cities {
         if let Some((col, line)) = native_area.lonlat_to_pixel(lon, lat) {
-            let (lon2, lat2) = native_area.pixel_to_lonlat(col, line).unwrap();
-            let err = (lon - lon2).hypot(lat - lat2);
-            println!(
-                "  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) err={err:.3e} deg"
-            );
+            if let Some((lon2, lat2)) = native_area.pixel_to_lonlat(col, line) {
+                let err = (lon - lon2).hypot(lat - lat2);
+                println!(
+                    "  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) err={err:.3e} deg"
+                );
+            } else {
+                println!(
+                    "  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) inverse=None (limb)"
+                );
+            }
         }
     }
 
@@ -318,24 +353,17 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
     // Build target AreaDefinition for tiled resampling.
     let target_area = match args.area.resolve(None, meta.nominal_resolution_m)? {
         Some(area) => area,
-        None => {
-            let b01 = BandKey::new("B01");
-            if let Ok(m) = ds.band_meta(&b01) {
-                m.area.clone()
-            } else {
-                native_area.clone()
-            }
-        }
+        None => select_default_target_area(ds.as_ref(), &native_area),
     };
 
     let store = BandStore::new(ds, BandStoreMode::auto());
-    let resampler = BandResampler::new(&store, &args.band, CalibMode::Nominal)?;
+    let resampler = BandResampler::new(&store, &band, CalibMode::Nominal)?;
     let strategy = resampler.strategy_for(&target_area);
 
     println!();
     println!(
         "=== Resampling {} -> {} ({}x{}) | strategy={strategy:?} | method={:?} ===",
-        args.band,
+        band,
         target_area.name(),
         target_area.width(),
         target_area.height(),
@@ -436,6 +464,139 @@ mod tests {
         let ok = Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--strip-rows", "128"])
             .expect("positive strip_rows should parse");
         assert_eq!(ok.args.strip_rows, 128);
+    }
+
+    #[derive(Parser)]
+    struct GeoWrapper {
+        #[command(flatten)]
+        args: VerifyGeoArgs,
+    }
+
+    struct MockDataset {
+        sensor: composat::SensorKind,
+        bands: Vec<composat::BandMeta>,
+    }
+
+    impl SatelliteDataset for MockDataset {
+        fn sensor(&self) -> composat::SensorKind {
+            self.sensor
+        }
+
+        fn platform(&self) -> &str {
+            "mock"
+        }
+
+        fn obs_time_midpoint_mjd(&self) -> f64 {
+            60_000.0
+        }
+
+        fn satellite_position(&self) -> composat::geo::SatellitePosition {
+            composat::geo::SatellitePosition {
+                lon_deg: 140.7,
+                lat_deg: 0.0,
+                r_s_km: 42_164.0,
+                r_eq_km: 6_378.137,
+                r_pol_km: 6_356.752_3,
+            }
+        }
+
+        fn available_bands(&self) -> Vec<BandKey> {
+            self.bands.iter().map(|m| m.key.clone()).collect()
+        }
+
+        fn band_meta(&self, band: &BandKey) -> composat::Result<&composat::BandMeta> {
+            self.bands
+                .iter()
+                .find(|m| &m.key == band)
+                .ok_or_else(|| composat::ComposatError::BandNotFound(band.clone()))
+        }
+
+        fn open_band(
+            &self,
+            band: &BandKey,
+            _store_ctx: &composat::store::BandStoreContext,
+        ) -> composat::Result<Arc<dyn composat::reader::BandSource>> {
+            Err(composat::ComposatError::BandNotFound(band.clone()))
+        }
+    }
+
+    fn mock_meta(name: &str, size: usize, wl: f64, res_m: u32) -> composat::BandMeta {
+        composat::BandMeta {
+            key: BandKey::new(name),
+            area: AreaDefinition::from_lonlat_bbox(
+                name,
+                "EPSG:4326",
+                [0.0, 0.0, 10.0, 10.0],
+                size,
+                size,
+            )
+            .unwrap(),
+            central_wavelength_um: wl,
+            nominal_resolution_m: res_m,
+            quantity: composat::band::PhysicalQuantity::BrightnessTemperatureK,
+        }
+    }
+
+    #[test]
+    fn verify_geo_args_band_optional() {
+        let omitted = GeoWrapper::try_parse_from(["test", "-i", "in"]).unwrap();
+        assert!(omitted.args.band.is_none());
+
+        let explicit = GeoWrapper::try_parse_from(["test", "-i", "in", "-b", "vis_06"]).unwrap();
+        assert_eq!(explicit.args.band, Some(BandKey::new("vis_06")));
+    }
+
+    #[test]
+    fn select_verify_band_handles_ahi_fci_and_empty() {
+        let ahi = MockDataset {
+            sensor: composat::SensorKind::Ahi,
+            bands: vec![
+                mock_meta("B03", 64, 0.64, 500),
+                mock_meta("B13", 16, 10.4, 2000),
+            ],
+        };
+        assert_eq!(
+            select_verify_band(&ahi, Some(BandKey::new("B03"))).unwrap(),
+            BandKey::new("B03")
+        );
+        assert_eq!(select_verify_band(&ahi, None).unwrap(), BandKey::new("B13"));
+
+        let fci = MockDataset {
+            sensor: composat::SensorKind::Fci,
+            bands: vec![
+                mock_meta("ir_105", 16, 10.5, 2000),
+                mock_meta("vis_04", 32, 0.44, 1000),
+            ],
+        };
+        assert_eq!(select_verify_band(&fci, None).unwrap(), BandKey::new("ir_105"));
+
+        let empty = MockDataset {
+            sensor: composat::SensorKind::Fci,
+            bands: vec![],
+        };
+        assert!(select_verify_band(&empty, None).is_err());
+    }
+
+    #[test]
+    fn select_default_target_area_picks_first_available_or_native() {
+        let fci = MockDataset {
+            sensor: composat::SensorKind::Fci,
+            bands: vec![
+                mock_meta("vis_04", 32, 0.44, 1000),
+                mock_meta("ir_105", 16, 10.5, 2000),
+            ],
+        };
+        let native = fci.bands[1].area.clone();
+        let chosen = select_default_target_area(&fci, &native);
+        assert_eq!(chosen.name(), "vis_04");
+        assert_eq!((chosen.width(), chosen.height()), (32, 32));
+
+        let empty = MockDataset {
+            sensor: composat::SensorKind::Fci,
+            bands: vec![],
+        };
+        let fallback = select_default_target_area(&empty, &native);
+        assert_eq!(fallback.name(), "ir_105");
     }
 
     #[test]

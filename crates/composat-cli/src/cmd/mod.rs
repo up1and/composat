@@ -87,6 +87,15 @@ impl AreaArgs {
             )?));
         }
 
+        if self.extent.is_some() {
+            return Err(
+                "--extent requires --proj (or use --bbox for geographic bounding boxes)".into(),
+            );
+        }
+        if self.size.is_some() {
+            return Err("--size requires --proj or --bbox".into());
+        }
+
         Ok(None)
     }
 }
@@ -108,4 +117,70 @@ fn parse_size(s: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
         .split_once('x')
         .ok_or_else(|| format!("invalid --size '{s}': expected WxH"))?;
     Ok((w.trim().parse()?, h.trim().parse()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area_args(
+        proj: Option<&str>,
+        extent: Option<&str>,
+        bbox: Option<&str>,
+        size: Option<&str>,
+    ) -> AreaArgs {
+        AreaArgs {
+            proj: proj.map(str::to_string),
+            extent: extent.map(str::to_string),
+            bbox: bbox.map(str::to_string),
+            size: size.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn rejects_orphan_extent_and_size() {
+        let err_ext = area_args(None, Some("0,0,10,10"), None, None)
+            .resolve(None, 2000)
+            .unwrap_err()
+            .to_string();
+        assert!(err_ext.contains("--extent") && err_ext.contains("--proj"), "{err_ext}");
+
+        let err_size = area_args(None, None, None, Some("100x100"))
+            .resolve(None, 2000)
+            .unwrap_err()
+            .to_string();
+        assert!(err_size.contains("--size"), "{err_size}");
+
+        let err_both = area_args(None, Some("0,0,10,10"), None, Some("100x100"))
+            .resolve(None, 2000)
+            .unwrap_err()
+            .to_string();
+        assert!(err_both.contains("--extent") && err_both.contains("--proj"), "{err_both}");
+    }
+
+    #[test]
+    fn rejects_bbox_with_extent_and_accepts_valid_combinations() {
+        let err = area_args(None, Some("0,0,10,10"), Some("100,10,120,30"), None)
+            .resolve(None, 2000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--bbox") && err.contains("--extent"), "{err}");
+
+        assert!(area_args(None, None, None, None)
+            .resolve(None, 2000)
+            .unwrap()
+            .is_none());
+
+        let bbox_area = area_args(None, None, Some("100,10,120,30"), Some("64x32"))
+            .resolve(None, 2000)
+            .unwrap()
+            .expect("expected AreaDefinition from --bbox");
+        assert_eq!((bbox_area.width(), bbox_area.height()), (64, 32));
+
+        let proj_area = area_args(Some("EPSG:4326"), Some("100,10,120,30"), None, Some("80x40"))
+            .resolve(None, 2000)
+            .unwrap()
+            .expect("expected AreaDefinition from --proj/--extent");
+        assert_eq!((proj_area.width(), proj_area.height()), (80, 40));
+    }
 }
