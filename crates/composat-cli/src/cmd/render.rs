@@ -3,10 +3,9 @@ use std::time::Instant;
 
 use clap::Args;
 use composat::store::parse_memory_limit_bytes;
-use composat::writer::BIGTIFF_AUTO_THRESHOLD_BYTES;
 use composat::{
-    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormatMode,
-    RayleighMode, RenderOptions, ResampleMethod, Scene, TiffLayout,
+    BandStoreMode, Compression, OutputFormat, PixelFormatMode, RayleighMode, RenderOptions,
+    ResampleMethod, Scene, TiffLayout,
 };
 
 use super::{AreaArgs, CliResult};
@@ -92,8 +91,9 @@ pub fn run(args: RenderArgs) -> CliResult {
     let names: Vec<String> = args
         .composites
         .split(',')
-        .map(|s| s.trim().to_string())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .collect();
     if names.is_empty() {
         return Err("no composite names provided via --composites".into());
@@ -111,22 +111,12 @@ pub fn run(args: RenderArgs) -> CliResult {
         Some(spec) => parse_enhancement_overrides(spec, &names)?,
         None => vec![None; names.len()],
     };
-
     let layout = match args.layout {
         Some(l) => l.with_block_size(args.tile_size)?,
         None => TiffLayout::tiled(args.tile_size)?,
     };
-
-    let memory_bytes = args
-        .memory_limit
-        .as_deref()
-        .map(parse_memory_limit_bytes)
-        .transpose()?;
-    let mode_name = if memory_bytes.is_some() {
-        "memory"
-    } else {
-        "auto"
-    };
+    let memory_bytes = args.memory_limit.as_deref().map(parse_memory_limit_bytes).transpose()?;
+    let mode_name = if memory_bytes.is_some() { "memory" } else { "auto" };
     let store_mode = BandStoreMode::parse_with_options(mode_name, memory_bytes, args.cache_dir.clone())?;
 
     let mut scene = Scene::open(&args.input)?.with_band_store(store_mode);
@@ -139,7 +129,6 @@ pub fn run(args: RenderArgs) -> CliResult {
     if let Some(ref path) = args.recipe {
         scene = scene.with_recipes_from_file(path)?;
     }
-
     run_with_scene(scene, args, &names, &enhancement_overrides, layout)
 }
 
@@ -154,7 +143,6 @@ fn run_with_scene(
         Some(path) => OutputTarget::SingleFile(path),
         None => OutputTarget::Directory(args.out_dir.unwrap_or_else(|| PathBuf::from("."))),
     };
-
     let job_format = match args.output_format {
         Some(fmt) => fmt,
         None => match &output_target {
@@ -162,45 +150,39 @@ fn run_with_scene(
             OutputTarget::Directory(_) => OutputFormat::GeoTiff,
         },
     };
-
     let base_options = RenderOptions {
-        target_area: None,
-        enhancement: None,
         native_resolution_m: args.resolution,
         output_format: Some(job_format),
         layout,
         compression: args.compression,
         format: args.format.with_nodata(args.nodata),
-        bigtiff: BigTiffMode::Auto,
-        bigtiff_threshold_bytes: BIGTIFF_AUTO_THRESHOLD_BYTES,
         cog: args.cog,
         resample_method: args.method,
-        calib_mode: CalibMode::Nominal,
         rayleigh_mode: args.rayleigh,
         allow_sharpen: !args.no_sharpen,
         threads: args.threads,
+        ..RenderOptions::default()
     };
 
-    let mut jobs: Vec<(String, PathBuf, RenderOptions)> = Vec::with_capacity(names.len());
+    let mut jobs = Vec::with_capacity(names.len());
     for (idx, name) in names.iter().enumerate() {
         let default_res = scene.native_resolution(name)?;
-        let req_area = args.area.resolve(args.resolution, default_res)?;
         let out_path = match &output_target {
             OutputTarget::SingleFile(p) => p.clone(),
             OutputTarget::Directory(dir) => dir.join(format!("{name}.{}", job_format.extension())),
         };
-        let mut opts = base_options.clone();
-        opts.target_area = req_area;
-        opts.enhancement = enhancement_overrides[idx].clone();
+        let opts = RenderOptions {
+            target_area: args.area.resolve(args.resolution, default_res)?,
+            enhancement: enhancement_overrides[idx].clone(),
+            ..base_options.clone()
+        };
         jobs.push((name.clone(), out_path, opts));
     }
 
-    // Fail-fast validation before creating any output directory or opening any output file
-    // (also warms Rayleigh LUT cache).
+    // Fail-fast validation before creating any output directory or opening any output file.
     for (name, out_path, opts) in &jobs {
         scene.validate_for_path(name, out_path, opts)?;
     }
-
     if let OutputTarget::Directory(ref dir) = output_target {
         std::fs::create_dir_all(dir)?;
     }
@@ -213,8 +195,7 @@ fn run_with_scene(
         } else if scene
             .registry()
             .resolve_for_dataset(&r.composite, scene.dataset())
-            .map(|c| !c.rayleigh_bands().is_empty())
-            .unwrap_or(false)
+            .is_ok_and(|c| !c.rayleigh_bands().is_empty())
         {
             "lut"
         } else {
@@ -265,27 +246,20 @@ fn parse_enhancement_overrides(
         return Ok(vec![Some(trimmed.to_string()); composite_names.len()]);
     }
     let mut out = vec![None; composite_names.len()];
-    for entry in trimmed.split(',') {
-        let entry = entry.trim();
+    for entry in trimmed.split(',').map(str::trim) {
         let (comp, preset) = entry.split_once('=').ok_or_else(|| {
             format!("invalid --enhancement entry '{entry}' (expected 'composite=preset')")
         })?;
-        let comp = comp.trim();
-        let preset = preset.trim();
+        let (comp, preset) = (comp.trim(), preset.trim());
         if comp.is_empty() || preset.is_empty() {
             return Err(format!(
                 "invalid --enhancement entry '{entry}' (both composite and preset must be non-empty)"
             )
             .into());
         }
-        let idx = composite_names
-            .iter()
-            .position(|c| c == comp)
-            .ok_or_else(|| {
-                format!(
-                    "--enhancement references composite '{comp}', which is not in --composites"
-                )
-            })?;
+        let idx = composite_names.iter().position(|c| c == comp).ok_or_else(|| {
+            format!("--enhancement references composite '{comp}', which is not in --composites")
+        })?;
         if out[idx].is_some() {
             return Err(format!("duplicate --enhancement entry for composite '{comp}'").into());
         }
@@ -296,13 +270,52 @@ fn parse_enhancement_overrides(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
     use clap::Parser;
+
+    use super::super::test_support::{mock_band_meta, MockDataset};
+    use super::*;
 
     #[derive(Parser)]
     struct Wrapper {
         #[command(flatten)]
         args: RenderArgs,
+    }
+
+    fn mock_scene() -> Scene {
+        Scene::from_dataset(Arc::new(MockDataset {
+            sensor: composat::SensorKind::Ahi,
+            bands: vec![mock_band_meta("B13", 16, 10.407, 2000)],
+        }))
+        .unwrap()
+    }
+
+    fn assert_validation_fails_without_creating_dir(tag: &str, composite: &str, extra_args: &[&str]) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "composat_cli_render_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let mut argv = vec!["test", "-i", "in", "-c", composite, "--out-dir", dir.to_str().unwrap()];
+        argv.extend_from_slice(extra_args);
+        let w = Wrapper::parse_from(argv);
+        let err = run_with_scene(
+            mock_scene(),
+            w.args,
+            &[composite.to_string()],
+            &[None],
+            TiffLayout::default(),
+        );
+        let existed = dir.exists();
+        if existed {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(err.is_err(), "expected validation failure for {tag}");
+        assert!(!existed, "--out-dir must not be created when {tag} fails");
     }
 
     #[test]
@@ -319,164 +332,22 @@ mod tests {
         assert!(err.contains("--output") && err.contains("--out-dir"), "{err}");
     }
 
-    struct MockDataset {
-        bands: Vec<composat::BandMeta>,
-    }
-
-    impl composat::SatelliteDataset for MockDataset {
-        fn sensor(&self) -> composat::SensorKind {
-            composat::SensorKind::Ahi
-        }
-
-        fn platform(&self) -> &str {
-            "mock"
-        }
-
-        fn obs_time_midpoint_mjd(&self) -> f64 {
-            60_000.0
-        }
-
-        fn satellite_position(&self) -> composat::geo::SatellitePosition {
-            composat::geo::SatellitePosition {
-                lon_deg: 140.7,
-                lat_deg: 0.0,
-                r_s_km: 42_164.0,
-                r_eq_km: 6_378.137,
-                r_pol_km: 6_356.752_3,
-            }
-        }
-
-        fn available_bands(&self) -> Vec<composat::BandKey> {
-            self.bands.iter().map(|m| m.key.clone()).collect()
-        }
-
-        fn band_meta(&self, band: &composat::BandKey) -> composat::Result<&composat::BandMeta> {
-            self.bands
-                .iter()
-                .find(|m| &m.key == band)
-                .ok_or_else(|| composat::ComposatError::BandNotFound(band.clone()))
-        }
-
-        fn open_band(
-            &self,
-            band: &composat::BandKey,
-            _store_ctx: &composat::store::BandStoreContext,
-        ) -> composat::Result<std::sync::Arc<dyn composat::reader::BandSource>> {
-            Err(composat::ComposatError::BandNotFound(band.clone()))
-        }
-    }
-
-    fn mock_scene() -> Scene {
-        let area = composat::AreaDefinition::from_lonlat_bbox(
-            "mock",
-            "EPSG:4326",
-            [100.0, 10.0, 110.0, 20.0],
-            16,
-            16,
-        )
-        .unwrap();
-        let meta = composat::BandMeta {
-            key: composat::BandKey::new("B13"),
-            area,
-            central_wavelength_um: 10.407,
-            nominal_resolution_m: 2000,
-            quantity: composat::band::PhysicalQuantity::BrightnessTemperatureK,
-        };
-        Scene::from_dataset(std::sync::Arc::new(MockDataset { bands: vec![meta] })).unwrap()
-    }
-
-    fn unique_nonexistent_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "composat_cli_render_{tag}_{}_{nanos}",
-            std::process::id()
-        ))
-    }
-
     #[test]
     fn validation_failure_does_not_create_out_dir() {
-        let dir = unique_nonexistent_dir("invalid_fmt");
-        let w = Wrapper::parse_from([
-            "test",
-            "-i",
-            "in",
-            "-c",
+        assert_validation_fails_without_creating_dir(
+            "invalid_fmt",
             "B13",
-            "--out-dir",
-            dir.to_str().unwrap(),
-            "--output-format",
-            "png",
-            "--format",
-            "float32",
-        ]);
-        let err = run_with_scene(
-            mock_scene(),
-            w.args,
-            &["B13".to_string()],
-            &[None],
-            TiffLayout::default(),
+            &["--output-format", "png", "--format", "float32"],
         );
-        let existed = dir.exists();
-        if existed {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        assert!(err.is_err(), "expected float32+png validation error");
-        assert!(!existed, "--out-dir must not be created when validation fails");
-
-        let dir2 = unique_nonexistent_dir("unknown_comp");
-        let w2 = Wrapper::parse_from([
-            "test",
-            "-i",
-            "in",
-            "-c",
-            "does_not_exist",
-            "--out-dir",
-            dir2.to_str().unwrap(),
-        ]);
-        let err2 = run_with_scene(
-            mock_scene(),
-            w2.args,
-            &["does_not_exist".to_string()],
-            &[None],
-            TiffLayout::default(),
-        );
-        let existed2 = dir2.exists();
-        if existed2 {
-            let _ = std::fs::remove_dir_all(&dir2);
-        }
-        assert!(err2.is_err(), "expected unknown composite error");
-        assert!(!existed2, "--out-dir must not be created for unknown composite");
+        assert_validation_fails_without_creating_dir("unknown_comp", "does_not_exist", &[]);
     }
 
     #[test]
     fn orphan_extent_failure_does_not_create_out_dir() {
-        let dir = unique_nonexistent_dir("orphan_extent");
-        let w = Wrapper::parse_from([
-            "test",
-            "-i",
-            "in",
-            "-c",
+        assert_validation_fails_without_creating_dir(
+            "orphan_extent",
             "B13",
-            "--out-dir",
-            dir.to_str().unwrap(),
-            "--extent",
-            "100,10,110,20",
-        ]);
-        let err = run_with_scene(
-            mock_scene(),
-            w.args,
-            &["B13".to_string()],
-            &[None],
-            TiffLayout::default(),
+            &["--extent", "100,10,110,20"],
         );
-        let existed = dir.exists();
-        if existed {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        assert!(err.is_err(), "expected orphan --extent error");
-        assert!(!existed, "--out-dir must not be created when AreaArgs::resolve fails");
     }
 }

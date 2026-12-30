@@ -5,9 +5,8 @@ use std::str::FromStr;
 use composat::store::mib_to_bytes;
 use composat::{
     segments_for_bbox as core_segments_for_bbox, AreaDefinition as CoreAreaDefinition,
-    BandStoreMode, BigTiffMode, CalibMode, Compression, OutputFormat, PixelFormatMode,
-    RayleighMode, RecipeRegistry, RenderOptions, RenderReport as CoreRenderReport, ResampleMethod,
-    Scene as CoreScene, SensorKind, StoreStats as CoreStoreStats, TiffLayout,
+    BandStoreMode, RenderOptions, RenderReport as CoreRenderReport, Scene as CoreScene, SensorKind,
+    StoreStats as CoreStoreStats, TiffLayout,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -20,46 +19,58 @@ fn to_py_err(err: composat::ComposatError) -> PyErr {
     ComposatError::new_err(err.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_render_options(
-    target_area: Option<AreaDefinition>,
-    enhancement: Option<String>,
-    native_resolution_m: Option<u32>,
-    output_format: Option<&str>,
-    cog: bool,
-    tile_size: usize,
-    stripped_rows: Option<usize>,
-    compression: &str,
-    format: &str,
-    nodata: u8,
-    bigtiff: &str,
-    resample: &str,
-    calib: &str,
-    rayleigh: &str,
-    allow_sharpen: bool,
-    threads: usize,
-) -> PyResult<RenderOptions> {
-    let output_format = output_format
-        .map(OutputFormat::from_str)
-        .transpose()
-        .map_err(PyValueError::new_err)?;
-    Ok(RenderOptions {
-        target_area: target_area.map(|a| a.inner),
-        enhancement,
-        native_resolution_m,
-        output_format,
-        layout: TiffLayout::from_options(tile_size, stripped_rows).map_err(PyValueError::new_err)?,
-        compression: Compression::from_str(compression).map_err(PyValueError::new_err)?,
-        format: PixelFormatMode::parse_with_nodata(format, nodata).map_err(PyValueError::new_err)?,
-        bigtiff: BigTiffMode::from_str(bigtiff).map_err(PyValueError::new_err)?,
-        cog,
-        resample_method: ResampleMethod::from_str(resample).map_err(PyValueError::new_err)?,
-        calib_mode: CalibMode::from_str(calib).map_err(PyValueError::new_err)?,
-        rayleigh_mode: RayleighMode::from_str(rayleigh).map_err(PyValueError::new_err)?,
-        allow_sharpen,
-        threads,
-        ..RenderOptions::default()
-    })
+fn parse_opt<T: FromStr<Err = String>>(s: &str) -> PyResult<T> {
+    s.parse().map_err(PyValueError::new_err)
+}
+
+macro_rules! py_readonly_wrapper {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident($inner_ty:ty);
+        repr($fmt:expr, $( |$ra:ident| $repr_arg:expr ),+ $(,)?);
+        fields { $( $field:ident : $fty:ty => |$fi:ident| $expr:expr ),+ $(,)? }
+        extra_dict { $( $ekey:literal => |$py:ident, $ei:ident| $eval:expr ),* $(,)? }
+        extra_methods { $( $extra:item )* }
+    ) => {
+        $(#[$meta])*
+        #[pyclass(frozen)]
+        $vis struct $name {
+            inner: $inner_ty,
+        }
+
+        impl From<$inner_ty> for $name {
+            fn from(inner: $inner_ty) -> Self { Self { inner } }
+        }
+
+        #[pymethods]
+        impl $name {
+            $(
+                #[getter]
+                fn $field(&self) -> $fty {
+                    let $fi = &self.inner;
+                    $expr
+                }
+            )+
+            $( $extra )*
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let d = PyDict::new(py);
+                $(
+                    let $fi = &self.inner;
+                    d.set_item(stringify!($field), $expr)?;
+                )+
+                $(
+                    let $py = py;
+                    let $ei = &self.inner;
+                    d.set_item($ekey, $eval?)?;
+                )*
+                Ok(d)
+            }
+
+            fn __repr__(&self) -> String {
+                format!($fmt, $( { let $ra = &self.inner; $repr_arg } ),+)
+            }
+        }
+    };
 }
 
 #[derive(FromPyObject)]
@@ -78,7 +89,7 @@ enum PathOrPaths {
 /// Return 1-based full-disk segment/chunk numbers for `sensor` covering `bbox` (`[lon_min, lat_min, lon_max, lat_max]`).
 #[pyfunction]
 fn segments_for_bbox(sensor: &str, bbox: [f64; 4]) -> PyResult<Vec<u32>> {
-    let sensor_kind = SensorKind::from_str(sensor).map_err(PyValueError::new_err)?;
+    let sensor_kind: SensorKind = parse_opt(sensor)?;
     // Convert u8 -> u32 so PyO3 returns list[int] instead of bytes.
     core_segments_for_bbox(sensor_kind, bbox)
         .map(|segs| segs.into_iter().map(u32::from).collect())
@@ -94,21 +105,20 @@ fn required_bands(
     composites: StringOrList,
     recipes: Option<PathBuf>,
 ) -> PyResult<Vec<String>> {
-    let sensor_kind = SensorKind::from_str(sensor).map_err(PyValueError::new_err)?;
+    let sensor_kind: SensorKind = parse_opt(sensor)?;
     let names = match composites {
         StringOrList::Single(name) => vec![name],
         StringOrList::Many(names) => names,
     };
     py.detach(move || -> composat::Result<Vec<String>> {
-        let mut reg = RecipeRegistry::builtin_for(sensor_kind)?;
+        let mut reg = composat::RecipeRegistry::builtin_for(sensor_kind)?;
         if let Some(path) = recipes {
             reg.load_file(path)?;
         }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for name in names {
-            let bands = reg.required_bands_for(&name)?;
-            for band in bands {
+            for band in reg.required_bands_for(&name)? {
                 let s = band.as_str().to_string();
                 if seen.insert(s.clone()) {
                     out.push(s);
@@ -130,68 +140,36 @@ struct AreaDefinition {
 #[pymethods]
 impl AreaDefinition {
     #[staticmethod]
-    fn from_proj4(
-        name: &str,
-        proj: &str,
-        width: usize,
-        height: usize,
-        extent: [f64; 4],
-    ) -> PyResult<Self> {
-        let inner = CoreAreaDefinition::from_proj4(name, proj, width, height, extent)
-            .map_err(to_py_err)?;
-        Ok(Self { inner })
+    fn from_proj4(name: &str, proj: &str, width: usize, height: usize, extent: [f64; 4]) -> PyResult<Self> {
+        CoreAreaDefinition::from_proj4(name, proj, width, height, extent)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
     }
 
     #[staticmethod]
-    fn from_lonlat_bbox(
-        name: &str,
-        proj: &str,
-        bbox: [f64; 4],
-        width: usize,
-        height: usize,
-    ) -> PyResult<Self> {
-        let inner = CoreAreaDefinition::from_lonlat_bbox(name, proj, bbox, width, height)
-            .map_err(to_py_err)?;
-        Ok(Self { inner })
+    fn from_lonlat_bbox(name: &str, proj: &str, bbox: [f64; 4], width: usize, height: usize) -> PyResult<Self> {
+        CoreAreaDefinition::from_lonlat_bbox(name, proj, bbox, width, height)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
     }
 
     #[staticmethod]
-    fn from_lonlat_bbox_resolution(
-        name: &str,
-        proj: &str,
-        bbox: [f64; 4],
-        resolution_m: f64,
-    ) -> PyResult<Self> {
-        let inner =
-            CoreAreaDefinition::from_lonlat_bbox_resolution(name, proj, bbox, resolution_m)
-                .map_err(to_py_err)?;
-        Ok(Self { inner })
+    fn from_lonlat_bbox_resolution(name: &str, proj: &str, bbox: [f64; 4], resolution_m: f64) -> PyResult<Self> {
+        CoreAreaDefinition::from_lonlat_bbox_resolution(name, proj, bbox, resolution_m)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
     }
 
     #[getter]
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
+    fn name(&self) -> &str { self.inner.name() }
     #[getter]
-    fn width(&self) -> usize {
-        self.inner.width()
-    }
-
+    fn width(&self) -> usize { self.inner.width() }
     #[getter]
-    fn height(&self) -> usize {
-        self.inner.height()
-    }
-
+    fn height(&self) -> usize { self.inner.height() }
     #[getter]
-    fn extent(&self) -> [f64; 4] {
-        self.inner.extent()
-    }
-
+    fn extent(&self) -> [f64; 4] { self.inner.extent() }
     #[getter]
-    fn pixel_size(&self) -> (f64, f64) {
-        (self.inner.pixel_size_x(), self.inner.pixel_size_y())
-    }
+    fn pixel_size(&self) -> (f64, f64) { (self.inner.pixel_size_x(), self.inner.pixel_size_y()) }
 
     fn __repr__(&self) -> String {
         format!(
@@ -204,22 +182,7 @@ impl AreaDefinition {
     }
 }
 
-/// Snapshot of cumulative BandStore I/O and cache statistics.
-#[pyclass(frozen)]
-struct StoreStats {
-    inner: CoreStoreStats,
-}
-
-impl From<CoreStoreStats> for StoreStats {
-    fn from(inner: CoreStoreStats) -> Self {
-        Self { inner }
-    }
-}
-
-fn store_stats_to_dict<'py>(
-    py: Python<'py>,
-    stats: CoreStoreStats,
-) -> PyResult<Bound<'py, PyDict>> {
+fn store_stats_to_dict<'py>(py: Python<'py>, stats: CoreStoreStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("segments_decompressed", stats.segments_decompressed)?;
     d.set_item("bytes_spilled", stats.bytes_spilled)?;
@@ -229,186 +192,66 @@ fn store_stats_to_dict<'py>(
     Ok(d)
 }
 
-#[pymethods]
-impl StoreStats {
-    #[getter]
-    fn segments_decompressed(&self) -> u64 {
-        self.inner.segments_decompressed
+py_readonly_wrapper! {
+    /// Snapshot of cumulative BandStore I/O and cache statistics.
+    struct StoreStats(CoreStoreStats);
+    repr(
+        "StoreStats(segments_decompressed={}, bytes_spilled={}, bytes_in_memory={}, lru_hits={}, lru_misses={})",
+        |s| s.segments_decompressed,
+        |s| s.bytes_spilled,
+        |s| s.bytes_in_memory,
+        |s| s.lru_hits,
+        |s| s.lru_misses,
+    );
+    fields {
+        segments_decompressed: u64 => |s| s.segments_decompressed,
+        bytes_spilled: u64 => |s| s.bytes_spilled,
+        bytes_in_memory: u64 => |s| s.bytes_in_memory,
+        lru_hits: u64 => |s| s.lru_hits,
+        lru_misses: u64 => |s| s.lru_misses,
     }
-
-    #[getter]
-    fn bytes_spilled(&self) -> u64 {
-        self.inner.bytes_spilled
-    }
-
-    #[getter]
-    fn bytes_in_memory(&self) -> u64 {
-        self.inner.bytes_in_memory
-    }
-
-    #[getter]
-    fn lru_hits(&self) -> u64 {
-        self.inner.lru_hits
-    }
-
-    #[getter]
-    fn lru_misses(&self) -> u64 {
-        self.inner.lru_misses
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        store_stats_to_dict(py, self.inner)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "StoreStats(segments_decompressed={}, bytes_spilled={}, bytes_in_memory={}, lru_hits={}, lru_misses={})",
-            self.inner.segments_decompressed,
-            self.inner.bytes_spilled,
-            self.inner.bytes_in_memory,
-            self.inner.lru_hits,
-            self.inner.lru_misses,
-        )
-    }
+    extra_dict {}
+    extra_methods {}
 }
 
-/// Report returned per rendered composite.
-#[pyclass(frozen)]
-struct RenderReport {
-    inner: CoreRenderReport,
-}
-
-impl From<CoreRenderReport> for RenderReport {
-    fn from(inner: CoreRenderReport) -> Self {
-        Self { inner }
+py_readonly_wrapper! {
+    /// Report returned per rendered composite.
+    struct RenderReport(CoreRenderReport);
+    repr(
+        "RenderReport(composite={:?}, output_path={:?}, size={}x{}, overviews={}, elapsed_seconds={:.3})",
+        |r| &r.composite,
+        |r| r.output_path.to_string_lossy(),
+        |r| r.width,
+        |r| r.height,
+        |r| r.overview_count,
+        |r| r.timings.total.as_secs_f64(),
+    );
+    fields {
+        composite: &str => |r| r.composite.as_str(),
+        output_path: String => |r| r.output_path.to_string_lossy().into_owned(),
+        output_format: &'static str => |r| r.output_format.name(),
+        pixel_format: &'static str => |r| r.pixel_format.name(),
+        width: usize => |r| r.width,
+        height: usize => |r| r.height,
+        file_bytes: u64 => |r| r.file_bytes,
+        is_bigtiff: bool => |r| r.is_bigtiff,
+        overview_count: usize => |r| r.overview_count,
+        tiles_written: usize => |r| r.tiles_written,
+        used_analytic_rayleigh: bool => |r| r.used_analytic_rayleigh,
+        sharpened: bool => |r| r.sharpened,
+        prepare_seconds: f64 => |r| r.timings.prepare.as_secs_f64(),
+        render_seconds: f64 => |r| r.timings.render.as_secs_f64(),
+        finalize_seconds: f64 => |r| r.timings.finalize.as_secs_f64(),
+        elapsed_seconds: f64 => |r| r.timings.total.as_secs_f64(),
     }
-}
-
-#[pymethods]
-impl RenderReport {
-    #[getter]
-    fn composite(&self) -> &str {
-        &self.inner.composite
+    extra_dict {
+        "store_stats" => |py, r| store_stats_to_dict(py, r.store_stats),
     }
-
-    #[getter]
-    fn output_path(&self) -> String {
-        self.inner.output_path.to_string_lossy().into_owned()
-    }
-
-    #[getter]
-    fn output_format(&self) -> &'static str {
-        self.inner.output_format.name()
-    }
-
-    #[getter]
-    fn pixel_format(&self) -> &'static str {
-        self.inner.pixel_format.name()
-    }
-
-    #[getter]
-    fn width(&self) -> usize {
-        self.inner.width
-    }
-
-    #[getter]
-    fn height(&self) -> usize {
-        self.inner.height
-    }
-
-    #[getter]
-    fn file_bytes(&self) -> u64 {
-        self.inner.file_bytes
-    }
-
-    #[getter]
-    fn is_bigtiff(&self) -> bool {
-        self.inner.is_bigtiff
-    }
-
-    #[getter]
-    fn overview_count(&self) -> usize {
-        self.inner.overview_count
-    }
-
-    #[getter]
-    fn tiles_written(&self) -> usize {
-        self.inner.tiles_written
-    }
-
-    #[getter]
-    fn used_analytic_rayleigh(&self) -> bool {
-        self.inner.used_analytic_rayleigh
-    }
-
-    #[getter]
-    fn sharpened(&self) -> bool {
-        self.inner.sharpened
-    }
-
-    #[getter]
-    fn prepare_seconds(&self) -> f64 {
-        self.inner.timings.prepare.as_secs_f64()
-    }
-
-    #[getter]
-    fn render_seconds(&self) -> f64 {
-        self.inner.timings.render.as_secs_f64()
-    }
-
-    #[getter]
-    fn finalize_seconds(&self) -> f64 {
-        self.inner.timings.finalize.as_secs_f64()
-    }
-
-    #[getter]
-    fn elapsed_seconds(&self) -> f64 {
-        self.inner.timings.total.as_secs_f64()
-    }
-
-    #[getter]
-    fn store_stats(&self) -> StoreStats {
-        StoreStats::from(self.inner.store_stats)
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("composite", &self.inner.composite)?;
-        d.set_item(
-            "output_path",
-            self.inner.output_path.to_string_lossy().into_owned(),
-        )?;
-        d.set_item("output_format", self.inner.output_format.name())?;
-        d.set_item("pixel_format", self.inner.pixel_format.name())?;
-        d.set_item("width", self.inner.width)?;
-        d.set_item("height", self.inner.height)?;
-        d.set_item("file_bytes", self.inner.file_bytes)?;
-        d.set_item("is_bigtiff", self.inner.is_bigtiff)?;
-        d.set_item("overview_count", self.inner.overview_count)?;
-        d.set_item("tiles_written", self.inner.tiles_written)?;
-        d.set_item("used_analytic_rayleigh", self.inner.used_analytic_rayleigh)?;
-        d.set_item("sharpened", self.inner.sharpened)?;
-        d.set_item("prepare_seconds", self.inner.timings.prepare.as_secs_f64())?;
-        d.set_item("render_seconds", self.inner.timings.render.as_secs_f64())?;
-        d.set_item(
-            "finalize_seconds",
-            self.inner.timings.finalize.as_secs_f64(),
-        )?;
-        d.set_item("elapsed_seconds", self.inner.timings.total.as_secs_f64())?;
-        d.set_item("store_stats", store_stats_to_dict(py, self.inner.store_stats)?)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "RenderReport(composite={:?}, output_path={:?}, size={}x{}, overviews={}, elapsed_seconds={:.3})",
-            self.inner.composite,
-            self.inner.output_path.to_string_lossy(),
-            self.inner.width,
-            self.inner.height,
-            self.inner.overview_count,
-            self.inner.timings.total.as_secs_f64(),
-        )
+    extra_methods {
+        #[getter]
+        fn store_stats(&self) -> StoreStats {
+            StoreStats::from(self.inner.store_stats)
+        }
     }
 }
 
@@ -433,17 +276,15 @@ impl Scene {
         memory_mb: Option<usize>,
         cache_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
-        let memory_bytes = memory_mb
-            .map(mib_to_bytes)
-            .transpose()
-            .map_err(PyValueError::new_err)?;
+        let memory_bytes = memory_mb.map(mib_to_bytes).transpose().map_err(PyValueError::new_err)?;
         let band_store_mode = BandStoreMode::parse_with_options(store_mode, memory_bytes, cache_dir)
             .map_err(PyValueError::new_err)?;
         let inner = py.detach(move || {
             let mut scene = match path_or_paths {
-                PathOrPaths::Single(path) => CoreScene::open(&path).map_err(to_py_err)?,
-                PathOrPaths::Many(paths) => CoreScene::open_files(&paths).map_err(to_py_err)?,
+                PathOrPaths::Single(path) => CoreScene::open(&path),
+                PathOrPaths::Many(paths) => CoreScene::open_files(&paths),
             }
+            .map_err(to_py_err)?
             .with_band_store(band_store_mode);
             if let Some(dir) = lut_dir {
                 scene = scene.with_lut_dir(dir);
@@ -460,43 +301,20 @@ impl Scene {
     }
 
     #[getter]
-    fn sensor(&self) -> &'static str {
-        self.inner.dataset().sensor().name()
-    }
-
+    fn sensor(&self) -> &'static str { self.inner.dataset().sensor().name() }
     #[getter]
-    fn platform(&self) -> String {
-        self.inner.dataset().platform().to_string()
-    }
-
+    fn platform(&self) -> String { self.inner.dataset().platform().to_string() }
     #[getter]
     fn available_bands(&self) -> Vec<String> {
-        self.inner
-            .dataset()
-            .available_bands()
-            .into_iter()
-            .map(|b| b.as_str().to_string())
-            .collect()
+        self.inner.dataset().available_bands().into_iter().map(|b| b.as_str().to_string()).collect()
     }
-
     #[getter]
     fn composites(&self) -> Vec<String> {
-        self.inner
-            .registry()
-            .list()
-            .into_iter()
-            .map(|r| r.name.clone())
-            .collect()
+        self.inner.registry().list().into_iter().map(|r| r.name.clone()).collect()
     }
-
     #[getter]
     fn enhancements(&self) -> Vec<String> {
-        self.inner
-            .registry()
-            .list_enhancements()
-            .into_iter()
-            .map(|e| e.name.clone())
-            .collect()
+        self.inner.registry().list_enhancements().into_iter().map(|e| e.name.clone()).collect()
     }
 
     /// Return the composite's native output resolution in meters for this dataset.
@@ -548,37 +366,32 @@ impl Scene {
         allow_sharpen: bool,
         threads: usize,
     ) -> PyResult<RenderReport> {
-        let opts = build_render_options(
-            target_area,
+        let opts = RenderOptions {
+            target_area: target_area.map(|a| a.inner),
             enhancement,
             native_resolution_m,
-            output_format,
+            output_format: output_format.map(parse_opt).transpose()?,
+            layout: TiffLayout::from_options(tile_size, stripped_rows).map_err(PyValueError::new_err)?,
+            compression: parse_opt(compression)?,
+            format: composat::PixelFormatMode::parse_with_nodata(format, nodata)
+                .map_err(PyValueError::new_err)?,
+            bigtiff: parse_opt(bigtiff)?,
             cog,
-            tile_size,
-            stripped_rows,
-            compression,
-            format,
-            nodata,
-            bigtiff,
-            resample,
-            calib,
-            rayleigh,
+            resample_method: parse_opt(resample)?,
+            calib_mode: parse_opt(calib)?,
+            rayleigh_mode: parse_opt(rayleigh)?,
             allow_sharpen,
             threads,
-        )?;
+            ..RenderOptions::default()
+        };
         let report = py
             .detach(|| self.inner.render(&composite, &output_path, &opts))
             .map_err(to_py_err)?;
         Ok(RenderReport::from(report))
     }
 
-    fn clear_cache(&self) {
-        self.inner.clear_cache();
-    }
-
-    fn store_stats(&self) -> StoreStats {
-        StoreStats::from(self.inner.store_stats())
-    }
+    fn clear_cache(&self) { self.inner.clear_cache(); }
+    fn store_stats(&self) -> StoreStats { StoreStats::from(self.inner.store_stats()) }
 
     fn __repr__(&self) -> String {
         format!(

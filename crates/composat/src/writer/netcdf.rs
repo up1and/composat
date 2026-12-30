@@ -11,7 +11,7 @@ use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, CrsDescriptor};
 use crate::writer::atomic::AtomicFile;
 use crate::writer::crs_params::{
-    geostationary_wkt, Ellipsoid, NormalizedProj4, Proj4ProjectionKind, WEB_MERCATOR_WKT,
+    geostationary_wkt, Ellipsoid, NormalizedProj4, NormalizedProjKind, WEB_MERCATOR_WKT,
     WGS84_INV_FLATTENING, WGS84_SEMI_MAJOR_M, WGS84_WKT,
 };
 use crate::writer::{ImageWriter, TiffLayout};
@@ -251,38 +251,9 @@ fn scatter_interleaved_tile_to_planar(
         let rh = (h - r0).min(BLOCK_H);
         for c0 in (0..w).step_by(BLOCK_W) {
             let cw = (w - c0).min(BLOCK_W);
-            let block_row_bytes = cw * bands;
-
             match bands {
-                4 => {
-                    for lr in 0..rh {
-                        let s_off = (r0 + lr) * src_row_stride + c0 * 4;
-                        let st_off = lr * cw;
-                        for (lc, px) in src[s_off..s_off + block_row_bytes]
-                            .chunks_exact(4)
-                            .enumerate()
-                        {
-                            stage[0][st_off + lc] = px[0];
-                            stage[1][st_off + lc] = px[1];
-                            stage[2][st_off + lc] = px[2];
-                            stage[3][st_off + lc] = px[3];
-                        }
-                    }
-                }
-                3 => {
-                    for lr in 0..rh {
-                        let s_off = (r0 + lr) * src_row_stride + c0 * 3;
-                        let st_off = lr * cw;
-                        for (lc, px) in src[s_off..s_off + block_row_bytes]
-                            .chunks_exact(3)
-                            .enumerate()
-                        {
-                            stage[0][st_off + lc] = px[0];
-                            stage[1][st_off + lc] = px[1];
-                            stage[2][st_off + lc] = px[2];
-                        }
-                    }
-                }
+                4 => scatter_bands::<4>(src, r0, c0, rh, cw, src_row_stride, &mut stage),
+                3 => scatter_bands::<3>(src, r0, c0, rh, cw, src_row_stride, &mut stage),
                 _ => unreachable!("unsupported interleaved band count {bands}"),
             }
 
@@ -293,6 +264,29 @@ fn scatter_interleaved_tile_to_planar(
                     let d_off = plane_base + (y0 + r0 + lr) * dst_width + x0 + c0;
                     dst[d_off..d_off + cw].copy_from_slice(&band_stage[st_off..st_off + cw]);
                 }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn scatter_bands<const N: usize>(
+    src: &[u8],
+    r0: usize,
+    c0: usize,
+    rh: usize,
+    cw: usize,
+    src_row_stride: usize,
+    stage: &mut [[u8; 64 * 16]; 4],
+) {
+    let block_row_bytes = cw * N;
+    for lr in 0..rh {
+        let s_off = (r0 + lr) * src_row_stride + c0 * N;
+        let st_off = lr * cw;
+        for (lc, px) in src[s_off..s_off + block_row_bytes].chunks_exact(N).enumerate() {
+            for b in 0..N {
+                stage[b][st_off + lc] = px[b];
             }
         }
     }
@@ -334,6 +328,30 @@ fn is_geographic_crs(desc: &CrsDescriptor) -> bool {
     )
 }
 
+fn attach_dim_scale(
+    ds: DatasetBuilder,
+    name: &str,
+    dim_id: u32,
+    var_name: &str,
+    str_attrs: &[(&str, &str)],
+) -> Result<DatasetBuilder> {
+    let mut ds = ds
+        .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(AttributeBuilder::fixed_string("NAME", name))
+        .attribute(
+            AttributeBuilder::scalar("_Netcdf4Dimid", dim_id as i32)
+                .map_err(|e| h5_err("_Netcdf4Dimid", e))?,
+        )
+        .attribute(AttributeBuilder::object_reference_list(
+            "REFERENCE_LIST",
+            vec![(var_name.to_string(), dim_id)],
+        ));
+    for &(k, v) in str_attrs {
+        ds = ds.attribute(AttributeBuilder::fixed_string(k, v));
+    }
+    Ok(ds)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_hdf5_netcdf4(
     area: &AreaDefinition,
@@ -348,53 +366,27 @@ fn build_hdf5_netcdf4(
 ) -> Result<Hdf5Builder> {
     let var_name = sanitize_variable_name(metadata.variable_name.as_deref());
     let crs_desc = area.projection().crs_descriptor();
-    let is_geo = is_geographic_crs(&crs_desc);
-
-    let (y_name, y_std, y_long, y_units, x_name, x_std, x_long, x_units) = if is_geo {
-        (
-            "lat",
-            "latitude",
-            "latitude",
-            "degrees_north",
-            "lon",
-            "longitude",
-            "longitude",
-            "degrees_east",
-        )
+    let (y_name, y_std, y_long, y_units, x_name, x_std, x_long, x_units) = if is_geographic_crs(&crs_desc) {
+        ("lat", "latitude", "latitude", "degrees_north", "lon", "longitude", "longitude", "degrees_east")
     } else {
-        (
-            "y",
-            "projection_y_coordinate",
-            "y coordinate of projection",
-            "m",
-            "x",
-            "projection_x_coordinate",
-            "x coordinate of projection",
-            "m",
-        )
+        ("y", "projection_y_coordinate", "y coordinate of projection", "m", "x", "projection_x_coordinate", "x coordinate of projection", "m")
     };
 
-    let y_coords: Vec<f64> = (0..height)
-        .map(|row| area.pixel_to_xy(0.0, row as f64).1)
-        .collect();
-    let x_coords: Vec<f64> = (0..width)
-        .map(|col| area.pixel_to_xy(col as f64, 0.0).0)
-        .collect();
+    let y_coords: Vec<f64> = (0..height).map(|row| area.pixel_to_xy(0.0, row as f64).1).collect();
+    let x_coords: Vec<f64> = (0..width).map(|col| area.pixel_to_xy(col as f64, 0.0).0).collect();
 
     let mut builder = Hdf5Builder::new()
         .attribute(AttributeBuilder::fixed_string("Conventions", "CF-1.8"))
         .attribute(AttributeBuilder::fixed_string("creator", "composat"));
-    if let Some(ref platform) = metadata.platform {
-        builder = builder.attribute(AttributeBuilder::fixed_string("platform", platform));
-    }
-    if let Some(ref sensor) = metadata.sensor {
-        builder = builder.attribute(AttributeBuilder::fixed_string("sensor", sensor));
-    }
-    if let Some(ref obs_time) = metadata.observation_time {
-        builder = builder.attribute(AttributeBuilder::fixed_string("observation_time", obs_time));
-    }
-    if let Some(ref composite) = metadata.composite {
-        builder = builder.attribute(AttributeBuilder::fixed_string("composite", composite));
+    for (k, v) in [
+        ("platform", metadata.platform.as_deref()),
+        ("sensor", metadata.sensor.as_deref()),
+        ("observation_time", metadata.observation_time.as_deref()),
+        ("composite", metadata.composite.as_deref()),
+    ] {
+        if let Some(val) = v {
+            builder = builder.attribute(AttributeBuilder::fixed_string(k, val));
+        }
     }
 
     let (is_3d, bands): (bool, usize) = match format {
@@ -405,64 +397,37 @@ fn build_hdf5_netcdf4(
 
     let (y_dim_id, x_dim_id) = if is_3d {
         let band_values: Vec<u8> = (1..=(bands as u8)).collect();
-        let band_names = if bands == 3 {
-            "red, green, blue"
-        } else {
-            "red, green, blue, alpha"
-        };
-        let band_ds = DatasetBuilder::typed_data("band", vec![bands as u64], &band_values)
-            .map_err(|e| h5_err("band coordinate", e))?
-            .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
-            .attribute(AttributeBuilder::fixed_string("NAME", "band"))
-            .attribute(
-                AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32)
-                    .map_err(|e| h5_err("_Netcdf4Dimid", e))?,
-            )
-            .attribute(AttributeBuilder::object_reference_list(
-                "REFERENCE_LIST",
-                vec![(var_name.clone(), 0)],
-            ))
-            .attribute(AttributeBuilder::fixed_string("long_name", "band"))
-            .attribute(AttributeBuilder::fixed_string("band_names", band_names));
+        let band_names = if bands == 3 { "red, green, blue" } else { "red, green, blue, alpha" };
+        let band_ds = attach_dim_scale(
+            DatasetBuilder::typed_data("band", vec![bands as u64], &band_values)
+                .map_err(|e| h5_err("band coordinate", e))?,
+            "band",
+            0,
+            &var_name,
+            &[("long_name", "band"), ("band_names", band_names)],
+        )?;
         builder = builder.dataset(band_ds);
         (1_u32, 2_u32)
     } else {
         (0_u32, 1_u32)
     };
 
-    let y_ds = DatasetBuilder::typed_data(y_name, vec![height as u64], &y_coords)
-        .map_err(|e| h5_err("y coordinate", e))?
-        .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
-        .attribute(AttributeBuilder::fixed_string("NAME", y_name))
-        .attribute(
-            AttributeBuilder::scalar("_Netcdf4Dimid", y_dim_id as i32)
-                .map_err(|e| h5_err("_Netcdf4Dimid", e))?,
-        )
-        .attribute(AttributeBuilder::object_reference_list(
-            "REFERENCE_LIST",
-            vec![(var_name.clone(), y_dim_id)],
-        ))
-        .attribute(AttributeBuilder::fixed_string("standard_name", y_std))
-        .attribute(AttributeBuilder::fixed_string("long_name", y_long))
-        .attribute(AttributeBuilder::fixed_string("units", y_units))
-        .attribute(AttributeBuilder::fixed_string("axis", "Y"));
-
-    let x_ds = DatasetBuilder::typed_data(x_name, vec![width as u64], &x_coords)
-        .map_err(|e| h5_err("x coordinate", e))?
-        .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
-        .attribute(AttributeBuilder::fixed_string("NAME", x_name))
-        .attribute(
-            AttributeBuilder::scalar("_Netcdf4Dimid", x_dim_id as i32)
-                .map_err(|e| h5_err("_Netcdf4Dimid", e))?,
-        )
-        .attribute(AttributeBuilder::object_reference_list(
-            "REFERENCE_LIST",
-            vec![(var_name.clone(), x_dim_id)],
-        ))
-        .attribute(AttributeBuilder::fixed_string("standard_name", x_std))
-        .attribute(AttributeBuilder::fixed_string("long_name", x_long))
-        .attribute(AttributeBuilder::fixed_string("units", x_units))
-        .attribute(AttributeBuilder::fixed_string("axis", "X"));
+    let y_ds = attach_dim_scale(
+        DatasetBuilder::typed_data(y_name, vec![height as u64], &y_coords)
+            .map_err(|e| h5_err("y coordinate", e))?,
+        y_name,
+        y_dim_id,
+        &var_name,
+        &[("standard_name", y_std), ("long_name", y_long), ("units", y_units), ("axis", "Y")],
+    )?;
+    let x_ds = attach_dim_scale(
+        DatasetBuilder::typed_data(x_name, vec![width as u64], &x_coords)
+            .map_err(|e| h5_err("x coordinate", e))?,
+        x_name,
+        x_dim_id,
+        &var_name,
+        &[("standard_name", x_std), ("long_name", x_long), ("units", x_units), ("axis", "X")],
+    )?;
 
     let crs_ds = build_crs_dataset(area, &crs_desc)?;
 
@@ -588,133 +553,70 @@ fn build_crs_dataset(area: &AreaDefinition, crs_desc: &CrsDescriptor) -> Result<
     let set_f64 = |ds: DatasetBuilder, name: &str, value: f64| -> Result<DatasetBuilder> {
         Ok(ds.attribute(AttributeBuilder::scalar(name, value).map_err(|e| h5_err(name, e))?))
     };
-    let set_f64_vec = |ds: DatasetBuilder, name: &str, values: &[f64]| -> Result<DatasetBuilder> {
-        Ok(ds.attribute(AttributeBuilder::vector(name, values).map_err(|e| h5_err(name, e))?))
+    let set_f64s = |mut ds: DatasetBuilder, pairs: &[(&str, f64)]| -> Result<DatasetBuilder> {
+        for &(k, v) in pairs { ds = set_f64(ds, k, v)?; }
+        Ok(ds)
+    };
+    let set_wkt = |ds: DatasetBuilder, wkt: &str| {
+        ds.attribute(AttributeBuilder::fixed_string("crs_wkt", wkt))
+            .attribute(AttributeBuilder::fixed_string("spatial_ref", wkt))
     };
     let write_ellipsoid = |mut ds: DatasetBuilder, e: &Ellipsoid| -> Result<DatasetBuilder> {
-        ds = set_f64(ds, "semi_major_axis", e.a)?;
-        ds = set_f64(ds, "semi_minor_axis", e.b)?;
-        if let Some(inv_f) = e.inv_f {
-            ds = set_f64(ds, "inverse_flattening", inv_f)?;
-        }
+        ds = set_f64s(ds, &[("semi_major_axis", e.a), ("semi_minor_axis", e.b)])?;
+        if let Some(inv_f) = e.inv_f { ds = set_f64(ds, "inverse_flattening", inv_f)?; }
         Ok(ds)
     };
 
     match *crs_desc {
         CrsDescriptor::GeographicWgs84 => {
-            ds = ds
-                .attribute(AttributeBuilder::fixed_string("grid_mapping_name", "latitude_longitude"))
-                .attribute(AttributeBuilder::fixed_string("crs_wkt", WGS84_WKT))
-                .attribute(AttributeBuilder::fixed_string("spatial_ref", WGS84_WKT));
-            ds = set_f64(ds, "longitude_of_prime_meridian", 0.0)?;
-            ds = set_f64(ds, "semi_major_axis", WGS84_SEMI_MAJOR_M)?;
-            ds = set_f64(ds, "inverse_flattening", WGS84_INV_FLATTENING)?;
+            ds = set_wkt(ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "latitude_longitude")), WGS84_WKT);
+            ds = set_f64s(ds, &[("longitude_of_prime_meridian", 0.0), ("semi_major_axis", WGS84_SEMI_MAJOR_M), ("inverse_flattening", WGS84_INV_FLATTENING)])?;
         }
         CrsDescriptor::WebMercator => {
             // Keep EPSG:3857 WKT paired with spherical CF `mercator` axes (a = b = 6378137.0):
-            // CF-1.8 has no `pseudo_mercator`, and WGS84 flattening makes pure-CF readers
-            // decode as ellipsoidal Mercator (EPSG:3395) with ~20-30 km latitude shift.
-            ds = ds
-                .attribute(AttributeBuilder::fixed_string("grid_mapping_name", "mercator"))
-                .attribute(AttributeBuilder::fixed_string("crs_wkt", WEB_MERCATOR_WKT))
-                .attribute(AttributeBuilder::fixed_string("spatial_ref", WEB_MERCATOR_WKT));
-            ds = set_f64(ds, "longitude_of_projection_origin", 0.0)?;
-            ds = set_f64(ds, "standard_parallel", 0.0)?;
-            ds = set_f64(ds, "false_easting", 0.0)?;
-            ds = set_f64(ds, "false_northing", 0.0)?;
-            ds = set_f64(ds, "semi_major_axis", WGS84_SEMI_MAJOR_M)?;
-            ds = set_f64(ds, "semi_minor_axis", WGS84_SEMI_MAJOR_M)?;
+            // CF-1.8 has no `pseudo_mercator`, and WGS84 flattening shifts pure-CF readers ~20-30 km.
+            ds = set_wkt(ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "mercator")), WEB_MERCATOR_WKT);
+            ds = set_f64s(ds, &[
+                ("longitude_of_projection_origin", 0.0), ("standard_parallel", 0.0),
+                ("false_easting", 0.0), ("false_northing", 0.0),
+                ("semi_major_axis", WGS84_SEMI_MAJOR_M), ("semi_minor_axis", WGS84_SEMI_MAJOR_M),
+            ])?;
         }
         CrsDescriptor::Geostationary { lon_0, h, a, b, sweep } => {
             let e = Ellipsoid::from_axes(a, b);
             let wkt = geostationary_wkt(lon_0, h, &e, &proj4);
-            ds = ds
-                .attribute(AttributeBuilder::fixed_string("grid_mapping_name", "geostationary"))
-                .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", sweep.to_string()))
-                .attribute(AttributeBuilder::fixed_string("crs_wkt", &wkt))
-                .attribute(AttributeBuilder::fixed_string("spatial_ref", &wkt));
-            ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
-            ds = set_f64(ds, "latitude_of_projection_origin", 0.0)?;
-            ds = set_f64(ds, "perspective_point_height", h)?;
+            ds = set_wkt(
+                ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "geostationary"))
+                    .attribute(AttributeBuilder::fixed_string("sweep_angle_axis", sweep.to_string())),
+                &wkt,
+            );
+            ds = set_f64s(ds, &[("longitude_of_projection_origin", lon_0), ("latitude_of_projection_origin", 0.0), ("perspective_point_height", h)])?;
             ds = write_ellipsoid(ds, &e)?;
-            ds = set_f64(ds, "false_easting", 0.0)?;
-            ds = set_f64(ds, "false_northing", 0.0)?;
+            ds = set_f64s(ds, &[("false_easting", 0.0), ("false_northing", 0.0)])?;
         }
         CrsDescriptor::Proj4 { ref proj4, is_geographic, .. } => {
             let norm = NormalizedProj4::parse(proj4, is_geographic);
             if let Some(err) = norm.ellipsoid_error {
-                return Err(ComposatError::Projection(format!(
-                    "invalid ellipsoid parameters in PROJ4 '{proj4}': {err}"
-                )));
+                return Err(ComposatError::Projection(format!("invalid ellipsoid parameters in PROJ4 '{proj4}': {err}")));
             }
-            if let Some(wkt) = norm.to_wkt(proj4) {
-                ds = ds
-                    .attribute(AttributeBuilder::fixed_string("crs_wkt", &wkt))
-                    .attribute(AttributeBuilder::fixed_string("spatial_ref", &wkt));
-            }
+            if let Some(wkt) = norm.to_wkt(proj4) { ds = set_wkt(ds, &wkt); }
             match norm.kind {
-                Proj4ProjectionKind::Geographic => {
+                NormalizedProjKind::Geographic => {
                     ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "latitude_longitude"));
                     ds = set_f64(ds, "longitude_of_prime_meridian", 0.0)?;
                 }
-                Proj4ProjectionKind::Lcc { lat_1, lat_2, lat_0, lon_0, x_0, y_0 } => {
-                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "lambert_conformal_conic"));
-                    ds = set_f64_vec(ds, "standard_parallel", &[lat_1, lat_2])?;
-                    ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
-                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                    ds = set_f64(ds, "false_easting", x_0)?;
-                    ds = set_f64(ds, "false_northing", y_0)?;
-                }
-                Proj4ProjectionKind::PolarStereographic { lat_0, lat_ts, lon_0, k, x_0, y_0 } => {
-                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "polar_stereographic"));
-                    ds = set_f64(ds, "straight_vertical_longitude_from_pole", lon_0)?;
-                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                    match lat_ts {
-                        Some(ts) => ds = set_f64(ds, "standard_parallel", ts)?,
-                        None => ds = set_f64(ds, "scale_factor_at_projection_origin", k)?,
+                NormalizedProjKind::Projected(ref meta) => {
+                    if let Some(name) = meta.cf_grid_mapping {
+                        ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", name));
                     }
-                    ds = set_f64(ds, "false_easting", x_0)?;
-                    ds = set_f64(ds, "false_northing", y_0)?;
-                }
-                Proj4ProjectionKind::Stereographic { lat_0, lon_0, k, x_0, y_0 } => {
-                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "stereographic"));
-                    ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
-                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                    ds = set_f64(ds, "scale_factor_at_projection_origin", k)?;
-                    ds = set_f64(ds, "false_easting", x_0)?;
-                    ds = set_f64(ds, "false_northing", y_0)?;
-                }
-                Proj4ProjectionKind::Equirectangular { lat_ts, lat_0, lon_0, x_0, y_0 } => {
-                    // CF-1.8 has no `grid_mapping_name` for projected eqc; crs_wkt carries it.
-                    ds = set_f64(ds, "standard_parallel", lat_ts)?;
-                    ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
-                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                    ds = set_f64(ds, "false_easting", x_0)?;
-                    ds = set_f64(ds, "false_northing", y_0)?;
-                }
-                Proj4ProjectionKind::Mercator { lat_ts, lon_0, k, x_0, y_0, .. } => {
-                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "mercator"));
-                    ds = set_f64(ds, "longitude_of_projection_origin", lon_0)?;
-                    match lat_ts {
-                        Some(ts) => ds = set_f64(ds, "standard_parallel", ts)?,
-                        None => ds = set_f64(ds, "scale_factor_at_projection_origin", k)?,
+                    if let Some((key, vs)) = meta.cf_pair {
+                        ds = ds.attribute(AttributeBuilder::vector(key, &vs).map_err(|e| h5_err(key, e))?);
                     }
-                    ds = set_f64(ds, "false_easting", x_0)?;
-                    ds = set_f64(ds, "false_northing", y_0)?;
+                    ds = set_f64s(ds, &meta.cf_scalars)?;
                 }
-                Proj4ProjectionKind::TransverseMercator { lat_0, lon_0, k, x_0, y_0 } => {
-                    ds = ds.attribute(AttributeBuilder::fixed_string("grid_mapping_name", "transverse_mercator"));
-                    ds = set_f64(ds, "longitude_of_central_meridian", lon_0)?;
-                    ds = set_f64(ds, "latitude_of_projection_origin", lat_0)?;
-                    ds = set_f64(ds, "scale_factor_at_central_meridian", k)?;
-                    ds = set_f64(ds, "false_easting", x_0)?;
-                    ds = set_f64(ds, "false_northing", y_0)?;
-                }
-                Proj4ProjectionKind::Unknown => {}
+                NormalizedProjKind::Unknown => {}
             }
-            if let Some(ref e) = norm.ellipsoid {
-                ds = write_ellipsoid(ds, e)?;
-            }
+            if let Some(ref e) = norm.ellipsoid { ds = write_ellipsoid(ds, e)?; }
         }
     }
 

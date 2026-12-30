@@ -17,9 +17,7 @@ use composat::{
 use super::{AreaArgs, CliResult};
 
 fn parse_positive_usize(s: &str) -> Result<usize, String> {
-    let v: usize = s
-        .parse()
-        .map_err(|_| format!("invalid integer '{s}' (expected >= 1)"))?;
+    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}' (expected >= 1)"))?;
     if v == 0 {
         return Err("strip_rows must be >= 1".to_string());
     }
@@ -66,6 +64,40 @@ pub struct VerifyGeoArgs {
     pub method: ResampleMethod,
 }
 
+struct PixelStats {
+    total: u64,
+    valid: u64,
+    nans: u64,
+    min: f64,
+    max: f64,
+    sum: f64,
+}
+
+impl PixelStats {
+    fn new() -> Self {
+        Self { total: 0, valid: 0, nans: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0 }
+    }
+
+    fn accumulate(&mut self, vals: &[f32]) {
+        self.total += vals.len() as u64;
+        for &v in vals {
+            if v.is_nan() {
+                self.nans += 1;
+            } else {
+                let vd = v as f64;
+                self.valid += 1;
+                self.min = self.min.min(vd);
+                self.max = self.max.max(vd);
+                self.sum += vd;
+            }
+        }
+    }
+
+    fn mean(&self) -> f64 {
+        if self.valid > 0 { self.sum / self.valid as f64 } else { f64::NAN }
+    }
+}
+
 fn select_verify_band(
     ds: &dyn SatelliteDataset,
     requested: Option<BandKey>,
@@ -83,10 +115,7 @@ fn select_verify_band(
         .ok_or_else(|| "dataset contains no available bands".into())
 }
 
-fn select_default_target_area(
-    ds: &dyn SatelliteDataset,
-    native_area: &AreaDefinition,
-) -> AreaDefinition {
+fn select_default_target_area(ds: &dyn SatelliteDataset, native_area: &AreaDefinition) -> AreaDefinition {
     ds.available_bands()
         .into_iter()
         .find_map(|b| ds.band_meta(&b).ok().map(|m| m.area.clone()))
@@ -100,55 +129,33 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
     let t0 = Instant::now();
     let ds: Arc<dyn SatelliteDataset> = Scene::open(&args.input)?.dataset_arc();
     let meta = ds.band_meta(&args.band)?.clone();
-    let width = meta.area.width();
-    let height = meta.area.height();
+    let (width, height) = (meta.area.width(), meta.area.height());
 
     let budget_bytes = mib_to_bytes(args.memory_limit_mb)?;
-    let effective_budget = if budget_bytes == 0 {
-        DEFAULT_LRU_BUDGET_BYTES
-    } else {
-        budget_bytes
-    };
+    let lru_budget_bytes = if budget_bytes == 0 { DEFAULT_LRU_BUDGET_BYTES } else { budget_bytes };
     let store_mode = match args.mode {
-        BandStoreMode::Auto { .. } => match ds.access_pattern() {
-            BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked {
-                cache_dir: args.cache_dir,
-                lru_budget_bytes: effective_budget,
-            },
-            BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
-                lru_budget_bytes: effective_budget,
-            },
-        },
-        BandStoreMode::SpillBacked { .. } => BandStoreMode::SpillBacked {
-            cache_dir: args.cache_dir,
-            lru_budget_bytes: effective_budget,
-        },
         BandStoreMode::MemoryBounded { .. } => BandStoreMode::MemoryBounded {
             max_memory_bytes: budget_bytes,
             spill_dir: args.cache_dir,
         },
-        BandStoreMode::ChunkCached { .. } => BandStoreMode::ChunkCached {
-            lru_budget_bytes: effective_budget,
-        },
+        BandStoreMode::ChunkCached { .. } => BandStoreMode::ChunkCached { lru_budget_bytes },
+        BandStoreMode::Auto { .. } if ds.access_pattern() == BandAccessPattern::RandomChunks => {
+            BandStoreMode::ChunkCached { lru_budget_bytes }
+        }
+        BandStoreMode::Auto { .. } | BandStoreMode::SpillBacked { .. } => {
+            BandStoreMode::SpillBacked { cache_dir: args.cache_dir, lru_budget_bytes }
+        }
     };
     let mode_label = format!("{store_mode:?}");
 
     let store = BandStore::new(ds, store_mode);
     let band_src = store.open_band(&args.band)?;
     let lut = band_src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)?;
-    let passes = if args.repeat { 2 } else { 1 };
-
     let mut phys_buf = vec![0.0f32; width * args.strip_rows];
     let mut raw_buf = Vec::new();
 
-    for pass in 0..passes {
-        let mut total_pixels = 0u64;
-        let mut valid_pixels = 0u64;
-        let mut nan_pixels = 0u64;
-        let mut min_val = f64::INFINITY;
-        let mut max_val = f64::NEG_INFINITY;
-        let mut sum_val = 0.0f64;
-
+    for pass in 0..(if args.repeat { 2 } else { 1 }) {
+        let mut ps = PixelStats::new();
         let tp = Instant::now();
         let mut y = 0usize;
         while y < height {
@@ -158,38 +165,13 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
             store.read_row_range(&args.band, y, rows, &mut raw_buf[..n])?;
             phys_buf.resize(n, 0.0);
             lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
-            accumulate_stats(
-                &phys_buf[..n],
-                &mut total_pixels,
-                &mut valid_pixels,
-                &mut nan_pixels,
-                &mut min_val,
-                &mut max_val,
-                &mut sum_val,
-            );
+            ps.accumulate(&phys_buf[..n]);
             y += rows;
         }
-        let stats = store.stats();
-        let mean = if valid_pixels > 0 {
-            sum_val / (valid_pixels as f64)
-        } else {
-            f64::NAN
-        };
         println!(
             "Pass {} ({mode_label}): band={} dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
-            pass + 1,
-            args.band,
-            width,
-            height,
-            meta.quantity.unit(),
-            total_pixels,
-            valid_pixels,
-            nan_pixels,
-            min_val,
-            max_val,
-            mean,
-            tp.elapsed(),
-            stats
+            pass + 1, args.band, width, height, meta.quantity.unit(),
+            ps.total, ps.valid, ps.nans, ps.min, ps.max, ps.mean(), tp.elapsed(), store.stats()
         );
     }
 
@@ -209,15 +191,8 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
             let e = area.extent();
             println!(
                 "  {:<8} {:>5}x{:<5} extent=[{:.3}, {:.3}, {:.3}, {:.3}] px=({:.3}, {:.3}) m",
-                b.as_str(),
-                area.width(),
-                area.height(),
-                e[0],
-                e[1],
-                e[2],
-                e[3],
-                area.pixel_size_x(),
-                area.pixel_size_y()
+                b.as_str(), area.width(), area.height(), e[0], e[1], e[2], e[3],
+                area.pixel_size_x(), area.pixel_size_y()
             );
         }
     }
@@ -228,8 +203,7 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
         .as_geos()
         .ok_or("expected GEOS native projection")?
         .clone();
-    let w = native_area.width();
-    let h = native_area.height();
+    let (w, h) = (native_area.width(), native_area.height());
 
     let corner_none = native_area.pixel_to_lonlat(0.0, 0.0).is_none();
     let mut max_px_err = 0.0f64;
@@ -243,14 +217,13 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
             }
         }
     }
-    println!();
     println!(
-        "=== GEOS Sanity Check (sweep={}) ===\n  Space mask at (0,0): {corner_none} | Max round-trip err: {max_px_err:.3e} px",
+        "\n=== GEOS Sanity Check (sweep={}) ===\n  Space mask at (0,0): {corner_none} | Max round-trip err: {max_px_err:.3e} px",
         geos.sweep().as_char()
     );
 
     let sat = ds.satellite_position();
-    let cities = [
+    for (name, lon, lat) in [
         ("Sub-satellite", sat.lon_deg, 0.0),
         ("Tokyo", 139.69, 35.69),
         ("Beijing", 116.40, 39.90),
@@ -265,18 +238,13 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
         ("Cairo", 31.24, 30.04),
         ("Lagos", 3.38, 6.52),
         ("Cape Town", 18.42, -33.92),
-    ];
-    for (name, lon, lat) in cities {
+    ] {
         if let Some((col, line)) = native_area.lonlat_to_pixel(lon, lat) {
             if let Some((lon2, lat2)) = native_area.pixel_to_lonlat(col, line) {
                 let err = (lon - lon2).hypot(lat - lat2);
-                println!(
-                    "  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) err={err:.3e} deg"
-                );
+                println!("  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) err={err:.3e} deg");
             } else {
-                println!(
-                    "  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) inverse=None (limb)"
-                );
+                println!("  {name:<14} ({lon:>7.2}, {lat:>6.2}) -> px=({col:>8.2}, {line:>8.2}) inverse=None (limb)");
             }
         }
     }
@@ -284,29 +252,21 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
     // Compare coarse-grid vs exact per-pixel angles on interior & limb 512x512 tiles.
     let mjd = ds.obs_time_midpoint_mjd();
     let sun = solar_position_from_mjd(mjd);
-    println!();
-    println!(
-        "=== Observation Angles (UTC {}) ===",
-        mjd_to_utc_string(mjd)
-    );
+    println!("\n=== Observation Angles (UTC {}) ===", mjd_to_utc_string(mjd));
     println!(
         "  sub_solar_lon={:.3} deg | decl={:.3} deg | sat_lon={:.3} deg",
         sun.sub_solar_lon_deg, sun.declination_deg, sat.lon_deg
     );
-    let tw = 512.min(w);
-    let th = 512.min(h);
-    let test_tiles = [
+    let (tw, th) = (512.min(w), 512.min(h));
+    for (label, tile) in [
         ("interior", TileRect::new(w / 4, h / 4, tw, th)),
         ("limb", TileRect::new(w / 50, h / 2 - th / 2, tw, th)),
-    ];
-    for (label, tile) in test_tiles {
+    ] {
         let t0 = Instant::now();
         let coarse = compute_tile_angles(&native_area, tile, sun, sat, DEFAULT_ANGLE_COARSE_STEP);
         let dt_coarse = t0.elapsed();
         let t1 = Instant::now();
-        let mut max_sunz = 0.0f64;
-        let mut max_satz = 0.0f64;
-        let mut max_azi = 0.0f64;
+        let (mut max_sunz, mut max_satz, mut max_azi) = (0.0f64, 0.0f64, 0.0f64);
         for ly in 0..tile.height {
             for lx in 0..tile.width {
                 let idx = ly * tile.width + lx;
@@ -314,52 +274,35 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
                     native_area.pixel_to_lonlat((tile.x + lx) as f64, (tile.y + ly) as f64)
                 {
                     let a = pixel_angles(lon, lat, sun, sat);
-                    max_sunz =
-                        max_sunz.max((coarse.sun_zenith[idx] as f64 - a.sun_zenith).abs());
-                    max_satz =
-                        max_satz.max((coarse.sat_zenith[idx] as f64 - a.sat_zenith).abs());
-                    max_azi = max_azi
-                        .max((coarse.relative_azimuth[idx] as f64 - a.relative_azimuth).abs());
+                    max_sunz = max_sunz.max((coarse.sun_zenith[idx] as f64 - a.sun_zenith).abs());
+                    max_satz = max_satz.max((coarse.sat_zenith[idx] as f64 - a.sat_zenith).abs());
+                    max_azi = max_azi.max((coarse.relative_azimuth[idx] as f64 - a.relative_azimuth).abs());
                 }
             }
         }
-        let dt_exact = t1.elapsed();
         println!(
-            "  tile={label:<8} max_err(sunz/satz/azi)=({max_sunz:.4}, {max_satz:.4}, {max_azi:.4}) deg | coarse={dt_coarse:.2?} vs exact={dt_exact:.2?}"
+            "  tile={label:<8} max_err(sunz/satz/azi)=({max_sunz:.4}, {max_satz:.4}, {max_azi:.4}) deg | coarse={dt_coarse:.2?} vs exact={:.2?}",
+            t1.elapsed()
         );
     }
 
-    // Build target AreaDefinition for tiled resampling.
     let target_area = match args.area.resolve(None, meta.nominal_resolution_m)? {
         Some(area) => area,
         None => select_default_target_area(ds.as_ref(), &native_area),
     };
-
     let store = BandStore::new(ds, BandStoreMode::auto());
     let resampler = BandResampler::new(&store, &band, CalibMode::Nominal)?;
-    let strategy = resampler.strategy_for(&target_area);
-
-    println!();
     println!(
-        "=== Resampling {} -> {} ({}x{}) | strategy={strategy:?} | method={:?} ===",
-        band,
-        target_area.name(),
-        target_area.width(),
-        target_area.height(),
-        args.method
+        "\n=== Resampling {} -> {} ({}x{}) | strategy={:?} | method={:?} ===",
+        band, target_area.name(), target_area.width(), target_area.height(),
+        resampler.strategy_for(&target_area), args.method
     );
 
     let tp = Instant::now();
     let tile_size = 512usize;
     let mut scratch = ResampleScratch::new();
     let mut tile_buf = Vec::new();
-    let mut total_pixels = 0u64;
-    let mut valid_pixels = 0u64;
-    let mut nan_pixels = 0u64;
-    let mut min_val = f64::INFINITY;
-    let mut max_val = f64::NEG_INFINITY;
-    let mut sum_val = 0.0f64;
-
+    let mut ps = PixelStats::new();
     let mut y = 0usize;
     while y < target_area.height() {
         let th = (target_area.height() - y).min(tile_size);
@@ -369,72 +312,36 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
             let tile = TileRect::new(x, y, tw, th);
             tile_buf.resize(tile.pixel_count(), 0.0);
             resampler.resample_tile(&target_area, tile, args.method, &mut scratch, &mut tile_buf)?;
-            accumulate_stats(
-                &tile_buf,
-                &mut total_pixels,
-                &mut valid_pixels,
-                &mut nan_pixels,
-                &mut min_val,
-                &mut max_val,
-                &mut sum_val,
-            );
+            ps.accumulate(&tile_buf);
             x += tw;
         }
         y += th;
     }
-
-    let mean = if valid_pixels > 0 {
-        sum_val / (valid_pixels as f64)
-    } else {
-        f64::NAN
-    };
     println!(
-        "  total={total_pixels} valid={valid_pixels} nan={nan_pixels} min={min_val:.4} max={max_val:.4} mean={mean:.4} {} | elapsed={:.2?} | stats={:?}",
-        meta.quantity.unit(),
-        tp.elapsed(),
-        store.stats()
+        "  total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} {} | elapsed={:.2?} | stats={:?}",
+        ps.total, ps.valid, ps.nans, ps.min, ps.max, ps.mean(),
+        meta.quantity.unit(), tp.elapsed(), store.stats()
     );
     Ok(())
-}
-
-#[inline]
-fn accumulate_stats(
-    vals: &[f32],
-    total: &mut u64,
-    valid: &mut u64,
-    nans: &mut u64,
-    min_val: &mut f64,
-    max_val: &mut f64,
-    sum_val: &mut f64,
-) {
-    *total += vals.len() as u64;
-    for &v in vals {
-        if v.is_nan() {
-            *nans += 1;
-        } else {
-            let vd = v as f64;
-            *valid += 1;
-            if vd < *min_val {
-                *min_val = vd;
-            }
-            if vd > *max_val {
-                *max_val = vd;
-            }
-            *sum_val += vd;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
+    use super::super::test_support::{mock_band_meta, MockDataset};
     use super::*;
 
     #[derive(Parser)]
     struct Wrapper {
         #[command(flatten)]
         args: VerifyReadArgs,
+    }
+
+    #[derive(Parser)]
+    struct GeoWrapper {
+        #[command(flatten)]
+        args: VerifyGeoArgs,
     }
 
     #[test]
@@ -445,82 +352,9 @@ mod tests {
         assert_eq!(ok.args.strip_rows, 128);
     }
 
-    #[derive(Parser)]
-    struct GeoWrapper {
-        #[command(flatten)]
-        args: VerifyGeoArgs,
-    }
-
-    struct MockDataset {
-        sensor: composat::SensorKind,
-        bands: Vec<composat::BandMeta>,
-    }
-
-    impl SatelliteDataset for MockDataset {
-        fn sensor(&self) -> composat::SensorKind {
-            self.sensor
-        }
-
-        fn platform(&self) -> &str {
-            "mock"
-        }
-
-        fn obs_time_midpoint_mjd(&self) -> f64 {
-            60_000.0
-        }
-
-        fn satellite_position(&self) -> composat::geo::SatellitePosition {
-            composat::geo::SatellitePosition {
-                lon_deg: 140.7,
-                lat_deg: 0.0,
-                r_s_km: 42_164.0,
-                r_eq_km: 6_378.137,
-                r_pol_km: 6_356.752_3,
-            }
-        }
-
-        fn available_bands(&self) -> Vec<BandKey> {
-            self.bands.iter().map(|m| m.key.clone()).collect()
-        }
-
-        fn band_meta(&self, band: &BandKey) -> composat::Result<&composat::BandMeta> {
-            self.bands
-                .iter()
-                .find(|m| &m.key == band)
-                .ok_or_else(|| composat::ComposatError::BandNotFound(band.clone()))
-        }
-
-        fn open_band(
-            &self,
-            band: &BandKey,
-            _store_ctx: &composat::store::BandStoreContext,
-        ) -> composat::Result<Arc<dyn composat::reader::BandSource>> {
-            Err(composat::ComposatError::BandNotFound(band.clone()))
-        }
-    }
-
-    fn mock_meta(name: &str, size: usize, wl: f64, res_m: u32) -> composat::BandMeta {
-        composat::BandMeta {
-            key: BandKey::new(name),
-            area: AreaDefinition::from_lonlat_bbox(
-                name,
-                "EPSG:4326",
-                [0.0, 0.0, 10.0, 10.0],
-                size,
-                size,
-            )
-            .unwrap(),
-            central_wavelength_um: wl,
-            nominal_resolution_m: res_m,
-            quantity: composat::band::PhysicalQuantity::BrightnessTemperatureK,
-        }
-    }
-
     #[test]
     fn verify_geo_args_band_optional() {
-        let omitted = GeoWrapper::try_parse_from(["test", "-i", "in"]).unwrap();
-        assert!(omitted.args.band.is_none());
-
+        assert!(GeoWrapper::try_parse_from(["test", "-i", "in"]).unwrap().args.band.is_none());
         let explicit = GeoWrapper::try_parse_from(["test", "-i", "in", "-b", "vis_06"]).unwrap();
         assert_eq!(explicit.args.band, Some(BandKey::new("vis_06")));
     }
@@ -530,29 +364,23 @@ mod tests {
         let ahi = MockDataset {
             sensor: composat::SensorKind::Ahi,
             bands: vec![
-                mock_meta("B03", 64, 0.64, 500),
-                mock_meta("B13", 16, 10.4, 2000),
+                mock_band_meta("B03", 64, 0.64, 500),
+                mock_band_meta("B13", 16, 10.4, 2000),
             ],
         };
-        assert_eq!(
-            select_verify_band(&ahi, Some(BandKey::new("B03"))).unwrap(),
-            BandKey::new("B03")
-        );
+        assert_eq!(select_verify_band(&ahi, Some(BandKey::new("B03"))).unwrap(), BandKey::new("B03"));
         assert_eq!(select_verify_band(&ahi, None).unwrap(), BandKey::new("B13"));
 
         let fci = MockDataset {
             sensor: composat::SensorKind::Fci,
             bands: vec![
-                mock_meta("ir_105", 16, 10.5, 2000),
-                mock_meta("vis_04", 32, 0.44, 1000),
+                mock_band_meta("ir_105", 16, 10.5, 2000),
+                mock_band_meta("vis_04", 32, 0.44, 1000),
             ],
         };
         assert_eq!(select_verify_band(&fci, None).unwrap(), BandKey::new("ir_105"));
 
-        let empty = MockDataset {
-            sensor: composat::SensorKind::Fci,
-            bands: vec![],
-        };
+        let empty = MockDataset { sensor: composat::SensorKind::Fci, bands: vec![] };
         assert!(select_verify_band(&empty, None).is_err());
     }
 
@@ -561,8 +389,8 @@ mod tests {
         let fci = MockDataset {
             sensor: composat::SensorKind::Fci,
             bands: vec![
-                mock_meta("vis_04", 32, 0.44, 1000),
-                mock_meta("ir_105", 16, 10.5, 2000),
+                mock_band_meta("vis_04", 32, 0.44, 1000),
+                mock_band_meta("ir_105", 16, 10.5, 2000),
             ],
         };
         let native = fci.bands[1].area.clone();
@@ -570,12 +398,8 @@ mod tests {
         assert_eq!(chosen.name(), "vis_04");
         assert_eq!((chosen.width(), chosen.height()), (32, 32));
 
-        let empty = MockDataset {
-            sensor: composat::SensorKind::Fci,
-            bands: vec![],
-        };
-        let fallback = select_default_target_area(&empty, &native);
-        assert_eq!(fallback.name(), "ir_105");
+        let empty = MockDataset { sensor: composat::SensorKind::Fci, bands: vec![] };
+        assert_eq!(select_default_target_area(&empty, &native).name(), "ir_105");
     }
 
     #[test]
@@ -590,9 +414,6 @@ mod tests {
             repeat: false,
         };
         let err = run_read(args).unwrap_err();
-        assert!(
-            err.to_string().contains("strip_rows"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("strip_rows"), "unexpected error: {err}");
     }
 }

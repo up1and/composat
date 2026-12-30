@@ -185,25 +185,14 @@ impl AbiCalibParams {
                     if !rad.is_finite() {
                         return f32::NAN;
                     }
-                    let rad_um = if rad_is_wavenumber {
-                        rad * wn_to_wl
-                    } else {
-                        rad
-                    };
-                    return if rad_um.is_finite() {
-                        rad_um as f32
-                    } else {
-                        f32::NAN
-                    };
+                    let rad_um = if rad_is_wavenumber { rad * wn_to_wl } else { rad };
+                    let v = rad_um as f32;
+                    return if v.is_finite() { v } else { f32::NAN };
                 }
 
                 if is_vnir {
-                    let refl_pct = rad * kappa0 * 100.0;
-                    if refl_pct.is_finite() {
-                        refl_pct as f32
-                    } else {
-                        f32::NAN
-                    }
+                    let v = (rad * kappa0 * 100.0) as f32;
+                    if v.is_finite() { v } else { f32::NAN }
                 } else {
                     if !rad.is_finite() || rad <= 0.0 {
                         return f32::NAN;
@@ -212,12 +201,8 @@ impl AbiCalibParams {
                     if !ratio.is_finite() || ratio <= 0.0 {
                         return f32::NAN;
                     }
-                    let bt = (fk2 / ratio.ln() - bc1) / bc2;
-                    if bt.is_finite() && bt > 0.0 {
-                        bt as f32
-                    } else {
-                        f32::NAN
-                    }
+                    let v = ((fk2 / ratio.ln() - bc1) / bc2) as f32;
+                    if v.is_finite() && v > 0.0 { v } else { f32::NAN }
                 }
             },
         ))

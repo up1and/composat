@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::geo::{AreaDefinition, CrsDescriptor};
-use crate::writer::crs_params::{geostationary_wkt, Ellipsoid, NormalizedProj4, Proj4ProjectionKind};
+use crate::writer::crs_params::{
+    geostationary_wkt, Ellipsoid, NormalizedProj4, NormalizedProjKind,
+};
 
 pub const TAG_MODEL_PIXEL_SCALE: u16 = 33550;
 pub const TAG_MODEL_TIEPOINT: u16 = 33922;
@@ -23,20 +25,7 @@ const KEY_PCS_CITATION: u16 = 3073;
 const KEY_PROJECTION: u16 = 3074;
 const KEY_PROJ_COORD_TRANS: u16 = 3075;
 const KEY_PROJ_LINEAR_UNITS: u16 = 3076;
-const KEY_PROJ_STD_PARALLEL1: u16 = 3078;
-const KEY_PROJ_STD_PARALLEL2: u16 = 3079;
-const KEY_PROJ_NAT_ORIGIN_LONG: u16 = 3080;
-const KEY_PROJ_NAT_ORIGIN_LAT: u16 = 3081;
-const KEY_PROJ_FALSE_EASTING: u16 = 3082;
-const KEY_PROJ_FALSE_NORTHING: u16 = 3083;
-const KEY_PROJ_FALSE_ORIGIN_LONG: u16 = 3084;
-const KEY_PROJ_FALSE_ORIGIN_LAT: u16 = 3085;
-const KEY_PROJ_FALSE_ORIGIN_EASTING: u16 = 3086;
-const KEY_PROJ_FALSE_ORIGIN_NORTHING: u16 = 3087;
 const KEY_PROJ_CENTER_LONG: u16 = 3088;
-const KEY_PROJ_CENTER_LAT: u16 = 3089;
-const KEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
-const KEY_PROJ_STRAIGHT_VERT_POLE_LONG: u16 = 3095;
 
 // GeoTIFF code constants
 const MODEL_TYPE_PROJECTED: u16 = 1;
@@ -48,13 +37,6 @@ const LINEAR_METER: u16 = 9001;
 const GCS_WGS84: u16 = 4326;
 const PCS_WEB_MERCATOR: u16 = 3857;
 
-const CT_TRANSVERSE_MERCATOR: u16 = 1;
-const CT_MERCATOR: u16 = 7;
-const CT_LAMBERT_CONF_CONIC_2SP: u16 = 8;
-const CT_STEREOGRAPHIC: u16 = 14;
-const CT_POLAR_STEREOGRAPHIC: u16 = 15;
-const CT_EQUIRECTANGULAR: u16 = 17;
-
 /// Complete GeoTIFF tag payload derived from an `AreaDefinition`.
 #[derive(Clone, Debug)]
 pub struct GeoTiffMetadata {
@@ -65,6 +47,7 @@ pub struct GeoTiffMetadata {
     pub geo_ascii_params: Option<Vec<u8>>,
 }
 
+#[derive(Default)]
 struct GeoKeyBuilder {
     keys: BTreeMap<u16, (u16, u16, u16)>,
     doubles: Vec<f64>,
@@ -72,14 +55,6 @@ struct GeoKeyBuilder {
 }
 
 impl GeoKeyBuilder {
-    fn new() -> Self {
-        Self {
-            keys: BTreeMap::new(),
-            doubles: Vec::new(),
-            ascii: String::new(),
-        }
-    }
-
     fn set_short(&mut self, key_id: u16, value: u16) {
         self.keys.insert(key_id, (0, 1, value));
     }
@@ -94,8 +69,20 @@ impl GeoKeyBuilder {
         let offset = self.ascii.len() as u16;
         self.ascii.push_str(text);
         self.ascii.push('|');
-        let count = (text.len() + 1) as u16;
-        self.keys.insert(key_id, (TAG_GEO_ASCII_PARAMS, count, offset));
+        self.keys.insert(key_id, (TAG_GEO_ASCII_PARAMS, (text.len() + 1) as u16, offset));
+    }
+
+    fn set_geographic_cs(&mut self, epsg: Option<u16>, ellipsoid: Option<Ellipsoid>) {
+        match (epsg, ellipsoid) {
+            (Some(code), _) => self.set_short(KEY_GEOGRAPHIC_TYPE, code),
+            (None, Some(e)) if e.is_wgs84 => self.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84),
+            (None, Some(e)) => {
+                self.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
+                self.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
+                self.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
+            }
+            (None, None) => self.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED),
+        }
     }
 
     fn build(self) -> (Vec<u16>, Vec<f64>, Option<Vec<u8>>) {
@@ -104,13 +91,11 @@ impl GeoKeyBuilder {
         for (key_id, (loc, count, val_off)) in self.keys {
             dir.extend_from_slice(&[key_id, loc, count, val_off]);
         }
-        let ascii_bytes = if self.ascii.is_empty() {
-            None
-        } else {
+        let ascii_bytes = (!self.ascii.is_empty()).then(|| {
             let mut b = self.ascii.into_bytes();
             b.push(0);
-            Some(b)
-        };
+            b
+        });
         (dir, self.doubles, ascii_bytes)
     }
 }
@@ -121,7 +106,7 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
     let pixel_scale = [area.pixel_size_x(), area.pixel_size_y(), 0.0];
     let tiepoint = [0.0, 0.0, 0.0, extent[0], extent[3], 0.0];
 
-    let mut kb = GeoKeyBuilder::new();
+    let mut kb = GeoKeyBuilder::default();
     kb.set_short(KEY_GT_RASTER_TYPE, RASTER_PIXEL_IS_AREA);
 
     match area.projection().crs_descriptor() {
@@ -135,121 +120,39 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
             kb.set_short(KEY_PROJECTED_CS_TYPE, PCS_WEB_MERCATOR);
             kb.set_short(KEY_PROJ_LINEAR_UNITS, LINEAR_METER);
         }
-        CrsDescriptor::Geostationary {
-            lon_0,
-            h,
-            a,
-            b,
-            sweep,
-        } => {
+        CrsDescriptor::Geostationary { lon_0, h, a, b, sweep: _ } => {
             let proj4 = area.projection().proj4_string();
             let e = Ellipsoid::from_axes(a, b);
+            // `sweep` is carried in EXTENSION["PROJ4", "..."] via GeosProjection::proj4_string().
             let pe_string = format!("ESRI PE String = {}", geostationary_wkt(lon_0, h, &e, &proj4));
-            let _ = sweep; // Included in EXTENSION["PROJ4", "..."] via GeosProjection::proj4_string().
             kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
-            if e.is_wgs84 {
-                kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84);
-            } else {
-                kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
-                kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
-                kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
-            }
+            kb.set_geographic_cs(None, Some(e));
             kb.set_short(KEY_PROJECTED_CS_TYPE, USER_DEFINED);
             kb.set_ascii(KEY_PCS_CITATION, &pe_string);
             kb.set_short(KEY_PROJECTION, USER_DEFINED);
             kb.set_short(KEY_PROJ_LINEAR_UNITS, LINEAR_METER);
             kb.set_double(KEY_PROJ_CENTER_LONG, lon_0);
         }
-        CrsDescriptor::Proj4 {
-            proj4,
-            epsg,
-            is_geographic,
-        } => {
+        CrsDescriptor::Proj4 { proj4, epsg, is_geographic } => {
             let norm = NormalizedProj4::parse(&proj4, is_geographic);
-            if is_geographic || matches!(norm.kind, Proj4ProjectionKind::Geographic) {
+            if is_geographic || matches!(norm.kind, NormalizedProjKind::Geographic) {
                 kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_GEOGRAPHIC);
-                match (epsg, norm.ellipsoid) {
-                    (Some(code), _) => kb.set_short(KEY_GEOGRAPHIC_TYPE, code),
-                    (None, Some(e)) if e.is_wgs84 => kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84),
-                    (None, Some(e)) => {
-                        kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
-                        kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
-                        kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
-                    }
-                    (None, None) => kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED),
-                }
+                kb.set_geographic_cs(epsg, norm.ellipsoid);
                 kb.set_short(KEY_GEOG_ANGULAR_UNITS, ANGULAR_DEGREE);
                 kb.set_ascii(KEY_GEOG_CITATION, &proj4);
             } else {
                 kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_PROJECTED);
-                match norm.ellipsoid {
-                    Some(e) if e.is_wgs84 => kb.set_short(KEY_GEOGRAPHIC_TYPE, GCS_WGS84),
-                    Some(e) => {
-                        kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED);
-                        kb.set_double(KEY_GEOG_SEMI_MAJOR_AXIS, e.a);
-                        kb.set_double(KEY_GEOG_SEMI_MINOR_AXIS, e.b);
-                    }
-                    None => kb.set_short(KEY_GEOGRAPHIC_TYPE, USER_DEFINED),
-                }
+                kb.set_geographic_cs(None, norm.ellipsoid);
                 kb.set_short(KEY_PROJECTED_CS_TYPE, epsg.unwrap_or(USER_DEFINED));
                 kb.set_short(KEY_PROJECTION, USER_DEFINED);
                 kb.set_short(KEY_PROJ_LINEAR_UNITS, LINEAR_METER);
-
-                match norm.kind {
-                    Proj4ProjectionKind::Lcc { lat_1, lat_2, lat_0, lon_0, x_0, y_0 } => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_LAMBERT_CONF_CONIC_2SP);
-                        kb.set_double(KEY_PROJ_STD_PARALLEL1, lat_1);
-                        kb.set_double(KEY_PROJ_STD_PARALLEL2, lat_2);
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LONG, lon_0);
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_LAT, lat_0);
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_EASTING, x_0);
-                        kb.set_double(KEY_PROJ_FALSE_ORIGIN_NORTHING, y_0);
+                if let NormalizedProjKind::Projected(meta) = &norm.kind {
+                    kb.set_short(KEY_PROJ_COORD_TRANS, meta.geokey_ct);
+                    for &(key_id, val) in &meta.geokey_params {
+                        kb.set_double(key_id, val);
                     }
-                    Proj4ProjectionKind::PolarStereographic { lat_0, lat_ts, lon_0, k, x_0, y_0 } => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_POLAR_STEREOGRAPHIC);
-                        kb.set_double(KEY_PROJ_STRAIGHT_VERT_POLE_LONG, lon_0);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_ts.unwrap_or(lat_0));
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
-                    }
-                    Proj4ProjectionKind::Stereographic { lat_0, lon_0, k, x_0, y_0 } => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_STEREOGRAPHIC);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
-                    }
-                    Proj4ProjectionKind::Equirectangular { lat_ts, lat_0, lon_0, x_0, y_0 } => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_EQUIRECTANGULAR);
-                        kb.set_double(KEY_PROJ_CENTER_LONG, lon_0);
-                        kb.set_double(KEY_PROJ_CENTER_LAT, lat_0);
-                        kb.set_double(KEY_PROJ_STD_PARALLEL1, lat_ts);
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
-                    }
-                    Proj4ProjectionKind::Mercator { lat_0, lon_0, k, x_0, y_0, .. } => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_MERCATOR);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
-                    }
-                    Proj4ProjectionKind::TransverseMercator { lat_0, lon_0, k, x_0, y_0 } => {
-                        kb.set_short(KEY_PROJ_COORD_TRANS, CT_TRANSVERSE_MERCATOR);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LONG, lon_0);
-                        kb.set_double(KEY_PROJ_NAT_ORIGIN_LAT, lat_0);
-                        kb.set_double(KEY_PROJ_SCALE_AT_NAT_ORIGIN, k);
-                        kb.set_double(KEY_PROJ_FALSE_EASTING, x_0);
-                        kb.set_double(KEY_PROJ_FALSE_NORTHING, y_0);
-                    }
-                    Proj4ProjectionKind::Unknown | Proj4ProjectionKind::Geographic => {}
                 }
-                if matches!(norm.kind, Proj4ProjectionKind::Unknown | Proj4ProjectionKind::Geographic)
-                    || norm.ellipsoid.is_none()
-                {
+                if !matches!(norm.kind, NormalizedProjKind::Projected(_)) || norm.ellipsoid.is_none() {
                     kb.set_ascii(KEY_PCS_CITATION, &proj4);
                 }
             }

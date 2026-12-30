@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::band::{BandKey, CalibMode, CalibrationTarget, PhysicalQuantity, SensorKind};
 use crate::compositor::NightBackground;
 use crate::enhancer::{PixelFormat, PixelFormatMode};
-use crate::error::{Result, ComposatError};
+use crate::error::{ComposatError, Result};
 use crate::geo::AreaDefinition;
 use crate::modifier::{RayleighBandSet, RayleighMode, RayleighSource};
 use crate::reader::abi::{is_abi_dir, is_abi_file, AbiDataset};
@@ -110,9 +110,7 @@ struct CachedThreadPool {
 
 impl CachedThreadPool {
     fn new() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
+        Self { inner: Mutex::new(None) }
     }
 
     fn get_or_init(&self, threads: usize) -> Result<Arc<rayon::ThreadPool>> {
@@ -130,22 +128,167 @@ impl CachedThreadPool {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(n_threads)
                 .build()
-                .map_err(|e| {
-                    ComposatError::Resample(format!("failed to create rayon pool: {e}"))
-                })?,
+                .map_err(|e| ComposatError::Resample(format!("failed to create rayon pool: {e}")))?,
         );
         *guard = Some((n_threads, Arc::clone(&pool)));
         Ok(pool)
     }
 }
 
-struct PreparedRender {
+enum WriterPlan {
+    GeoTiff(GeoTiffOptions),
+    Cog(CogOptions),
+    Png { rows_per_strip: usize },
+    Webp,
+    NetCdf { deflate_level: Option<u8>, shuffle: bool },
+}
+
+struct ValidatedRenderPlan {
     recipe: CompositeRecipe,
     target_area: AreaDefinition,
     rayleigh_set: Option<Arc<RayleighBandSet>>,
-    effective_layout: TiffLayout,
-    effective_format: PixelFormat,
+    layout: TiffLayout,
+    format: PixelFormat,
     output_format: OutputFormat,
+    writer: WriterPlan,
+}
+
+impl ValidatedRenderPlan {
+    fn build(
+        scene: &Scene,
+        composite: &str,
+        options: &RenderOptions,
+        output_format: OutputFormat,
+    ) -> Result<Self> {
+        let mut recipe = scene.registry.resolve_for_dataset(composite, scene.dataset.as_ref())?;
+        if let Some(ref enh_name) = options.enhancement {
+            if options.format == PixelFormatMode::Explicit(PixelFormat::Float32) {
+                return Err(ComposatError::Recipe(format!(
+                    "composite '{composite}': enhancement override '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
+                )));
+            }
+            recipe = scene.registry.apply_enhancement(&recipe, enh_name)?;
+        }
+
+        let format = match options.format {
+            PixelFormatMode::Explicit(fmt) => fmt,
+            PixelFormatMode::Auto { nodata } => {
+                if recipe.is_scalar() && output_format != OutputFormat::Webp {
+                    PixelFormat::Gray8 { nodata }
+                } else {
+                    PixelFormat::Rgba8
+                }
+            }
+        };
+
+        if options.cog && output_format != OutputFormat::GeoTiff {
+            return Err(ComposatError::Writer("COG output is only supported for GeoTIFF".to_string()));
+        }
+        let (layout, writer) = match output_format {
+            OutputFormat::GeoTiff => {
+                let gt_opts = GeoTiffOptions {
+                    layout: options.layout, compression: options.compression, format,
+                    bigtiff: options.bigtiff, bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
+                };
+                if options.cog {
+                    if !matches!(options.layout, TiffLayout::Tiled { .. }) {
+                        return Err(ComposatError::Writer("COG output requires tiled layout (cannot combine cog with stripped layout)".to_string()));
+                    }
+                    (options.layout, WriterPlan::Cog(CogOptions::try_from(gt_opts)?))
+                } else {
+                    (options.layout, WriterPlan::GeoTiff(gt_opts))
+                }
+            }
+            OutputFormat::Png => {
+                if format == PixelFormat::Float32 {
+                    return Err(ComposatError::Writer("PNG output does not support Float32 pixel format (use rgba8, rgb8, or gray8)".to_string()));
+                }
+                let rows_per_strip = match options.layout {
+                    TiffLayout::Stripped { rows_per_strip } => rows_per_strip,
+                    TiffLayout::Tiled { tile_height, .. } => tile_height.min(DEFAULT_PNG_STRIP_ROWS).max(1),
+                };
+                (TiffLayout::Stripped { rows_per_strip }, WriterPlan::Png { rows_per_strip })
+            }
+            OutputFormat::Webp => {
+                if matches!(format, PixelFormat::Gray8 { .. } | PixelFormat::Float32) {
+                    return Err(ComposatError::Writer("WebP output only supports rgba8 and rgb8 pixel formats (gray8 and float32 are not supported)".to_string()));
+                }
+                (options.layout, WriterPlan::Webp)
+            }
+            OutputFormat::NetCdf => {
+                let (deflate_level, shuffle) = match options.compression {
+                    Compression::Deflate => (Some(DEFAULT_NETCDF_DEFLATE_LEVEL), true),
+                    Compression::None => (None, false),
+                    Compression::Lzw | Compression::Zstd => return Err(ComposatError::Writer("NetCDF output only supports deflate and none compression (lzw and zstd are not supported)".to_string())),
+                };
+                (options.layout, WriterPlan::NetCdf { deflate_level, shuffle })
+            }
+        };
+
+        recipe.validate_format(format)?;
+        let req_bands = recipe.required_bands();
+        let wavelengths_um: Vec<_> = req_bands
+            .iter()
+            .map(|b| Ok((b.clone(), scene.dataset.band_meta(b)?.central_wavelength_um)))
+            .collect::<Result<_>>()?;
+        let ray_bands = recipe.rayleigh_bands();
+        let rayleigh_set = if ray_bands.is_empty() { None }
+            else { Some(scene.load_rayleigh_set(&ray_bands, recipe.atmosphere(), options.rayleigh_mode, &wavelengths_um)?) };
+        let target_area = match options.target_area.as_ref() {
+            Some(area) => area.clone(),
+            None => scene.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
+        };
+        let (w, h) = (target_area.width(), target_area.height());
+        if output_format == OutputFormat::Png && (w > i32::MAX as usize || h > i32::MAX as usize) {
+            return Err(ComposatError::Writer(format!("PNG dimensions {w}x{h} exceed maximum supported size {}x{}", i32::MAX, i32::MAX)));
+        }
+        if output_format == OutputFormat::Webp && (w > MAX_WEBP_DIMENSION || h > MAX_WEBP_DIMENSION) {
+            return Err(ComposatError::Writer(format!("WebP dimensions {w}x{h} exceed WebP maximum size {MAX_WEBP_DIMENSION}x{MAX_WEBP_DIMENSION}; use --resolution or --bbox/--size (target_area) to downscale")));
+        }
+        Ok(Self { recipe, target_area, rayleigh_set, layout, format, output_format, writer })
+    }
+
+    fn create_writer(&self, out_path: &Path, composite: &str, scene: &Scene) -> Result<(Box<dyn ImageWriter>, Arc<AtomicBool>, usize)> {
+        let no_big = || Arc::new(AtomicBool::new(false));
+        let (w, h) = (self.target_area.width(), self.target_area.height());
+        Ok(match self.writer {
+            WriterPlan::GeoTiff(opts) => {
+                let wr = GeoTiffWriter::create(out_path, &self.target_area, opts)?;
+                let is_big = wr.is_bigtiff();
+                (Box::new(wr), Arc::new(AtomicBool::new(is_big)), 0)
+            }
+            WriterPlan::Cog(opts) => {
+                let wr = CogWriter::create_in(out_path, &self.target_area, opts, scene.cog_spool_dir())?;
+                let (flag, ovs) = (wr.bigtiff_flag(), wr.overview_dimensions().len());
+                (Box::new(wr), flag, ovs)
+            }
+            WriterPlan::Png { rows_per_strip } => (
+                Box::new(PngWriter::create(out_path, w, h, PngOptions { format: self.format, rows_per_strip })?), no_big(), 0,
+            ),
+            WriterPlan::Webp => (
+                Box::new(WebpWriter::create(out_path, w, h, WebpOptions { layout: self.layout, format: self.format })?), no_big(), 0,
+            ),
+            WriterPlan::NetCdf { deflate_level, shuffle } => {
+                let metadata = scene.build_netcdf_metadata(composite, &self.recipe, self.format);
+                (Box::new(NetcdfWriter::create(out_path, &self.target_area, NetcdfOptions { layout: self.layout, format: self.format, deflate_level, shuffle, metadata })?), no_big(), 0)
+            }
+        })
+    }
+}
+
+fn classify_sensor_file(path: &Path) -> Result<SensorKind> {
+    if is_hsd_file(path) {
+        Ok(SensorKind::Ahi)
+    } else if is_abi_file(path) {
+        Ok(SensorKind::Abi)
+    } else if is_fci_file(path) {
+        Ok(SensorKind::Fci)
+    } else {
+        Err(ComposatError::Store(format!(
+            "unsupported or unrecognized satellite dataset file '{}'",
+            path.display()
+        )))
+    }
 }
 
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
@@ -165,16 +308,17 @@ impl Scene {
     /// Auto-detect satellite dataset format at `path` and construct a `Scene`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
-        if p.is_dir() && is_hsd_dir(p) {
-            return Self::from_hsd_dir(p);
-        }
-        if p.is_dir() && is_abi_dir(p) {
-            return Self::from_abi_dir(p);
-        }
-        if p.is_dir() && is_fci_dir(p) {
-            return Self::from_fci_dir(p);
-        }
-        if p.is_file() {
+        if p.is_dir() {
+            if is_hsd_dir(p) {
+                return Self::from_hsd_dir(p);
+            }
+            if is_abi_dir(p) {
+                return Self::from_abi_dir(p);
+            }
+            if is_fci_dir(p) {
+                return Self::from_fci_dir(p);
+            }
+        } else if p.is_file() {
             return Self::open_files(&[p.to_path_buf()]);
         }
         Err(ComposatError::Store(format!(
@@ -185,38 +329,19 @@ impl Scene {
 
     /// Auto-detect satellite dataset format from a non-empty, homogeneous list of files.
     pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
-        if paths.is_empty() {
-            return Err(ComposatError::Store(
-                "no satellite dataset files provided".to_string(),
-            ));
-        }
-
-        let mut detected: Option<SensorKind> = None;
-        for p in paths {
-            let sensor = if is_hsd_file(p) {
-                SensorKind::Ahi
-            } else if is_abi_file(p) {
-                SensorKind::Abi
-            } else if is_fci_file(p) {
-                SensorKind::Fci
-            } else {
+        let Some((first_path, rest)) = paths.split_first() else {
+            return Err(ComposatError::Store("no satellite dataset files provided".to_string()));
+        };
+        let first = classify_sensor_file(first_path)?;
+        for p in rest {
+            let sensor = classify_sensor_file(p)?;
+            if sensor != first {
                 return Err(ComposatError::Store(format!(
-                    "unsupported or unrecognized satellite dataset file '{}'",
-                    p.display()
+                    "mixed satellite dataset formats in file list: {first} and {sensor}"
                 )));
-            };
-            if let Some(first) = detected {
-                if sensor != first {
-                    return Err(ComposatError::Store(format!(
-                        "mixed satellite dataset formats in file list: {first} and {sensor}"
-                    )));
-                }
-            } else {
-                detected = Some(sensor);
             }
         }
-
-        match detected.unwrap() {
+        match first {
             SensorKind::Ahi => Self::from_hsd_files(paths),
             SensorKind::Abi => Self::from_abi_files(paths),
             SensorKind::Fci => Self::from_fci_files(paths),
@@ -225,33 +350,27 @@ impl Scene {
     }
 
     pub fn from_hsd_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let dataset = Arc::new(HsdDataset::from_dir(dir)?);
-        Self::from_dataset(dataset)
+        Self::from_dataset(Arc::new(HsdDataset::from_dir(dir)?))
     }
 
     pub fn from_hsd_files(paths: &[PathBuf]) -> Result<Self> {
-        let dataset = Arc::new(HsdDataset::from_paths(paths)?);
-        Self::from_dataset(dataset)
+        Self::from_dataset(Arc::new(HsdDataset::from_paths(paths)?))
     }
 
     pub fn from_abi_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let dataset = Arc::new(AbiDataset::from_dir(dir)?);
-        Self::from_dataset(dataset)
+        Self::from_dataset(Arc::new(AbiDataset::from_dir(dir)?))
     }
 
     pub fn from_abi_files(paths: &[PathBuf]) -> Result<Self> {
-        let dataset = Arc::new(AbiDataset::from_files(paths)?);
-        Self::from_dataset(dataset)
+        Self::from_dataset(Arc::new(AbiDataset::from_files(paths)?))
     }
 
     pub fn from_fci_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let dataset = Arc::new(FciDataset::from_dir(dir)?);
-        Self::from_dataset(dataset)
+        Self::from_dataset(Arc::new(FciDataset::from_dir(dir)?))
     }
 
     pub fn from_fci_files(paths: &[PathBuf]) -> Result<Self> {
-        let dataset = Arc::new(FciDataset::from_files(paths)?);
-        Self::from_dataset(dataset)
+        Self::from_dataset(Arc::new(FciDataset::from_files(paths)?))
     }
 
     pub fn from_dataset(dataset: Arc<dyn SatelliteDataset>) -> Result<Self> {
@@ -307,9 +426,7 @@ impl Scene {
 
     /// Return the composite's native output resolution in meters for this dataset.
     pub fn native_resolution(&self, composite: &str) -> Result<u32> {
-        let recipe = self
-            .registry
-            .resolve_for_dataset(composite, self.dataset.as_ref())?;
+        let recipe = self.registry.resolve_for_dataset(composite, self.dataset.as_ref())?;
         for band in recipe.required_bands() {
             self.dataset.band_meta(&band)?;
         }
@@ -327,22 +444,13 @@ impl Scene {
         }
     }
 
-    fn load_rayleigh_set(
-        &self,
-        bands: &[BandKey],
-        atmosphere: &str,
-        mode: RayleighMode,
-        wavelengths_um: &[(BandKey, f64)],
-    ) -> Result<Arc<RayleighBandSet>> {
-        let mut set = RayleighBandSet::new();
-        let mut missing = Vec::new();
+    fn load_rayleigh_set(&self, bands: &[BandKey], atmosphere: &str, mode: RayleighMode, wavelengths_um: &[(BandKey, f64)]) -> Result<Arc<RayleighBandSet>> {
+        let lock = || self.rayleigh_cache.lock().map_err(|_| ComposatError::Store("scene rayleigh cache lock poisoned".to_string()));
+        let (mut set, mut missing) = (RayleighBandSet::new(), Vec::new());
         {
-            let guard = self.rayleigh_cache.lock().map_err(|_| {
-                ComposatError::Store("scene rayleigh cache lock poisoned".to_string())
-            })?;
+            let guard = lock()?;
             for band in bands {
-                let key = (atmosphere.to_string(), mode, band.clone());
-                if let Some(src) = guard.get(&key) {
+                if let Some(src) = guard.get(&(atmosphere.to_string(), mode, band.clone())) {
                     set.insert(band.clone(), src.clone());
                 } else {
                     missing.push(band.clone());
@@ -350,20 +458,10 @@ impl Scene {
             }
         }
         if !missing.is_empty() {
-            let loaded = RayleighBandSet::load_for_bands(
-                self.dataset.sensor(),
-                &missing,
-                atmosphere,
-                mode,
-                self.lut_dir.as_deref(),
-                wavelengths_um,
-            )?;
-            let mut guard = self.rayleigh_cache.lock().map_err(|_| {
-                ComposatError::Store("scene rayleigh cache lock poisoned".to_string())
-            })?;
+            let loaded = RayleighBandSet::load_for_bands(self.dataset.sensor(), &missing, atmosphere, mode, self.lut_dir.as_deref(), wavelengths_um)?;
+            let mut guard = lock()?;
             for (band, src) in loaded.entries() {
-                let key = (atmosphere.to_string(), mode, band.clone());
-                let cached = guard.entry(key).or_insert_with(|| src.clone());
+                let cached = guard.entry((atmosphere.to_string(), mode, band.clone())).or_insert_with(|| src.clone());
                 set.insert(band.clone(), cached.clone());
             }
         }
@@ -372,13 +470,49 @@ impl Scene {
 
     /// Snapshot cumulative I/O and cache statistics for the persistent `BandStore`.
     pub fn store_stats(&self) -> StoreStats {
-        let Ok(guard) = self.cached_store.lock() else {
-            return StoreStats::default();
-        };
-        guard.as_ref().map(|s| s.stats()).unwrap_or_default()
+        self.cached_store.lock().ok().and_then(|g| g.as_ref().map(|s| s.stats())).unwrap_or_default()
     }
 
-    fn get_or_init_store(&self, mode: BandStoreMode) -> Result<Arc<BandStore>> {
+    fn resolve_store_mode(&self) -> BandStoreMode {
+        match &self.store_mode {
+            BandStoreMode::Auto { cache_dir, lru_budget_bytes } => match self.dataset.access_pattern() {
+                BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached { lru_budget_bytes: *lru_budget_bytes },
+                BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked { cache_dir: cache_dir.clone(), lru_budget_bytes: *lru_budget_bytes },
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn cog_spool_dir(&self) -> Option<&Path> {
+        match &self.store_mode {
+            BandStoreMode::Auto { cache_dir, .. } | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
+            BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
+            BandStoreMode::ChunkCached { .. } => None,
+        }
+    }
+
+    fn build_netcdf_metadata(&self, composite: &str, recipe: &CompositeRecipe, format: PixelFormat) -> NetcdfMetadata {
+        let long_name = if recipe.description.is_empty() { composite } else { &recipe.description };
+        let units = (format == PixelFormat::Float32 && recipe.is_single_band()).then(|| {
+            if recipe.calibration == CalibrationTarget::Radiance {
+                Some(PhysicalQuantity::Radiance.unit().to_string())
+            } else {
+                let req = recipe.required_bands();
+                (req.len() == 1).then(|| self.dataset.band_meta(&req[0]).ok().map(|m| m.quantity.unit().to_string())).flatten()
+            }
+        }).flatten();
+        NetcdfMetadata {
+            variable_name: Some(composite.to_string()),
+            long_name: Some(long_name.to_string()),
+            units,
+            platform: Some(self.dataset.platform().to_string()),
+            sensor: Some(self.dataset.sensor().name().to_string()),
+            observation_time: Some(crate::reader::mjd_to_utc_string(self.dataset.obs_time_midpoint_mjd())),
+            composite: Some(composite.to_string()),
+        }
+    }
+
+    fn get_or_init_store(&self) -> Result<Arc<BandStore>> {
         let mut guard = self
             .cached_store
             .lock()
@@ -386,166 +520,16 @@ impl Scene {
         if let Some(store) = guard.as_ref() {
             return Ok(Arc::clone(store));
         }
-        let store = Arc::new(BandStore::new(Arc::clone(&self.dataset), mode));
+        let store = Arc::new(BandStore::new(Arc::clone(&self.dataset), self.resolve_store_mode()));
         *guard = Some(Arc::clone(&store));
         Ok(store)
     }
 
-    fn prepare_render(
-        &self,
-        composite: &str,
-        options: &RenderOptions,
-        output_format: OutputFormat,
-    ) -> Result<PreparedRender> {
-        let mut recipe = self
-            .registry
-            .resolve_for_dataset(composite, self.dataset.as_ref())?;
-        if let Some(ref enh_name) = options.enhancement {
-            if options.format == PixelFormatMode::Explicit(PixelFormat::Float32) {
-                return Err(ComposatError::Recipe(format!(
-                    "composite '{composite}': enhancement override '{enh_name}' cannot be combined with Float32 format (Float32 writes raw physical values)"
-                )));
-            }
-            recipe = self.registry.apply_enhancement(&recipe, enh_name)?;
-        }
-
-        let effective_format = match options.format {
-            PixelFormatMode::Explicit(fmt) => fmt,
-            PixelFormatMode::Auto { nodata } => {
-                if recipe.is_scalar() && output_format != OutputFormat::Webp {
-                    PixelFormat::Gray8 { nodata }
-                } else {
-                    PixelFormat::Rgba8
-                }
-            }
-        };
-
-        let effective_layout = match output_format {
-            OutputFormat::GeoTiff => {
-                if options.cog && !matches!(options.layout, TiffLayout::Tiled { .. }) {
-                    return Err(ComposatError::Writer(
-                        "COG output requires tiled layout (cannot combine cog with stripped layout)"
-                            .to_string(),
-                    ));
-                }
-                options.layout
-            }
-            OutputFormat::Png => {
-                if options.cog {
-                    return Err(ComposatError::Writer(
-                        "COG output is only supported for GeoTIFF".to_string(),
-                    ));
-                }
-                if effective_format == PixelFormat::Float32 {
-                    return Err(ComposatError::Writer(
-                        "PNG output does not support Float32 pixel format (use rgba8, rgb8, or gray8)"
-                            .to_string(),
-                    ));
-                }
-                match options.layout {
-                    TiffLayout::Stripped { rows_per_strip } => {
-                        TiffLayout::Stripped { rows_per_strip }
-                    }
-                    TiffLayout::Tiled { tile_height, .. } => TiffLayout::Stripped {
-                        rows_per_strip: tile_height.min(DEFAULT_PNG_STRIP_ROWS).max(1),
-                    },
-                }
-            }
-            OutputFormat::Webp => {
-                if options.cog {
-                    return Err(ComposatError::Writer(
-                        "COG output is only supported for GeoTIFF".to_string(),
-                    ));
-                }
-                if matches!(effective_format, PixelFormat::Gray8 { .. } | PixelFormat::Float32) {
-                    return Err(ComposatError::Writer(
-                        "WebP output only supports rgba8 and rgb8 pixel formats (gray8 and float32 are not supported)"
-                            .to_string(),
-                    ));
-                }
-                options.layout
-            }
-            OutputFormat::NetCdf => {
-                if options.cog {
-                    return Err(ComposatError::Writer(
-                        "COG output is only supported for GeoTIFF".to_string(),
-                    ));
-                }
-                if matches!(options.compression, Compression::Lzw | Compression::Zstd) {
-                    return Err(ComposatError::Writer(
-                        "NetCDF output only supports deflate and none compression (lzw and zstd are not supported)"
-                            .to_string(),
-                    ));
-                }
-                options.layout
-            }
-        };
-
-        recipe.validate_format(effective_format)?;
-        let req_bands = recipe.required_bands();
-        let mut wavelengths_um = Vec::with_capacity(req_bands.len());
-        for band in &req_bands {
-            let meta = self.dataset.band_meta(band)?;
-            wavelengths_um.push((band.clone(), meta.central_wavelength_um));
-        }
-        let ray_bands = recipe.rayleigh_bands();
-        let rayleigh_set = if !ray_bands.is_empty() {
-            Some(self.load_rayleigh_set(
-                &ray_bands,
-                recipe.atmosphere(),
-                options.rayleigh_mode,
-                &wavelengths_um,
-            )?)
-        } else {
-            None
-        };
-        let target_area = match options.target_area.as_ref() {
-            Some(area) => area.clone(),
-            None => self.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
-        };
-
-        if output_format == OutputFormat::Png
-            && (target_area.width() > i32::MAX as usize
-                || target_area.height() > i32::MAX as usize)
-        {
-            return Err(ComposatError::Writer(format!(
-                "PNG dimensions {}x{} exceed maximum supported size {}x{}",
-                target_area.width(),
-                target_area.height(),
-                i32::MAX,
-                i32::MAX
-            )));
-        }
-        if output_format == OutputFormat::Webp
-            && (target_area.width() > MAX_WEBP_DIMENSION
-                || target_area.height() > MAX_WEBP_DIMENSION)
-        {
-            return Err(ComposatError::Writer(format!(
-                "WebP dimensions {}x{} exceed WebP maximum size {MAX_WEBP_DIMENSION}x{MAX_WEBP_DIMENSION}; use --resolution or --bbox/--size (target_area) to downscale",
-                target_area.width(),
-                target_area.height(),
-            )));
-        }
-
-        Ok(PreparedRender {
-            recipe,
-            target_area,
-            rayleigh_set,
-            effective_layout,
-            effective_format,
-            output_format,
-        })
-    }
-
     #[inline]
-    fn resolve_output_format(
-        output_path: &Path,
-        options: &RenderOptions,
-    ) -> Result<OutputFormat> {
-        match options.output_format {
-            Some(fmt) => Ok(fmt),
-            None => OutputFormat::from_path(output_path),
-        }
+    fn resolve_output_format(output_path: &Path, options: &RenderOptions) -> Result<OutputFormat> {
+        options
+            .output_format
+            .map_or_else(|| OutputFormat::from_path(output_path), Ok)
     }
 
     /// Validate a composite render request without opening any output file.
@@ -559,7 +543,7 @@ impl Scene {
     /// call does not reload `.rlut` files from disk.
     pub fn validate(&self, composite: &str, options: &RenderOptions) -> Result<()> {
         let output_format = options.output_format.unwrap_or(OutputFormat::GeoTiff);
-        self.prepare_render(composite, options, output_format)?;
+        ValidatedRenderPlan::build(self, composite, options, output_format)?;
         Ok(())
     }
 
@@ -577,7 +561,7 @@ impl Scene {
         options: &RenderOptions,
     ) -> Result<()> {
         let output_format = Self::resolve_output_format(output_path.as_ref(), options)?;
-        self.prepare_render(composite, options, output_format)?;
+        ValidatedRenderPlan::build(self, composite, options, output_format)?;
         Ok(())
     }
 
@@ -592,186 +576,35 @@ impl Scene {
         let t_total = Instant::now();
         let out_path = output_path.as_ref();
         let output_format = Self::resolve_output_format(out_path, options)?;
-        let prepared = self.prepare_render(composite, options, output_format)?;
+        let plan = ValidatedRenderPlan::build(self, composite, options, output_format)?;
 
-        // Resolve adaptive BandStoreMode based on dataset access pattern.
-        let effective_mode = match &self.store_mode {
-            BandStoreMode::Auto {
-                cache_dir,
-                lru_budget_bytes,
-            } => match self.dataset.access_pattern() {
-                BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached {
-                    lru_budget_bytes: *lru_budget_bytes,
-                },
-                BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked {
-                    cache_dir: cache_dir.clone(),
-                    lru_budget_bytes: *lru_budget_bytes,
-                },
-            },
-            other => other.clone(),
-        };
-
-        let store = self.get_or_init_store(effective_mode)?;
+        let store = self.get_or_init_store()?;
         let thread_pool = Some(self.thread_pool.get_or_init(options.threads)?);
         let sched_opts = ScheduleOptions {
-            layout: prepared.effective_layout,
+            layout: plan.layout,
             resample_method: options.resample_method,
-            format: prepared.effective_format,
+            format: plan.format,
             threads: options.threads,
             calib_mode: options.calib_mode,
             rayleigh_mode: options.rayleigh_mode,
             lut_dir: self.lut_dir.clone(),
-            rayleigh_set: prepared.rayleigh_set,
+            rayleigh_set: plan.rayleigh_set.clone(),
             thread_pool,
             allow_sharpen: options.allow_sharpen,
             angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
             night_background: self.night_background.clone(),
         };
 
-        let (writer, bigtiff_flag, overview_count): (
-            Box<dyn ImageWriter>,
-            Arc<std::sync::atomic::AtomicBool>,
-            usize,
-        ) = match prepared.output_format {
-            OutputFormat::GeoTiff => {
-                let cog_spool_dir: Option<&Path> = match &self.store_mode {
-                    BandStoreMode::Auto { cache_dir, .. }
-                    | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
-                    BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
-                    _ => None,
-                };
-                let gt_opts = GeoTiffOptions {
-                    layout: prepared.effective_layout,
-                    compression: options.compression,
-                    format: prepared.effective_format,
-                    bigtiff: options.bigtiff,
-                    bigtiff_threshold_bytes: options.bigtiff_threshold_bytes,
-                };
-                if options.cog {
-                    let cog_opts = CogOptions::try_from(gt_opts)?;
-                    let w =
-                        CogWriter::create_in(out_path, &prepared.target_area, cog_opts, cog_spool_dir)?;
-                    let flag = w.bigtiff_flag();
-                    let ovs = w.overview_dimensions().len();
-                    (Box::new(w), flag, ovs)
-                } else {
-                    let w = GeoTiffWriter::create(out_path, &prepared.target_area, gt_opts)?;
-                    let is_big = w.is_bigtiff();
-                    (
-                        Box::new(w),
-                        Arc::new(std::sync::atomic::AtomicBool::new(is_big)),
-                        0,
-                    )
-                }
-            }
-            OutputFormat::Png => {
-                let TiffLayout::Stripped { rows_per_strip } = prepared.effective_layout else {
-                    unreachable!("prepare_render normalizes PNG layout to Stripped");
-                };
-                let w = PngWriter::create(
-                    out_path,
-                    prepared.target_area.width(),
-                    prepared.target_area.height(),
-                    PngOptions {
-                        format: prepared.effective_format,
-                        rows_per_strip,
-                    },
-                )?;
-                (
-                    Box::new(w),
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    0,
-                )
-            }
-            OutputFormat::Webp => {
-                let w = WebpWriter::create(
-                    out_path,
-                    prepared.target_area.width(),
-                    prepared.target_area.height(),
-                    WebpOptions {
-                        layout: prepared.effective_layout,
-                        format: prepared.effective_format,
-                    },
-                )?;
-                (
-                    Box::new(w),
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    0,
-                )
-            }
-            OutputFormat::NetCdf => {
-                let (deflate_level, shuffle) = match options.compression {
-                    Compression::Deflate => (Some(DEFAULT_NETCDF_DEFLATE_LEVEL), true),
-                    Compression::None => (None, false),
-                    Compression::Lzw | Compression::Zstd => {
-                        unreachable!("prepare_render rejects lzw/zstd for NetCDF")
-                    }
-                };
-                let long_name = if !prepared.recipe.description.is_empty() {
-                    Some(prepared.recipe.description.clone())
-                } else {
-                    Some(composite.to_string())
-                };
-                let units = if prepared.effective_format == PixelFormat::Float32
-                    && prepared.recipe.is_single_band()
-                {
-                    if prepared.recipe.calibration == CalibrationTarget::Radiance {
-                        Some(PhysicalQuantity::Radiance.unit().to_string())
-                    } else {
-                        let req_bands = prepared.recipe.required_bands();
-                        if req_bands.len() == 1 {
-                            self.dataset
-                                .band_meta(&req_bands[0])
-                                .ok()
-                                .map(|m| m.quantity.unit().to_string())
-                        } else {
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let metadata = NetcdfMetadata {
-                    variable_name: Some(composite.to_string()),
-                    long_name,
-                    units,
-                    platform: Some(self.dataset.platform().to_string()),
-                    sensor: Some(self.dataset.sensor().name().to_string()),
-                    observation_time: Some(crate::reader::mjd_to_utc_string(
-                        self.dataset.obs_time_midpoint_mjd(),
-                    )),
-                    composite: Some(composite.to_string()),
-                };
-                let w = NetcdfWriter::create(
-                    out_path,
-                    &prepared.target_area,
-                    NetcdfOptions {
-                        layout: prepared.effective_layout,
-                        format: prepared.effective_format,
-                        deflate_level,
-                        shuffle,
-                        metadata,
-                    },
-                )?;
-                (
-                    Box::new(w),
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    0,
-                )
-            }
-        };
+        let (writer, bigtiff_flag, overview_count) = plan.create_writer(out_path, composite, self)?;
         let scene_prepare = t_total.elapsed();
         let store_before = store.stats();
         let stats = TileScheduler::render_composite(
             store.as_ref(),
-            &prepared.recipe,
-            &prepared.target_area,
+            &plan.recipe,
+            &plan.target_area,
             writer,
             sched_opts,
         )?;
-        let is_bigtiff = bigtiff_flag.load(Ordering::Relaxed);
-        let store_stats = store.stats().delta_since(store_before);
-        let file_bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
         let timings = RenderTimings {
             prepare: scene_prepare + stats.prepare_elapsed,
             render: stats.render_elapsed,
@@ -781,18 +614,18 @@ impl Scene {
         Ok(RenderReport {
             composite: composite.to_string(),
             output_path: out_path.to_path_buf(),
-            output_format: prepared.output_format,
-            pixel_format: prepared.effective_format,
-            width: prepared.target_area.width(),
-            height: prepared.target_area.height(),
-            file_bytes,
-            is_bigtiff,
+            output_format: plan.output_format,
+            pixel_format: plan.format,
+            width: plan.target_area.width(),
+            height: plan.target_area.height(),
+            file_bytes: std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0),
+            is_bigtiff: bigtiff_flag.load(Ordering::Relaxed),
             overview_count,
             tiles_written: stats.tiles_written,
             used_analytic_rayleigh: stats.used_analytic_rayleigh,
             sharpened: stats.sharpened,
             timings,
-            store_stats,
+            store_stats: store.stats().delta_since(store_before),
         })
     }
 
@@ -804,23 +637,22 @@ impl Scene {
     ) -> Result<AreaDefinition> {
         let target_res = resolution_override_m
             .unwrap_or_else(|| recipe.default_native_resolution_m_for(self.dataset.as_ref()));
-        // Prefer a required band whose nominal resolution matches `target_res`.
-        for band in required_bands {
-            if let Ok(meta) = self.dataset.band_meta(band) {
-                if meta.nominal_resolution_m == target_res {
-                    return Ok(meta.area.clone());
-                }
-            }
+        let find_matching = |bands: &[BandKey]| {
+            bands.iter().find_map(|b| {
+                self.dataset
+                    .band_meta(b)
+                    .ok()
+                    .filter(|m| m.nominal_resolution_m == target_res)
+                    .map(|m| m.area.clone())
+            })
+        };
+        if let Some(area) = find_matching(required_bands) {
+            return Ok(area);
         }
-        // Otherwise look for any available band in the dataset at `target_res`.
-        for band in self.dataset.available_bands() {
-            if let Ok(meta) = self.dataset.band_meta(&band) {
-                if meta.nominal_resolution_m == target_res {
-                    return Ok(meta.area.clone());
-                }
-            }
+        let all_bands = self.dataset.available_bands();
+        if let Some(area) = find_matching(&all_bands) {
+            return Ok(area);
         }
-        // Fallback: use the first required band.
         Ok(self.dataset.band_meta(&required_bands[0])?.area.clone())
     }
 }
