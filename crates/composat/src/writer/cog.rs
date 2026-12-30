@@ -11,7 +11,8 @@ use crate::geo::AreaDefinition;
 use crate::writer::atomic::AtomicFile;
 use crate::writer::geokeys::{build_geotiff_metadata, GeoTiffMetadata};
 use crate::writer::geotiff_encoder::{
-    encode_tiled_block, BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
+    encode_tiled_block, BigTiffMode, BlockCompressor, Compression, TiffLayout,
+    BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
 use crate::writer::tiff_ifd::{
     align_up, build_ifd_entries, header_size, ifd_alignment, ifd_table_size, inline_value_limit,
@@ -149,6 +150,8 @@ pub struct CogWriter {
     spool_pos: u64,
     bigtiff: bool,
     bigtiff_flag: Arc<AtomicBool>,
+    compressor: BlockCompressor,
+    downsample_buf: Vec<u8>,
     pad_buf: Vec<u8>,
     pred_buf: Vec<u8>,
     comp_buf: Vec<u8>,
@@ -191,6 +194,7 @@ impl CogWriter {
             levels.push(PyramidLevel::new(ow, oh, tw, th));
         }
 
+        let compressor = BlockCompressor::new(options.compression)?;
         let spool_file = if let Some(dir) = spool_dir {
             std::fs::create_dir_all(dir)?;
             tempfile::tempfile_in(dir)?
@@ -216,6 +220,8 @@ impl CogWriter {
             spool_pos: 0,
             bigtiff,
             bigtiff_flag: Arc::new(AtomicBool::new(bigtiff)),
+            compressor,
+            downsample_buf: Vec::new(),
             pad_buf: Vec::new(),
             pred_buf: Vec::new(),
             comp_buf: Vec::new(),
@@ -380,7 +386,7 @@ impl CogWriter {
             tw,
             th,
             self.options.format,
-            self.options.compression,
+            &mut self.compressor,
             &mut self.pad_buf,
             &mut self.pred_buf,
             &mut self.comp_buf,
@@ -397,7 +403,13 @@ impl CogWriter {
             return Ok(());
         }
 
-        let (dw, dh, downsampled) = downsample_tile_2x2(data, w, h, self.options.format);
+        let (dw, dh) = downsample_tile_2x2(
+            data,
+            w,
+            h,
+            self.options.format,
+            &mut self.downsample_buf,
+        );
         let ptx = tx / 2;
         let pty = ty / 2;
         let qx = (tx % 2) * (tw / 2);
@@ -427,7 +439,7 @@ impl CogWriter {
                 let s0 = row * src_stride;
                 let d0 = (qy + row) * dst_stride + qx * bpp;
                 entry.pixels[d0..d0 + src_stride]
-                    .copy_from_slice(&downsampled[s0..s0 + src_stride]);
+                    .copy_from_slice(&self.downsample_buf[s0..s0 + src_stride]);
             }
 
             entry.remaining_children -= 1;
@@ -621,11 +633,17 @@ fn plan_cog_layout(
 }
 
 /// Exact 2×2 box-filter downsampler handling odd edge pixels (2×1, 1×2, 1×1).
-fn downsample_tile_2x2(src: &[u8], w: usize, h: usize, format: PixelFormat) -> (usize, usize, Vec<u8>) {
+fn downsample_tile_2x2(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    format: PixelFormat,
+    dst: &mut Vec<u8>,
+) -> (usize, usize) {
     let dw = w.div_ceil(2);
     let dh = h.div_ceil(2);
     let bpp = format.bytes_per_pixel();
-    let mut dst = vec![0u8; dw * dh * bpp];
+    dst.resize(dw * dh * bpp, 0);
 
     match format {
         PixelFormat::Rgba8 => {
@@ -763,5 +781,72 @@ fn downsample_tile_2x2(src: &[u8], w: usize, h: usize, format: PixelFormat) -> (
         }
     }
 
-    (dw, dh, dst)
+    (dw, dh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsample_tile_2x2_reuses_buffer_and_matches_exact_values() {
+        // Rgba8: odd 3x3 followed by full 4x4 (buffer grown for 4x4 then reused cleanly)
+        let mut buf = Vec::new();
+        let src_full: Vec<u8> = [
+            // Row 0..2: (10,20,30,255), (20,40,60,255), (0,0,0,0), (100,100,100,255)
+            10, 20, 30, 255, 20, 40, 60, 255, 0, 0, 0, 0, 100, 100, 100, 255,
+            // Row 1
+            30, 60, 90, 255, 40, 80, 120, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+            // Row 2
+            10, 10, 10, 255, 10, 10, 10, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+            // Row 3
+            10, 10, 10, 255, 10, 10, 10, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        .to_vec();
+        let (dw, dh) = downsample_tile_2x2(&src_full, 4, 4, PixelFormat::Rgba8, &mut buf);
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(&buf[0..4], &[25, 50, 75, 255]);
+        assert_eq!(&buf[4..8], &[100, 100, 100, 64]);
+        assert_eq!(&buf[8..12], &[10, 10, 10, 255]);
+        assert_eq!(&buf[12..16], &[0, 0, 0, 0]);
+
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+
+        // Odd 3x3 tile shrinks len without reallocating
+        let src_odd = vec![100u8; 3 * 3 * 4];
+        let (dw, dh) = downsample_tile_2x2(&src_odd, 3, 3, PixelFormat::Rgba8, &mut buf);
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), cap);
+        assert!(buf.iter().all(|&b| b == 100));
+
+        // Rgb8 (with nodata = 0)
+        let mut rgb_buf = Vec::new();
+        let src_rgb = [
+            0u8, 0, 0, 10, 20, 30,
+            30, 40, 50, 0, 0, 0,
+        ];
+        let (dw, dh) = downsample_tile_2x2(&src_rgb, 2, 2, PixelFormat::Rgb8 { nodata: 0 }, &mut rgb_buf);
+        assert_eq!((dw, dh), (1, 1));
+        assert_eq!(rgb_buf, vec![20, 30, 40]);
+
+        // Gray8 (with nodata = 255)
+        let mut gray_buf = Vec::new();
+        let src_gray = [255u8, 10, 20, 30];
+        let (dw, dh) = downsample_tile_2x2(&src_gray, 2, 2, PixelFormat::Gray8 { nodata: 255 }, &mut gray_buf);
+        assert_eq!((dw, dh), (1, 1));
+        assert_eq!(gray_buf, vec![20]);
+
+        // Float32 (ignores NaN)
+        let mut f32_buf = Vec::new();
+        let mut src_f32 = Vec::with_capacity(16);
+        for v in [1.0f32, f32::NAN, 3.0, 5.0] {
+            src_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        let (dw, dh) = downsample_tile_2x2(&src_f32, 2, 2, PixelFormat::Float32, &mut f32_buf);
+        assert_eq!((dw, dh), (1, 1));
+        let got_f32 = f32::from_le_bytes(f32_buf[..4].try_into().unwrap());
+        assert!((got_f32 - 3.0).abs() < 1e-6);
+    }
 }

@@ -203,19 +203,17 @@ impl ImageWriter for NetcdfWriter {
                 }
             }
             PixelFormat::Rgb8 { .. } | PixelFormat::Rgba8 => {
-                let bands = self.bytes_per_pixel;
-                let plane_size = self.width * self.height;
-                for r in 0..h {
-                    let dst_row_off = (y0 + r) * self.width + x0;
-                    let src_row_off = r * w * bands;
-                    for c in 0..w {
-                        let src_px = src_row_off + c * bands;
-                        let dst_px = dst_row_off + c;
-                        for b in 0..bands {
-                            self.data[b * plane_size + dst_px] = data[src_px + b];
-                        }
-                    }
-                }
+                scatter_interleaved_tile_to_planar(
+                    data,
+                    w,
+                    h,
+                    self.bytes_per_pixel,
+                    &mut self.data,
+                    self.width,
+                    self.height,
+                    x0,
+                    y0,
+                );
             }
         }
 
@@ -226,6 +224,77 @@ impl ImageWriter for NetcdfWriter {
 
     fn finish(self: Box<Self>) -> Result<()> {
         (*self).finish_owned()
+    }
+}
+
+/// Transpose an interleaved RGB/RGBA tile into planar `(band, y, x)` layout using
+/// L1-friendly 64×16 staging blocks to avoid cross-plane strided byte writes.
+#[allow(clippy::too_many_arguments)]
+fn scatter_interleaved_tile_to_planar(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    bands: usize,
+    dst: &mut [u8],
+    dst_width: usize,
+    dst_height: usize,
+    x0: usize,
+    y0: usize,
+) {
+    const BLOCK_W: usize = 64;
+    const BLOCK_H: usize = 16;
+    let plane_size = dst_width * dst_height;
+    let src_row_stride = w * bands;
+    let mut stage = [[0u8; BLOCK_W * BLOCK_H]; 4];
+
+    for r0 in (0..h).step_by(BLOCK_H) {
+        let rh = (h - r0).min(BLOCK_H);
+        for c0 in (0..w).step_by(BLOCK_W) {
+            let cw = (w - c0).min(BLOCK_W);
+            let block_row_bytes = cw * bands;
+
+            match bands {
+                4 => {
+                    for lr in 0..rh {
+                        let s_off = (r0 + lr) * src_row_stride + c0 * 4;
+                        let st_off = lr * cw;
+                        for (lc, px) in src[s_off..s_off + block_row_bytes]
+                            .chunks_exact(4)
+                            .enumerate()
+                        {
+                            stage[0][st_off + lc] = px[0];
+                            stage[1][st_off + lc] = px[1];
+                            stage[2][st_off + lc] = px[2];
+                            stage[3][st_off + lc] = px[3];
+                        }
+                    }
+                }
+                3 => {
+                    for lr in 0..rh {
+                        let s_off = (r0 + lr) * src_row_stride + c0 * 3;
+                        let st_off = lr * cw;
+                        for (lc, px) in src[s_off..s_off + block_row_bytes]
+                            .chunks_exact(3)
+                            .enumerate()
+                        {
+                            stage[0][st_off + lc] = px[0];
+                            stage[1][st_off + lc] = px[1];
+                            stage[2][st_off + lc] = px[2];
+                        }
+                    }
+                }
+                _ => unreachable!("unsupported interleaved band count {bands}"),
+            }
+
+            for (b, band_stage) in stage[..bands].iter().enumerate() {
+                let plane_base = b * plane_size;
+                for lr in 0..rh {
+                    let st_off = lr * cw;
+                    let d_off = plane_base + (y0 + r0 + lr) * dst_width + x0 + c0;
+                    dst[d_off..d_off + cw].copy_from_slice(&band_stage[st_off..st_off + cw]);
+                }
+            }
+        }
     }
 }
 
@@ -650,4 +719,58 @@ fn build_crs_dataset(area: &AreaDefinition, crs_desc: &CrsDescriptor) -> Result<
     }
 
     Ok(ds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scatter_interleaved_tile_to_planar_matches_naive_reference() {
+        let dst_w = 131usize;
+        let dst_h = 37usize;
+        let tile_w = 65usize;
+        let tile_h = 19usize;
+
+        for bands in [3usize, 4usize] {
+            let mut got = vec![0u8; dst_w * dst_h * bands];
+            let mut expected = vec![0u8; dst_w * dst_h * bands];
+            let plane_size = dst_w * dst_h;
+
+            for y0 in (0..dst_h).step_by(tile_h) {
+                let h = (dst_h - y0).min(tile_h);
+                for x0 in (0..dst_w).step_by(tile_w) {
+                    let w = (dst_w - x0).min(tile_w);
+                    let mut tile = vec![0u8; w * h * bands];
+                    for r in 0..h {
+                        for c in 0..w {
+                            for b in 0..bands {
+                                let gx = x0 + c;
+                                let gy = y0 + r;
+                                tile[(r * w + c) * bands + b] =
+                                    ((gx * 7 + gy * 13 + b * 53) & 0xFF) as u8;
+                            }
+                        }
+                    }
+
+                    scatter_interleaved_tile_to_planar(
+                        &tile, w, h, bands, &mut got, dst_w, dst_h, x0, y0,
+                    );
+
+                    for r in 0..h {
+                        let dst_row = (y0 + r) * dst_w + x0;
+                        let src_row = r * w * bands;
+                        for c in 0..w {
+                            for b in 0..bands {
+                                expected[b * plane_size + dst_row + c] =
+                                    tile[src_row + c * bands + b];
+                            }
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(got, expected, "planar transpose mismatch for bands={bands}");
+        }
+    }
 }

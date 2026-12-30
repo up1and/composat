@@ -2,7 +2,6 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
-use flate2::write::ZlibEncoder;
 use weezl::encode::Encoder as LzwEncoder;
 use weezl::BitOrder;
 
@@ -292,13 +291,13 @@ pub(crate) struct GeoTiffEncoder {
     width: usize,
     height: usize,
     layout: TiffLayout,
-    compression: Compression,
     format: PixelFormat,
     geotiff: GeoTiffMetadata,
     bigtiff: bool,
     block_offsets: Vec<u64>,
     block_counts: Vec<u64>,
     write_pos: u64,
+    compressor: BlockCompressor,
     pred_buf: Vec<u8>,
     comp_buf: Vec<u8>,
     pad_buf: Vec<u8>,
@@ -335,6 +334,7 @@ impl GeoTiffEncoder {
         }
         let block_count = layout.block_count("GeoTIFF", width, height)?;
 
+        let compressor = BlockCompressor::new(compression)?;
         let bigtiff = resolve_bigtiff(width, height, format, bigtiff_mode, bigtiff_threshold_bytes);
 
         let mut writer = AtomicFile::create(path)?;
@@ -348,13 +348,13 @@ impl GeoTiffEncoder {
             width,
             height,
             layout,
-            compression,
             format,
             geotiff,
             bigtiff,
             block_offsets: vec![0u64; block_count],
             block_counts: vec![0u64; block_count],
             write_pos,
+            compressor,
             pred_buf: Vec::new(),
             comp_buf: Vec::new(),
             pad_buf: Vec::new(),
@@ -423,13 +423,13 @@ impl GeoTiffEncoder {
                 tile_width,
                 tile_height,
                 self.format,
-                self.compression,
+                &mut self.compressor,
                 &mut self.pad_buf,
                 &mut self.pred_buf,
                 &mut self.comp_buf,
             )?,
             TiffLayout::Stripped { .. } => {
-                if self.compression == Compression::None {
+                if self.compressor.is_none() {
                     raw_bytes
                 } else {
                     if matches!(self.format, PixelFormat::Float32) {
@@ -437,7 +437,7 @@ impl GeoTiffEncoder {
                     } else {
                         apply_horizontal_predictor_u8(raw_bytes, w, h, spp, &mut self.pred_buf);
                     }
-                    compress_block(self.compression, &self.pred_buf, &mut self.comp_buf)?;
+                    self.compressor.compress(&self.pred_buf, &mut self.comp_buf)?;
                     self.comp_buf.as_slice()
                 }
             }
@@ -463,7 +463,7 @@ impl GeoTiffEncoder {
             width: self.width,
             height: self.height,
             layout: self.layout,
-            compression: self.compression,
+            compression: self.compressor.codec(),
             format: self.format,
             block_offsets: &self.block_offsets,
             block_counts: &self.block_counts,
@@ -538,7 +538,7 @@ pub(crate) fn encode_tiled_block<'a>(
     tile_width: usize,
     tile_height: usize,
     format: PixelFormat,
-    compression: Compression,
+    compressor: &mut BlockCompressor,
     pad_buf: &'a mut Vec<u8>,
     pred_buf: &mut Vec<u8>,
     comp_buf: &'a mut Vec<u8>,
@@ -566,7 +566,7 @@ pub(crate) fn encode_tiled_block<'a>(
         pad_buf.as_slice()
     };
 
-    if compression == Compression::None {
+    if compressor.is_none() {
         Ok(src_slice)
     } else {
         if matches!(format, PixelFormat::Float32) {
@@ -574,7 +574,7 @@ pub(crate) fn encode_tiled_block<'a>(
         } else {
             apply_horizontal_predictor_u8(src_slice, tile_width, tile_height, spp, pred_buf);
         }
-        compress_block(compression, pred_buf, comp_buf)?;
+        compressor.compress(pred_buf, comp_buf)?;
         Ok(comp_buf.as_slice())
     }
 }
@@ -630,35 +630,100 @@ pub(crate) fn apply_floating_point_predictor_f32(
     }
 }
 
-pub(crate) fn compress_block(codec: Compression, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    out.clear();
-    match codec {
-        Compression::None => {
-            out.extend_from_slice(input);
-        }
-        Compression::Deflate => {
-            let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(input)?;
-            *out = enc.finish()?;
-        }
-        Compression::Lzw => {
-            let mut enc = LzwEncoder::with_tiff_size_switch(BitOrder::Msb, 8);
-            *out = enc
-                .encode(input)
-                .map_err(|e| ComposatError::Writer(format!("LZW encode failed: {e}")))?;
-        }
-        Compression::Zstd => {
-            let level = mzstd::Level::try_from(3)
-                .map_err(|e| ComposatError::Writer(format!("invalid zstd level: {e}")))?;
-            let config = mzstd::EncoderConfig::default().with_level(level);
-            let mut enc = mzstd::Compressor::new(config)
-                .map_err(|e| ComposatError::Writer(format!("zstd init failed: {e}")))?;
-            *out = enc
-                .compress(input)
-                .map_err(|e| ComposatError::Writer(format!("zstd encode failed: {e}")))?;
+/// Reusable per-encoder block compressor avoiding repeated codec context setup
+/// and output `Vec` reallocations across strips/tiles.
+pub(crate) enum BlockCompressor {
+    None,
+    Deflate(flate2::Compress),
+    Lzw(LzwEncoder),
+    Zstd(Box<mzstd::Compressor>),
+}
+
+impl BlockCompressor {
+    pub(crate) fn new(codec: Compression) -> Result<Self> {
+        match codec {
+            Compression::None => Ok(Self::None),
+            Compression::Deflate => Ok(Self::Deflate(flate2::Compress::new(
+                flate2::Compression::default(),
+                true,
+            ))),
+            Compression::Lzw => Ok(Self::Lzw(LzwEncoder::with_tiff_size_switch(BitOrder::Msb, 8))),
+            Compression::Zstd => {
+                let level = mzstd::Level::try_from(3)
+                    .map_err(|e| ComposatError::Writer(format!("invalid zstd level: {e}")))?;
+                let config = mzstd::EncoderConfig::default().with_level(level);
+                let enc = mzstd::Compressor::new(config)
+                    .map_err(|e| ComposatError::Writer(format!("zstd init failed: {e}")))?;
+                Ok(Self::Zstd(Box::new(enc)))
+            }
         }
     }
-    Ok(())
+
+    #[inline]
+    pub(crate) fn codec(&self) -> Compression {
+        match self {
+            Self::None => Compression::None,
+            Self::Deflate(_) => Compression::Deflate,
+            Self::Lzw(_) => Compression::Lzw,
+            Self::Zstd(_) => Compression::Zstd,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub(crate) fn compress(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        match self {
+            Self::None => {
+                out.extend_from_slice(input);
+            }
+            Self::Deflate(comp) => {
+                comp.reset();
+                let min_cap = input.len().min(65_536).saturating_add(64);
+                if out.capacity() < min_cap {
+                    out.reserve(min_cap);
+                }
+                let mut consumed = 0usize;
+                loop {
+                    let before_in = comp.total_in();
+                    let before_out = out.len();
+                    let status = comp
+                        .compress_vec(&input[consumed..], out, flate2::FlushCompress::Finish)
+                        .map_err(|e| ComposatError::Writer(format!("deflate encode failed: {e}")))?;
+                    consumed += (comp.total_in() - before_in) as usize;
+                    match status {
+                        flate2::Status::StreamEnd => break,
+                        flate2::Status::Ok | flate2::Status::BufError => {
+                            let grow = if out.len() == before_out {
+                                out.capacity()
+                                    .saturating_sub(out.len())
+                                    .saturating_add(4096)
+                                    .max(out.len())
+                            } else {
+                                input.len().saturating_sub(consumed).max(4096)
+                            };
+                            out.reserve(grow);
+                        }
+                    }
+                }
+            }
+            Self::Lzw(enc) => {
+                enc.reset();
+                enc.into_vec(out)
+                    .encode_all(input)
+                    .status
+                    .map_err(|e| ComposatError::Writer(format!("LZW encode failed: {e}")))?;
+            }
+            Self::Zstd(enc) => {
+                enc.compress_into(input, out)
+                    .map_err(|e| ComposatError::Writer(format!("zstd encode failed: {e}")))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -722,5 +787,67 @@ mod tests {
         let err = enc.write_block(0, &[], usize::MAX, 2).unwrap_err();
         assert!(matches!(err, ComposatError::Writer(_)), "unexpected err: {err:?}");
         assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn block_compressor_roundtrips_and_reuses_output_buffer() {
+        use std::io::Read;
+
+        let repetitive = vec![42u8; 8192];
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let incompressible: Vec<u8> = (0..8192)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed & 0xFF) as u8
+            })
+            .collect();
+        let empty: &[u8] = &[];
+        let inputs: [&[u8]; 3] = [&incompressible, &repetitive, empty];
+
+        for codec in [
+            Compression::None,
+            Compression::Deflate,
+            Compression::Lzw,
+            Compression::Zstd,
+        ] {
+            let mut comp = BlockCompressor::new(codec).unwrap();
+            let mut out = Vec::with_capacity(16_384);
+            let init_ptr = out.as_ptr();
+            let init_cap = out.capacity();
+
+            for (idx, input) in inputs.iter().enumerate() {
+                comp.compress(input, &mut out).unwrap();
+                assert_eq!(
+                    out.as_ptr(),
+                    init_ptr,
+                    "codec={codec:?} call={idx} reallocated output buffer"
+                );
+                assert_eq!(out.capacity(), init_cap);
+
+                let decoded = match codec {
+                    Compression::None => out.clone(),
+                    Compression::Deflate => {
+                        let mut dec = flate2::read::ZlibDecoder::new(out.as_slice());
+                        let mut buf = Vec::new();
+                        dec.read_to_end(&mut buf).unwrap();
+                        buf
+                    }
+                    Compression::Lzw => weezl::decode::Decoder::with_tiff_size_switch(
+                        BitOrder::Msb,
+                        8,
+                    )
+                    .decode(&out)
+                    .unwrap(),
+                    Compression::Zstd => mzstd::Decompressor::default().decompress(&out).unwrap(),
+                };
+                assert_eq!(
+                    decoded.as_slice(),
+                    *input,
+                    "codec={codec:?} call={idx} round-trip mismatch"
+                );
+            }
+        }
     }
 }

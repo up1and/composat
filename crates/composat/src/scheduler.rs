@@ -347,6 +347,7 @@ impl TileScheduler {
         let max_tile_bytes = max_tile_pixels.saturating_mul(bpp).max(1);
         let channel_cap = ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2));
         let (tx, rx) = bounded::<RenderedTile>(channel_cap);
+        let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(channel_cap);
         let resample_method = options.resample_method;
 
         let owned_pool;
@@ -371,6 +372,7 @@ impl TileScheduler {
                     let mut written = 0usize;
                     for tile in rx.iter() {
                         writer.write_tile(tile.tx, tile.ty, tile.w, tile.h, &tile.bytes)?;
+                        let _ = recycle_tx.try_send(tile.bytes);
                         written += 1;
                     }
                     if written != total_jobs {
@@ -393,27 +395,36 @@ impl TileScheduler {
                                 CompositeScratch::new(),
                                 TileAngles::new(),
                                 vec![Vec::<f32>::new(); band_count],
-                                vec![None::<TileCoordMap>; num_inv_groups],
+                                vec![TileCoordMap::empty(); num_inv_groups],
+                                vec![false; num_inv_groups],
                             )
                         },
-                        |(res_scratch, comp_scratch, angles_buf, band_planes, coord_maps),
+                        |(
+                            res_scratch,
+                            comp_scratch,
+                            angles_buf,
+                            band_planes,
+                            coord_maps,
+                            coord_map_ready,
+                        ),
                          job|
                          -> Result<()> {
                             let px_count = job.rect.pixel_count();
 
-                            // Compute shared inverse-projection maps once per unique source grid.
-                            for slot in coord_maps.iter_mut() {
-                                *slot = None;
-                            }
+                            // Compute shared inverse-projection maps once per unique source grid,
+                            // reusing each `TileCoordMap`'s allocations across tiles.
+                            coord_map_ready.fill(false);
                             for (bi, r) in band_resamplers.iter().enumerate() {
                                 if let Some(gid) = band_inv_group[bi] {
-                                    if coord_maps[gid].is_none() {
-                                        coord_maps[gid] = Some(TileCoordMap::compute(
+                                    if !coord_map_ready[gid] {
+                                        coord_maps[gid].compute_into_with_scratch(
                                             r.src_area(),
                                             target_area,
                                             job.rect,
                                             resample_method,
-                                        )?);
+                                            res_scratch,
+                                        )?;
+                                        coord_map_ready[gid] = true;
                                     }
                                 }
                             }
@@ -423,7 +434,7 @@ impl TileScheduler {
                                 let plane = &mut band_planes[bi];
                                 plane.resize(px_count, 0.0);
                                 if let Some(gid) = band_inv_group[bi] {
-                                    let map = coord_maps[gid].as_ref().expect("computed above");
+                                    let map = &coord_maps[gid];
                                     r.resample_tile_with_map(
                                         map,
                                         resample_method,
@@ -441,7 +452,8 @@ impl TileScheduler {
                                 }
                             }
 
-                            let mut out_bytes = vec![0u8; px_count * bpp];
+                            let mut out_bytes = recycle_rx.try_recv().unwrap_or_default();
+                            out_bytes.resize(px_count * bpp, 0);
                             eval_env.eval_rect(
                                 job.rect,
                                 band_planes,
@@ -913,5 +925,64 @@ mod tests {
             !finish_called.load(Ordering::SeqCst),
             "writer.finish() must not be called when render aborted early"
         );
+    }
+
+    #[test]
+    fn buffer_recycling_handles_mixed_full_and_partial_edge_tiles() {
+        let (store, recipe, _full_area, opts) = make_fixture(false);
+        let target_area = AreaDefinition::from_lonlat_bbox(
+            "partial_target",
+            "EPSG:4326",
+            [101.0, 1.0, 109.0, 9.0],
+            50,
+            36,
+        )
+        .unwrap();
+
+        type RecordedTiles = Arc<std::sync::Mutex<Vec<(usize, usize, usize, usize, Vec<u8>)>>>;
+        let recorded: RecordedTiles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct RecordingWriter {
+            tiles: RecordedTiles,
+        }
+        impl ImageWriter for RecordingWriter {
+            fn write_tile(
+                &mut self,
+                tx: usize,
+                ty: usize,
+                w: usize,
+                h: usize,
+                data: &[u8],
+            ) -> Result<()> {
+                self.tiles
+                    .lock()
+                    .unwrap()
+                    .push((tx, ty, w, h, data.to_vec()));
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let writer = Box::new(RecordingWriter {
+            tiles: Arc::clone(&recorded),
+        });
+        let stats = TileScheduler::render_composite(&store, &recipe, &target_area, writer, opts)
+            .unwrap();
+        // 50 / 16 = 4 cols (16,16,16,2), 36 / 16 = 3 rows (16,16,4) -> 12 tiles
+        assert_eq!(stats.tiles_written, 12);
+        let tiles = recorded.lock().unwrap();
+        assert_eq!(tiles.len(), 12);
+        let expected_px = ((100.0f32 / 300.0) * 255.0 + 0.5) as u8;
+        for &(tx, ty, w, h, ref bytes) in tiles.iter() {
+            let exp_w = if tx == 3 { 2 } else { 16 };
+            let exp_h = if ty == 2 { 4 } else { 16 };
+            assert_eq!((w, h), (exp_w, exp_h), "tile ({tx},{ty}) size mismatch");
+            assert_eq!(bytes.len(), exp_w * exp_h);
+            assert!(
+                bytes.iter().all(|&b| b == expected_px),
+                "tile ({tx},{ty}) pixel value mismatch"
+            );
+        }
     }
 }

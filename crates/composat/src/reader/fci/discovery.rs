@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hdf5_reader::{Attribute as H5Attribute, Dataset as H5Dataset, Hdf5File as H5File};
+use quick_cache::sync::Cache as QuickCache;
 
 use crate::band::{BandKey, BandMeta, ByteOrder, PhysicalQuantity, SensorKind};
 use crate::error::{ComposatError, Result};
@@ -32,6 +33,9 @@ const MAX_FCI_GRID_DIM: usize = 1_000_000;
 /// Maximum number of simultaneously open FCI chunk NetCDF-4 file handles.
 const FCI_FILE_POOL_CAPACITY: usize = 16;
 
+/// Maximum number of cached `H5Dataset` handles kept per open FCI file.
+const FCI_DATASET_CACHE_PER_FILE: usize = 32;
+
 /// Return `true` if `path` looks like a Meteosat-12 FCI L1c BODY NetCDF-4 chunk file.
 pub fn is_fci_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -55,62 +59,64 @@ pub fn is_fci_dir(dir: &Path) -> bool {
     entries.filter_map(|e| e.ok()).any(|e| is_fci_file(&e.path()))
 }
 
-/// Bounded LRU pool of open HDF5 streaming handles shared across all bands in an `FciDataset`.
+struct FciOpenFile {
+    file: Arc<H5File>,
+    datasets: QuickCache<String, H5Dataset>,
+}
+
+/// Bounded single-flight cache of open HDF5 streaming handles and dataset handles
+/// shared across all bands in an `FciDataset`.
 pub(crate) struct FciFilePool {
     capacity: usize,
-    entries: Mutex<VecDeque<(PathBuf, Arc<H5File>)>>,
+    files: QuickCache<PathBuf, Arc<FciOpenFile>>,
 }
 
 impl std::fmt::Debug for FciFilePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = self.entries.lock().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("FciFilePool")
             .field("capacity", &self.capacity)
-            .field("open_handles", &len)
+            .field("open_handles", &self.files.len())
             .finish()
     }
 }
 
 impl FciFilePool {
     pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
-            capacity: capacity.max(1),
-            entries: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+            capacity,
+            files: QuickCache::new(capacity),
         }
     }
 
+    fn get_or_open_entry_with(
+        &self,
+        path: &Path,
+        opener: impl FnOnce(&Path) -> Result<H5File>,
+    ) -> Result<Arc<FciOpenFile>> {
+        self.files.get_or_insert_with(path, || {
+            let file = Arc::new(opener(path)?);
+            Ok(Arc::new(FciOpenFile {
+                file,
+                datasets: QuickCache::new(FCI_DATASET_CACHE_PER_FILE),
+            }))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn get_or_open(&self, path: &Path) -> Result<Arc<H5File>> {
-        {
-            let mut guard = self
-                .entries
-                .lock()
-                .map_err(|_| ComposatError::Store("FCI file pool mutex poisoned".to_string()))?;
-            if let Some(pos) = guard.iter().position(|(p, _)| p == path) {
-                let entry = guard.remove(pos).expect("position valid");
-                let handle = Arc::clone(&entry.1);
-                guard.push_back(entry);
-                return Ok(handle);
-            }
-        }
+        Ok(Arc::clone(
+            &self.get_or_open_entry_with(path, open_hdf5_streaming)?.file,
+        ))
+    }
 
-        // Open outside the lock to avoid blocking concurrent threads on I/O.
-        let opened = Arc::new(open_hdf5_streaming(path)?);
-
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| ComposatError::Store("FCI file pool mutex poisoned".to_string()))?;
-        if let Some(pos) = guard.iter().position(|(p, _)| p == path) {
-            let entry = guard.remove(pos).expect("position valid");
-            let handle = Arc::clone(&entry.1);
-            guard.push_back(entry);
-            return Ok(handle);
-        }
-        while guard.len() >= self.capacity {
-            guard.pop_front();
-        }
-        guard.push_back((path.to_path_buf(), Arc::clone(&opened)));
-        Ok(opened)
+    pub(crate) fn get_or_open_dataset(&self, path: &Path, dataset_path: &str) -> Result<H5Dataset> {
+        let entry = self.get_or_open_entry_with(path, open_hdf5_streaming)?;
+        entry
+            .datasets
+            .get_or_insert_with(dataset_path, || {
+                entry.file.dataset(dataset_path).map_err(|e| h5_err(path, e))
+            })
     }
 }
 
@@ -1215,5 +1221,83 @@ impl SatelliteDataset for FciDataset {
             Arc::clone(&self.file_pool),
             store_ctx,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    use hdf5_writer::{DatasetBuilder, Hdf5Builder, WriteOptions};
+
+    use super::*;
+
+    fn write_minimal_h5(path: &Path) {
+        let bytes = Hdf5Builder::new()
+            .dataset(DatasetBuilder::typed_data("val", vec![2, 2], &[1_u16, 2, 3, 4]).unwrap())
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn file_pool_single_flight_deduplicates_concurrent_opens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("chunk.nc");
+        write_minimal_h5(&path);
+
+        let pool = Arc::new(FciFilePool::new(4));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let pool = Arc::clone(&pool);
+            let opens = Arc::clone(&opens);
+            let barrier = Arc::clone(&barrier);
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                pool.get_or_open_entry_with(&path, |p| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    open_hdf5_streaming(p)
+                })
+                .unwrap()
+            }));
+        }
+
+        let e0 = handles.remove(0).join().unwrap();
+        let e1 = handles.remove(0).join().unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&e0, &e1));
+    }
+
+    #[test]
+    fn file_pool_caches_datasets_and_bounds_capacity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p1 = dir.path().join("c1.nc");
+        let p2 = dir.path().join("c2.nc");
+        let p3 = dir.path().join("c3.nc");
+        for p in [&p1, &p2, &p3] {
+            write_minimal_h5(p);
+        }
+
+        let pool = FciFilePool::new(2);
+        let ds1 = pool.get_or_open_dataset(&p1, "val").unwrap();
+        let ds2 = pool.get_or_open_dataset(&p1, "val").unwrap();
+        assert_eq!(ds1.read_array::<u16>().unwrap().as_slice().unwrap(), &[1, 2, 3, 4]);
+        assert_eq!(ds2.read_array::<u16>().unwrap().as_slice().unwrap(), &[1, 2, 3, 4]);
+
+        let _ = pool.get_or_open(&p2).unwrap();
+        let _ = pool.get_or_open(&p3).unwrap();
+        assert!(
+            pool.files.len() <= 2,
+            "pool exceeded capacity: {} > 2",
+            pool.files.len()
+        );
     }
 }

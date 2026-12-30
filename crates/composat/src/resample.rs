@@ -132,6 +132,18 @@ pub struct TileCoordMap {
 }
 
 impl TileCoordMap {
+    /// Construct an empty reusable `TileCoordMap` with no allocated buffers.
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            tile: TileRect::new(0, 0, 0, 0),
+            src_bounds: None,
+            local_cols: Vec::new(),
+            local_lines: Vec::new(),
+            valid_count: 0,
+        }
+    }
+
     /// Compute the inverse coordinate mapping from `dst_area[tile]` into `src_area`.
     pub fn compute(
         src_area: &AreaDefinition,
@@ -139,17 +151,43 @@ impl TileCoordMap {
         tile: TileRect,
         method: ResampleMethod,
     ) -> Result<Self> {
+        let mut map = Self::empty();
+        map.compute_into(src_area, dst_area, tile, method)?;
+        Ok(map)
+    }
+
+    /// Recompute this coordinate mapping in place, reusing its internal `Vec` allocations.
+    pub fn compute_into(
+        &mut self,
+        src_area: &AreaDefinition,
+        dst_area: &AreaDefinition,
+        tile: TileRect,
+        method: ResampleMethod,
+    ) -> Result<()> {
+        let mut scratch = ResampleScratch::new();
+        self.compute_into_with_scratch(src_area, dst_area, tile, method, &mut scratch)
+    }
+
+    /// Recompute this coordinate mapping in place, reusing both `self` and `scratch` allocations.
+    pub(crate) fn compute_into_with_scratch(
+        &mut self,
+        src_area: &AreaDefinition,
+        dst_area: &AreaDefinition,
+        tile: TileRect,
+        method: ResampleMethod,
+        scratch: &mut ResampleScratch,
+    ) -> Result<()> {
         validate_tile_in_area(tile, dst_area)?;
+
+        self.tile = tile;
+        self.src_bounds = None;
+        self.valid_count = 0;
 
         let n = tile.pixel_count();
         if n == 0 {
-            return Ok(Self {
-                tile,
-                src_bounds: None,
-                local_cols: Vec::new(),
-                local_lines: Vec::new(),
-                valid_count: 0,
-            });
+            self.local_cols.clear();
+            self.local_lines.clear();
+            return Ok(());
         }
 
         let src_w = src_area.width();
@@ -159,8 +197,13 @@ impl TileCoordMap {
         let edge_max_c = (src_w as f64) - 0.5;
         let edge_max_l = (src_h as f64) - 0.5;
 
-        let mut abs_cols = vec![f64::NAN; n];
-        let mut abs_lines = vec![f64::NAN; n];
+        scratch.coord_abs_cols.clear();
+        scratch.coord_abs_cols.resize(n, f64::NAN);
+        scratch.coord_abs_lines.clear();
+        scratch.coord_abs_lines.resize(n, f64::NAN);
+        let abs_cols = &mut scratch.coord_abs_cols[..n];
+        let abs_lines = &mut scratch.coord_abs_lines[..n];
+
         let mut min_sx = usize::MAX;
         let mut min_sy = usize::MAX;
         let mut max_sx = 0usize;
@@ -216,36 +259,29 @@ impl TileCoordMap {
             }
         }
 
+        self.local_cols.clear();
+        self.local_cols.resize(n, f32::NAN);
+        self.local_lines.clear();
+        self.local_lines.resize(n, f32::NAN);
+
         if valid_count == 0 {
-            return Ok(Self {
-                tile,
-                src_bounds: None,
-                local_cols: vec![f32::NAN; n],
-                local_lines: vec![f32::NAN; n],
-                valid_count: 0,
-            });
+            return Ok(());
         }
 
         let bounds = TileRect::new(min_sx, min_sy, max_sx - min_sx + 1, max_sy - min_sy + 1);
         let ox = bounds.x as f64;
         let oy = bounds.y as f64;
-        let mut local_cols = vec![f32::NAN; n];
-        let mut local_lines = vec![f32::NAN; n];
         for i in 0..n {
             let c = abs_cols[i];
             if !c.is_nan() {
-                local_cols[i] = (c - ox) as f32;
-                local_lines[i] = (abs_lines[i] - oy) as f32;
+                self.local_cols[i] = (c - ox) as f32;
+                self.local_lines[i] = (abs_lines[i] - oy) as f32;
             }
         }
 
-        Ok(Self {
-            tile,
-            src_bounds: Some(bounds),
-            local_cols,
-            local_lines,
-            valid_count,
-        })
+        self.src_bounds = Some(bounds);
+        self.valid_count = valid_count;
+        Ok(())
     }
 
     #[inline]
@@ -265,6 +301,8 @@ pub struct ResampleScratch {
     raw_u16: Vec<u16>,
     cal_f32: Vec<f32>,
     blocked_coords: Vec<(usize, usize)>,
+    coord_abs_cols: Vec<f64>,
+    coord_abs_lines: Vec<f64>,
 }
 
 impl ResampleScratch {
@@ -1523,5 +1561,59 @@ mod tests {
                 "idx={i}: out1={a} vs out2={b}"
             );
         }
+    }
+
+    #[test]
+    fn tile_coord_map_compute_into_matches_compute_and_reuses_buffers() {
+        let src_area =
+            AreaDefinition::from_lonlat_bbox("src", "EPSG:4326", [100.0, 0.0, 120.0, 20.0], 64, 64)
+                .unwrap();
+        let dst_valid =
+            AreaDefinition::from_lonlat_bbox("dst_in", "EPSG:4326", [102.0, 2.0, 118.0, 18.0], 16, 12)
+                .unwrap();
+        let dst_off =
+            AreaDefinition::from_lonlat_bbox("dst_off", "EPSG:4326", [-50.0, -40.0, -30.0, -20.0], 16, 12)
+                .unwrap();
+        let tile = TileRect::new(0, 0, 16, 12);
+
+        let mut map = TileCoordMap::empty();
+        let mut scratch = ResampleScratch::new();
+
+        map.compute_into_with_scratch(&src_area, &dst_valid, tile, ResampleMethod::Bilinear, &mut scratch)
+            .unwrap();
+        let cols_ptr = map.local_cols.as_ptr();
+        let lines_ptr = map.local_lines.as_ptr();
+        let abs_cols_ptr = scratch.coord_abs_cols.as_ptr();
+        let abs_lines_ptr = scratch.coord_abs_lines.as_ptr();
+        let cols_cap = map.local_cols.capacity();
+        let lines_cap = map.local_lines.capacity();
+        let abs_cols_cap = scratch.coord_abs_cols.capacity();
+        let abs_lines_cap = scratch.coord_abs_lines.capacity();
+
+        let ref_valid = TileCoordMap::compute(&src_area, &dst_valid, tile, ResampleMethod::Bilinear).unwrap();
+        assert_eq!(map.src_bounds, ref_valid.src_bounds);
+        assert_eq!(map.valid_count, ref_valid.valid_count);
+        for (&a, &b) in map.local_cols.iter().zip(ref_valid.local_cols.iter()) {
+            assert!((a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits());
+        }
+        for (&a, &b) in map.local_lines.iter().zip(ref_valid.local_lines.iter()) {
+            assert!((a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits());
+        }
+
+        // Reuse for an off-grid tile (must clear bounds/valid_count without reallocating).
+        map.compute_into_with_scratch(&src_area, &dst_off, tile, ResampleMethod::Bilinear, &mut scratch)
+            .unwrap();
+        assert_eq!(map.src_bounds, None);
+        assert_eq!(map.valid_count, 0);
+        assert!(map.local_cols.iter().all(|v| v.is_nan()));
+        assert!(map.local_lines.iter().all(|v| v.is_nan()));
+        assert_eq!(map.local_cols.as_ptr(), cols_ptr);
+        assert_eq!(map.local_lines.as_ptr(), lines_ptr);
+        assert_eq!(scratch.coord_abs_cols.as_ptr(), abs_cols_ptr);
+        assert_eq!(scratch.coord_abs_lines.as_ptr(), abs_lines_ptr);
+        assert_eq!(map.local_cols.capacity(), cols_cap);
+        assert_eq!(map.local_lines.capacity(), lines_cap);
+        assert_eq!(scratch.coord_abs_cols.capacity(), abs_cols_cap);
+        assert_eq!(scratch.coord_abs_lines.capacity(), abs_lines_cap);
     }
 }
