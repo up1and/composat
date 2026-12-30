@@ -1,112 +1,48 @@
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use hdf5_reader::Dataset as H5Dataset;
-
 use crate::band::{BandMeta, CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::Result;
 use crate::reader::abi::calibration::AbiCalibParams;
 use crate::reader::abi::discovery::AbiBandFile;
-use crate::reader::hdf5_util::{
-    chunk_fits_cache, h5_err, open_hdf5_streaming, read_chunked_u16_cached, read_h5_u16_region,
-    read_h5_u16_region_arc, ChunkedCacheParams,
-};
-use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
-use crate::store::{AtomicStoreStats, BandStoreContext, SharedBlockCache};
+use crate::reader::hdf5_util::{h5_err, open_hdf5_streaming, Hdf5Calibrator, Hdf5ChunkedBandSource};
+use crate::reader::{BandAccessPattern, BandSource};
+use crate::store::BandStoreContext;
 
-/// Streaming GOES-R ABI `BandSource` backed by `hdf5-reader` and `composat`'s global `SharedBlockCache`.
-pub struct AbiBandSource {
-    meta: BandMeta,
-    calib: AbiCalibParams,
-    chunk_shape: Option<(usize, usize)>,
-    rad_dataset: H5Dataset,
-    path: PathBuf,
-    band_slot: u32,
-    cache: Arc<SharedBlockCache>,
-    stats: Arc<AtomicStoreStats>,
+impl Hdf5Calibrator for AbiCalibParams {
+    fn build_lut(&self, mode: CalibMode, target: CalibrationTarget) -> Result<CalibrationLut> {
+        AbiCalibParams::build_lut(self, mode, target)
+    }
 }
+
+/// Streaming GOES-R ABI `BandSource` backed by [`Hdf5ChunkedBandSource`].
+pub struct AbiBandSource(Hdf5ChunkedBandSource<AbiCalibParams>);
 
 impl AbiBandSource {
     pub fn open(entry: &AbiBandFile, ctx: &BandStoreContext) -> Result<Self> {
         let file = open_hdf5_streaming(&entry.path)?;
-        let rad_dataset = file.dataset("Rad").map_err(|e| h5_err(&entry.path, e))?;
-        Ok(Self {
-            meta: entry.meta.clone(),
-            calib: entry.calib.clone(),
-            chunk_shape: entry.chunk_shape,
-            rad_dataset,
-            path: entry.path.clone(),
-            band_slot: ctx.band_slot(),
-            cache: Arc::clone(ctx.cache()),
-            stats: Arc::clone(ctx.stats()),
-        })
-    }
-
-    fn read_region_decoded(
-        &self,
-        y: usize,
-        x: usize,
-        h: usize,
-        w: usize,
-        dst: &mut [u16],
-    ) -> Result<()> {
-        read_h5_u16_region(&self.rad_dataset, &self.path, "Rad", y, x, h, w, dst)
-    }
-
-    fn read_region_arc(&self, y: usize, x: usize, h: usize, w: usize) -> Result<Arc<[u16]>> {
-        read_h5_u16_region_arc(&self.rad_dataset, &self.path, "Rad", y, x, h, w)
+        let dataset = file.dataset("Rad").map_err(|e| h5_err(&entry.path, e))?;
+        Ok(Self(Hdf5ChunkedBandSource::single(
+            entry.meta.clone(),
+            entry.calib.clone(),
+            entry.path.clone(),
+            dataset,
+            "Rad",
+            entry.chunk_shape,
+            ctx,
+        )))
     }
 }
 
 impl BandSource for AbiBandSource {
     #[inline]
-    fn meta(&self) -> &BandMeta {
-        &self.meta
-    }
+    fn meta(&self) -> &BandMeta { self.0.meta() }
 
     #[inline]
-    fn access_pattern(&self) -> BandAccessPattern {
-        BandAccessPattern::RandomChunks
-    }
+    fn access_pattern(&self) -> BandAccessPattern { self.0.access_pattern() }
 
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
-        let width = self.width();
-        let height = self.height();
-        if !validate_read_rect(&self.meta.key, width, height, x, y, w, h, dst.len())? {
-            return Ok(());
-        }
-
-        let Some(chunk_shape) = chunk_fits_cache(&self.cache, height, width, self.chunk_shape)
-        else {
-            return self.read_region_decoded(y, x, h, w, dst);
-        };
-
-        let params = ChunkedCacheParams {
-            band_slot: self.band_slot,
-            part_idx: 0,
-            dataset_height: height,
-            dataset_width: width,
-            chunk_shape,
-            cache: &self.cache,
-            stats: &self.stats,
-        };
-        read_chunked_u16_cached(
-            &params,
-            y,
-            y + h,
-            x,
-            w,
-            dst,
-            |row| row - y,
-            |ry, rx, rh, rw| self.read_region_arc(ry, rx, rh, rw),
-        )
+        self.0.read_rect_raw(x, y, w, h, dst)
     }
 
-    fn build_calibrator(
-        &self,
-        mode: CalibMode,
-        target: CalibrationTarget,
-    ) -> Result<CalibrationLut> {
-        self.calib.build_lut(mode, target)
+    fn build_calibrator(&self, mode: CalibMode, target: CalibrationTarget) -> Result<CalibrationLut> {
+        self.0.build_calibrator(mode, target)
     }
 }

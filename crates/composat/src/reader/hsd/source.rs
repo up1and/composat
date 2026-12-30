@@ -7,37 +7,27 @@ use bzip2::read::MultiBzDecoder;
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 use crate::band::{BandMeta, ByteOrder, CalibMode, CalibrationLut, CalibrationTarget};
-use crate::error::{Result, ComposatError};
+use crate::error::{ComposatError, Result};
 use crate::reader::hsd::calibration::Calibrator;
 use crate::reader::hsd::discovery::{BandSegments, HsdSegmentFile};
 use crate::reader::hsd::header::skip_exact;
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{
-    AtomicStoreStats, BandStoreContext, BandStoreMode, BlockCacheKey, SharedBlockCache,
+    AtomicStoreStats, BandStoreContext, BlockCacheKey, SharedBlockCache, TieredBacking,
     CACHE_BLOCK_ROWS,
 };
 
 enum SegmentBacking {
-    RawDat {
-        file: File,
-        data_offset: u64,
-        byte_order: ByteOrder,
-    },
-    SpillFile {
-        _temp: NamedTempFile,
-        file: File,
-    },
-    InMemory {
-        data: Arc<[u16]>,
-    },
+    RawDat { file: File, data_offset: u64, byte_order: ByteOrder },
+    SpillFile { _temp: NamedTempFile, file: File },
+    InMemory { data: Arc<[u16]> },
 }
 
-/// Himawari HSD `BandSource` supporting single-decompression random reads backed by
-/// `SharedBlockCache`.
+/// Himawari HSD `BandSource` supporting single-decompression random reads backed by `SharedBlockCache`.
 pub struct HsdBandSource {
     meta: BandMeta,
     segs: BandSegments,
-    mode: BandStoreMode,
+    backing: TieredBacking,
     band_slot: u32,
     cache: Arc<SharedBlockCache>,
     stats: Arc<AtomicStoreStats>,
@@ -46,13 +36,11 @@ pub struct HsdBandSource {
 
 impl HsdBandSource {
     pub fn new(meta: BandMeta, segs: BandSegments, ctx: &BandStoreContext) -> Self {
-        let backings = (0..segs.segments().len())
-            .map(|_| Mutex::new(None))
-            .collect();
+        let backings = (0..segs.segments().len()).map(|_| Mutex::new(None)).collect();
         Self {
             meta,
             segs,
-            mode: ctx.mode().clone(),
+            backing: ctx.backing().clone(),
             band_slot: ctx.band_slot(),
             cache: Arc::clone(ctx.cache()),
             stats: Arc::clone(ctx.stats()),
@@ -78,103 +66,55 @@ impl HsdBandSource {
         if !self.cache.is_enabled() {
             let mut raw_row = vec![0u8; w * 2];
             for row_i in 0..h {
-                let ly = local_start + row_i;
-                let off = base_offset + ((ly * seg_width + x) * 2) as u64;
+                let off = base_offset + (((local_start + row_i) * seg_width + x) * 2) as u64;
                 positioned_read_exact(file, off, &mut raw_row)?;
-                let out_slice = &mut dst[row_i * w..(row_i + 1) * w];
-                byte_order.decode_u16_slice(&raw_row, out_slice);
+                byte_order.decode_u16_slice(&raw_row, &mut dst[row_i * w..(row_i + 1) * w]);
             }
             return Ok(());
         }
 
         let local_end = local_start + h;
-        let first_block = local_start / CACHE_BLOCK_ROWS;
-        let last_block = (local_end - 1) / CACHE_BLOCK_ROWS;
         let mut dst_row = 0usize;
-
-        for block_idx in first_block..=last_block {
-            let key = BlockCacheKey {
-                band_slot: self.band_slot,
-                part_idx: seg_idx as u32,
-                block_idx: block_idx as u32,
-            };
+        for block_idx in (local_start / CACHE_BLOCK_ROWS)..=((local_end - 1) / CACHE_BLOCK_ROWS) {
+            let key = BlockCacheKey { band_slot: self.band_slot, part_idx: seg_idx as u32, block_idx: block_idx as u32 };
             let b_start = block_idx * CACHE_BLOCK_ROWS;
             let b_rows = (seg_lines - b_start).min(CACHE_BLOCK_ROWS);
             let (block_data, hit) = self.cache.get_or_load(key, || {
                 let pixel_count = seg_width * b_rows;
                 let mut raw = vec![0u8; pixel_count * 2];
-                let off = base_offset + ((b_start * seg_width) * 2) as u64;
-                positioned_read_exact(file, off, &mut raw)?;
+                positioned_read_exact(file, base_offset + ((b_start * seg_width) * 2) as u64, &mut raw)?;
                 let mut decoded = vec![0u16; pixel_count];
                 byte_order.decode_u16_slice(&raw, &mut decoded);
                 Ok(decoded.into())
             })?;
-            if hit {
-                self.stats.record_lru_hit();
-            } else {
-                self.stats.record_lru_miss();
-            }
+            if hit { self.stats.record_lru_hit(); } else { self.stats.record_lru_miss(); }
 
-            let b_end = b_start + b_rows;
-            let copy_start = local_start.max(b_start);
-            let copy_end = local_end.min(b_end);
-            for ly in copy_start..copy_end {
+            for ly in local_start.max(b_start)..local_end.min(b_start + b_rows) {
                 let src_off = (ly - b_start) * seg_width + x;
                 let dst_off = dst_row * w;
                 dst[dst_off..dst_off + w].copy_from_slice(&block_data[src_off..src_off + w]);
                 dst_row += 1;
             }
         }
-
         Ok(())
     }
 
-    fn open_or_materialize_segment(
-        &self,
-        seg: &HsdSegmentFile,
-        width: usize,
-        lines: usize,
-    ) -> Result<SegmentBacking> {
+    fn open_or_materialize_segment(&self, seg: &HsdSegmentFile, width: usize, lines: usize) -> Result<SegmentBacking> {
         let data_offset = seg.header.data_offset() as u64;
         let byte_order = seg.header.byte_order();
         let data_bytes = (width * lines) * 2;
-
         if !seg.is_bzip2 {
-            let file = File::open(&seg.path)?;
-            return Ok(SegmentBacking::RawDat {
-                file,
-                data_offset,
-                byte_order,
-            });
+            return Ok(SegmentBacking::RawDat { file: File::open(&seg.path)?, data_offset, byte_order });
         }
-
-        if let BandStoreMode::MemoryBounded {
-            max_memory_bytes,
-            spill_dir,
-        } = &self.mode
-        {
-            if let Some(reservation) = self.stats.try_reserve_memory(data_bytes, *max_memory_bytes) {
-                let data =
-                    decompress_segment_to_memory(&seg.path, data_offset, byte_order, width * lines)?;
+        if self.backing.in_memory_budget_bytes > 0 {
+            if let Some(reservation) = self.stats.try_reserve_memory(data_bytes, self.backing.in_memory_budget_bytes) {
+                let data = decompress_segment_to_memory(&seg.path, data_offset, byte_order, width * lines)?;
                 reservation.commit();
                 self.stats.record_segment_decompressed();
                 return Ok(SegmentBacking::InMemory { data });
             }
-            return self.decompress_segment_to_spill(
-                &seg.path,
-                data_offset,
-                byte_order,
-                data_bytes,
-                spill_dir.as_deref(),
-            );
         }
-
-        let cache_dir = match &self.mode {
-            BandStoreMode::Auto { cache_dir, .. }
-            | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
-            _ => None,
-        };
-        self.decompress_segment_to_spill(&seg.path, data_offset, byte_order, data_bytes, cache_dir)
+        self.decompress_segment_to_spill(&seg.path, data_offset, byte_order, data_bytes, self.backing.spill_dir.as_deref())
     }
 
     fn decompress_segment_to_spill(
@@ -188,17 +128,11 @@ impl HsdBandSource {
         let mut temp_builder = TempFileBuilder::new();
         temp_builder.prefix("composat_seg_").suffix(".bin");
         let temp = match cache_dir {
-            Some(dir) => {
-                std::fs::create_dir_all(dir)?;
-                temp_builder.tempfile_in(dir)?
-            }
+            Some(dir) => { std::fs::create_dir_all(dir)?; temp_builder.tempfile_in(dir)? }
             None => temp_builder.tempfile()?,
         };
-
-        let src_file = File::open(path)?;
-        let mut decoder = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, src_file));
+        let mut decoder = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, File::open(path)?));
         skip_exact(&mut decoder, data_offset)?;
-
         let needs_swap = (cfg!(target_endian = "little") && byte_order == ByteOrder::BigEndian)
             || (cfg!(target_endian = "big") && byte_order == ByteOrder::LittleEndian);
 
@@ -209,157 +143,85 @@ impl HsdBandSource {
             let chunk = remaining.min(buf.len());
             decoder.read_exact(&mut buf[..chunk])?;
             if needs_swap {
-                for pair in buf[..chunk].chunks_exact_mut(2) {
-                    pair.swap(0, 1);
-                }
+                for pair in buf[..chunk].chunks_exact_mut(2) { pair.swap(0, 1); }
             }
             writer.write_all(&buf[..chunk])?;
             remaining -= chunk;
         }
         writer.flush()?;
         drop(writer);
-
         let read_file = temp.reopen()?;
         self.stats.record_segment_decompressed();
         self.stats.add_bytes_spilled(expected_bytes as u64);
-
-        Ok(SegmentBacking::SpillFile {
-            _temp: temp,
-            file: read_file,
-        })
+        Ok(SegmentBacking::SpillFile { _temp: temp, file: read_file })
     }
 }
 
 impl BandSource for HsdBandSource {
     #[inline]
-    fn meta(&self) -> &BandMeta {
-        &self.meta
-    }
+    fn meta(&self) -> &BandMeta { &self.meta }
 
     #[inline]
-    fn access_pattern(&self) -> BandAccessPattern {
-        BandAccessPattern::SequentialSegments
-    }
+    fn access_pattern(&self) -> BandAccessPattern { BandAccessPattern::SequentialSegments }
 
     fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
-        let width = self.segs.width();
-        let height = self.segs.height();
+        let (width, height) = (self.segs.width(), self.segs.height());
         if !validate_read_rect(&self.meta.key, width, height, x, y, w, h, dst.len())? {
             return Ok(());
         }
-
         if !self.segs.is_contiguous() {
             dst.fill(self.segs.invalid_fill_count());
         }
-
-        let base_line_0 = self.segs.first_line_0();
-        let end_y = y + h;
+        let (base_line_0, end_y) = (self.segs.first_line_0(), y + h);
+        let native_bo = if cfg!(target_endian = "little") { ByteOrder::LittleEndian } else { ByteOrder::BigEndian };
 
         for (seg_idx, seg) in self.segs.segments().iter().enumerate() {
             let seg_start = (seg.header.segment.first_line_no as usize - 1) - base_line_0;
             let seg_lines = seg.header.data.num_lines as usize;
             let seg_end = seg_start + seg_lines;
-
-            if seg_end <= y || seg_start >= end_y {
-                continue;
-            }
+            if seg_end <= y || seg_start >= end_y { continue; }
 
             let overlap_start = y.max(seg_start);
-            let overlap_end = end_y.min(seg_end);
-            let local_start = overlap_start - seg_start;
-            let rows = overlap_end - overlap_start;
-            let dst_row_start = overlap_start - y;
-
-            let mut guard = self.backings[seg_idx]
-                .lock()
-                .map_err(|_| ComposatError::Store("segment backing mutex poisoned".to_string()))?;
+            let rows = end_y.min(seg_end) - overlap_start;
+            let (local_start, dst_row_start) = (overlap_start - seg_start, overlap_start - y);
+            let mut guard = self.backings[seg_idx].lock().map_err(|_| ComposatError::Store("segment backing mutex poisoned".to_string()))?;
             if guard.is_none() {
                 *guard = Some(self.open_or_materialize_segment(seg, width, seg_lines)?);
             }
-            let backing = guard.as_ref().expect("initialized above");
-
-            match backing {
+            match guard.as_ref().expect("initialized above") {
                 SegmentBacking::InMemory { data } => {
                     for r in 0..rows {
-                        let local_y = local_start + r;
-                        let src_off = local_y * width + x;
+                        let src_off = (local_start + r) * width + x;
                         let dst_off = (dst_row_start + r) * w;
                         dst[dst_off..dst_off + w].copy_from_slice(&data[src_off..src_off + w]);
                     }
                 }
-                SegmentBacking::RawDat {
-                    file,
-                    data_offset,
-                    byte_order,
-                } => {
-                    self.read_segment_rect_cached(
-                        seg_idx,
-                        file,
-                        *data_offset,
-                        *byte_order,
-                        width,
-                        seg_lines,
-                        x,
-                        local_start,
-                        w,
-                        rows,
-                        &mut dst[dst_row_start * w..(dst_row_start + rows) * w],
-                    )?;
+                SegmentBacking::RawDat { file, data_offset, byte_order } => {
+                    self.read_segment_rect_cached(seg_idx, file, *data_offset, *byte_order, width, seg_lines, x, local_start, w, rows, &mut dst[dst_row_start * w..(dst_row_start + rows) * w])?;
                 }
                 SegmentBacking::SpillFile { file, .. } => {
-                    let native_bo = if cfg!(target_endian = "little") {
-                        ByteOrder::LittleEndian
-                    } else {
-                        ByteOrder::BigEndian
-                    };
-                    self.read_segment_rect_cached(
-                        seg_idx,
-                        file,
-                        0,
-                        native_bo,
-                        width,
-                        seg_lines,
-                        x,
-                        local_start,
-                        w,
-                        rows,
-                        &mut dst[dst_row_start * w..(dst_row_start + rows) * w],
-                    )?;
+                    self.read_segment_rect_cached(seg_idx, file, 0, native_bo, width, seg_lines, x, local_start, w, rows, &mut dst[dst_row_start * w..(dst_row_start + rows) * w])?;
                 }
             }
         }
-
         Ok(())
     }
 
-    fn build_calibrator(
-        &self,
-        mode: CalibMode,
-        target: CalibrationTarget,
-    ) -> Result<CalibrationLut> {
-        let cal = Calibrator::from_header_with_target(self.segs.first_header(), mode, target)?;
-        Ok(cal.build_lut())
+    fn build_calibrator(&self, mode: CalibMode, target: CalibrationTarget) -> Result<CalibrationLut> {
+        Ok(Calibrator::from_header_with_target(self.segs.first_header(), mode, target)?.build_lut())
     }
 }
 
-fn decompress_segment_to_memory(
-    path: &Path,
-    data_offset: u64,
-    byte_order: ByteOrder,
-    pixel_count: usize,
-) -> Result<Arc<[u16]>> {
-    let src_file = File::open(path)?;
-    let mut decoder = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, src_file));
+fn decompress_segment_to_memory(path: &Path, data_offset: u64, byte_order: ByteOrder, pixel_count: usize) -> Result<Arc<[u16]>> {
+    let mut decoder = MultiBzDecoder::new(BufReader::with_capacity(128 * 1024, File::open(path)?));
     skip_exact(&mut decoder, data_offset)?;
-
     let mut out = vec![0u16; pixel_count];
     let mut raw = vec![0u8; 256 * 1024];
     let mut written = 0usize;
     while written < pixel_count {
         let pixels_this = (pixel_count - written).min(raw.len() / 2);
-        let bytes_this = pixels_this * 2;
-        decoder.read_exact(&mut raw[..bytes_this])?;
-        byte_order.decode_u16_slice(&raw[..bytes_this], &mut out[written..written + pixels_this]);
+        decoder.read_exact(&mut raw[..pixels_this * 2])?;
+        byte_order.decode_u16_slice(&raw[..pixels_this * 2], &mut out[written..written + pixels_this]);
         written += pixels_this;
     }
     Ok(out.into())
@@ -371,9 +233,7 @@ fn positioned_read_exact(file: &File, offset: u64, mut buf: &mut [u8]) -> std::i
     let mut pos = offset;
     while !buf.is_empty() {
         let n = file.seek_read(buf, pos)?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-        }
+        if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)); }
         pos += n as u64;
         buf = &mut buf[n..];
     }
@@ -386,9 +246,7 @@ fn positioned_read_exact(file: &File, offset: u64, mut buf: &mut [u8]) -> std::i
     let mut pos = offset;
     while !buf.is_empty() {
         let n = file.read_at(buf, pos)?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-        }
+        if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)); }
         pos += n as u64;
         buf = &mut buf[n..];
     }
