@@ -89,31 +89,35 @@ fn segments_for_bbox(sensor: &str, bbox: [f64; 4]) -> PyResult<Vec<u32>> {
 #[pyfunction]
 #[pyo3(signature = (sensor, composites, *, recipes = None))]
 fn required_bands(
+    py: Python<'_>,
     sensor: &str,
     composites: StringOrList,
     recipes: Option<PathBuf>,
 ) -> PyResult<Vec<String>> {
     let sensor_kind = SensorKind::from_str(sensor).map_err(PyValueError::new_err)?;
-    let mut reg = RecipeRegistry::builtin_for(sensor_kind).map_err(to_py_err)?;
-    if let Some(path) = recipes {
-        reg.load_file(path).map_err(to_py_err)?;
-    }
     let names = match composites {
         StringOrList::Single(name) => vec![name],
         StringOrList::Many(names) => names,
     };
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for name in names {
-        let bands = reg.required_bands_for(&name).map_err(to_py_err)?;
-        for band in bands {
-            let s = band.as_str().to_string();
-            if seen.insert(s.clone()) {
-                out.push(s);
+    py.detach(move || -> composat::Result<Vec<String>> {
+        let mut reg = RecipeRegistry::builtin_for(sensor_kind)?;
+        if let Some(path) = recipes {
+            reg.load_file(path)?;
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for name in names {
+            let bands = reg.required_bands_for(&name)?;
+            for band in bands {
+                let s = band.as_str().to_string();
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                }
             }
         }
-    }
-    Ok(out)
+        Ok(out)
+    })
+    .map_err(to_py_err)
 }
 
 /// Raster grid definition describing projection, extent, and raster shape.
