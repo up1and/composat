@@ -8,12 +8,14 @@ use crate::enhancer::{
 use crate::error::{ComposatError, Result};
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SensorsFile {
     #[serde(default)]
     pub(super) sensors: BTreeMap<String, RawSensorConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawSensorConfig {
     #[serde(default)]
     pub(super) bands: BTreeMap<String, String>,
@@ -22,6 +24,7 @@ pub(super) struct RawSensorConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RecipeFile {
     #[serde(default)]
     pub(super) bands: BTreeMap<String, String>,
@@ -32,6 +35,7 @@ pub(super) struct RecipeFile {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawStretchParams {
     pub(super) min: f32,
     pub(super) max: f32,
@@ -40,6 +44,7 @@ pub(super) struct RawStretchParams {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawEnhancementSpec {
     pub(super) kind: String,
     #[serde(default)]
@@ -64,6 +69,7 @@ pub(super) enum RawEnhancementRef {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawSharpenSpec {
     #[serde(default = "default_true")]
     pub(super) enabled: bool,
@@ -74,6 +80,7 @@ pub(super) struct RawSharpenSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawNightLayerSpec {
     pub(super) kind: String,
     // night_ir_alpha fields
@@ -98,6 +105,7 @@ pub(super) struct RawNightLayerSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawPaletteSegment {
     pub(super) colors: String,
     pub(super) min_value: f32,
@@ -107,6 +115,7 @@ pub(super) struct RawPaletteSegment {
 macro_rules! define_raw_composite_spec {
     ( $( $(#[$meta:meta])* $field:ident : $ty:ty ),* $(,)? ) => {
         #[derive(Clone, Debug, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
         pub(super) struct RawCompositeSpec {
             $(
                 $(#[$meta])*
@@ -153,6 +162,7 @@ define_raw_composite_spec! {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawChannelSpec {
     pub(super) expr: Option<String>,
     pub(super) min: Option<f32>,

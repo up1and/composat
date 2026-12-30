@@ -447,3 +447,164 @@ fn test_required_bands_for_sensors_and_aliases() {
         Err(ComposatError::CompositeNotFound(_))
     ));
 }
+
+#[test]
+fn test_recipe_schema_denies_unknown_fields_and_validates_sza_bounds() {
+    use composat::SensorKind;
+
+    // 1. Built-in recipes for all sensors remain valid under deny_unknown_fields.
+    for sensor in [
+        SensorKind::Ahi,
+        SensorKind::Abi,
+        SensorKind::Fci,
+        SensorKind::Agri,
+    ] {
+        RecipeRegistry::builtin_for(sensor)
+            .unwrap_or_else(|e| panic!("builtin_for({sensor}) failed: {e}"));
+    }
+
+    // 2. Unknown fields rejected across all recipe TOML structs.
+    let bad_tomls: &[(&str, &str)] = &[
+        ("RecipeFile top-level", "typo_top = true\n"),
+        (
+            "RawCompositeSpec",
+            r#"
+[composites.bad]
+type = "single_band"
+channel = { expr = "B13", min = 200.0, max = 300.0 }
+unknown_comp_field = 1
+"#,
+        ),
+        (
+            "RawChannelSpec",
+            r#"
+[composites.bad]
+type = "single_band"
+channel = { expr = "B13", min = 200.0, max = 300.0, gmma = 2.0 }
+"#,
+        ),
+        (
+            "RawSharpenSpec",
+            r#"
+[composites.bad]
+type = "true_color"
+red = { band = "B03" }
+green = { band = "B02" }
+blue = { band = "B01" }
+sharpen = { enabled = true, high_res_band = "B03", unknown_sharpen = 1 }
+"#,
+        ),
+        (
+            "RawNightLayerSpec",
+            r#"
+[composites.bad]
+type = "day_night"
+day = "true_color"
+[composites.bad.night]
+kind = "night_ir_alpha"
+red = { expr = "ir_39", min = 305.0, max = 220.0 }
+green = { expr = "ir_105", min = 300.0, max = 210.0 }
+blue = { expr = "ir_123", min = 298.0, max = 210.0 }
+alpha = { expr = "ir_105", min = 300.0, max = 210.0 }
+extra_night = true
+"#,
+        ),
+        (
+            "RawEnhancementSpec",
+            r#"
+[enhancements.bad]
+kind = "linear"
+min = 0.0
+max = 100.0
+extra_enh = 1
+"#,
+        ),
+        (
+            "Inline RawEnhancementSpec",
+            r#"
+[composites.bad]
+type = "single_band"
+channel = { expr = "B13" }
+enhancement = { kind = "linear", min = 200.0, max = 300.0, bogus = 2 }
+"#,
+        ),
+        (
+            "RawPaletteSegment",
+            r#"
+[enhancements.bad]
+kind = "colormap"
+palettes = [{ colors = "greys", min_value = 200.0, max_value = 300.0, extra_pal = 1 }]
+"#,
+        ),
+        (
+            "RawStretchParams",
+            r#"
+[enhancements.bad]
+kind = "per_channel"
+red = { min = 0.0, max = 1.0, extra_s = 1 }
+green = { min = 0.0, max = 1.0 }
+blue = { min = 0.0, max = 1.0 }
+"#,
+        ),
+    ];
+    for &(label, toml_str) in bad_tomls {
+        let mut reg = RecipeRegistry::builtin().unwrap();
+        let err = reg
+            .load_toml_str(toml_str)
+            .expect_err(&format!("{label}: expected unknown field error"));
+        assert!(
+            matches!(err, ComposatError::Recipe(_)),
+            "{label}: unexpected err {err:?}"
+        );
+    }
+
+    // 3. Unknown top-level field rejected in YAML as well.
+    let mut reg = RecipeRegistry::builtin().unwrap();
+    let yaml_err = reg
+        .load_yaml_str("unknown_yaml_key: 123\n")
+        .expect_err("expected YAML unknown field error");
+    assert!(matches!(yaml_err, ComposatError::Recipe(_)), "{yaml_err:?}");
+
+    // 4. SZA upper bounds (<= 180.0) and sunz_reduce_limit vs default max_sza_deg (90.0).
+    let tc_with = |extra: &str| {
+        format!(
+            r#"
+[composites.sza_test]
+type = "true_color"
+red = {{ band = "B03" }}
+green = {{ band = "B02" }}
+blue = {{ band = "B01" }}
+{extra}
+"#
+        )
+    };
+    for (label, extra) in [
+        ("sunz_max_sza > 180", "sunz_max_sza = 180.1"),
+        ("sunz_reduce_max_sza > 180", "sunz_reduce_max_sza = 180.1"),
+        (
+            "sunz_reduce_limit >= default max_sza_deg",
+            "sunz_reduce_limit = 95.0",
+        ),
+    ] {
+        let mut r = RecipeRegistry::builtin().unwrap();
+        let err = r
+            .load_toml_str(&tc_with(extra))
+            .expect_err(&format!("{label}: expected Recipe error"));
+        assert!(
+            matches!(err, ComposatError::Recipe(_)),
+            "{label}: unexpected err {err:?}"
+        );
+    }
+    for (label, extra) in [
+        ("sunz_max_sza == 180", "sunz_max_sza = 180.0"),
+        ("sunz_reduce_max_sza == 180", "sunz_reduce_max_sza = 180.0"),
+        (
+            "sunz_reduce_limit = 95 with max = 180",
+            "sunz_reduce_limit = 95.0\nsunz_reduce_max_sza = 180.0",
+        ),
+    ] {
+        let mut r = RecipeRegistry::builtin().unwrap();
+        r.load_toml_str(&tc_with(extra))
+            .unwrap_or_else(|e| panic!("{label}: expected Ok, got {e}"));
+    }
+}

@@ -357,9 +357,10 @@ impl RecipeRegistry {
             sunz.correction_limit_deg = lim;
         }
         if let Some(max_sza) = raw.sunz_max_sza {
-            if !max_sza.is_finite() || max_sza <= sunz.correction_limit_deg {
+            if !max_sza.is_finite() || max_sza <= sunz.correction_limit_deg || max_sza > 180.0 {
                 return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                    "composite '{comp_name}': sunz_max_sza must be > sunz_correction_limit (got {max_sza})"
+                    "composite '{comp_name}': sunz_max_sza must be in ({}, 180] (got {max_sza})",
+                    sunz.correction_limit_deg
                 ))));
             }
             sunz.max_sza_deg = Some(max_sza);
@@ -375,12 +376,22 @@ impl RecipeRegistry {
             sunz_reducer.correction_limit_deg = lim;
         }
         if let Some(max_sza) = raw.sunz_reduce_max_sza {
-            if !max_sza.is_finite() || max_sza <= sunz_reducer.correction_limit_deg {
+            if !max_sza.is_finite()
+                || max_sza <= sunz_reducer.correction_limit_deg
+                || max_sza > 180.0
+            {
                 return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
-                    "composite '{comp_name}': sunz_reduce_max_sza must be > sunz_reduce_limit (got {max_sza})"
+                    "composite '{comp_name}': sunz_reduce_max_sza must be in ({}, 180] (got {max_sza})",
+                    sunz_reducer.correction_limit_deg
                 ))));
             }
             sunz_reducer.max_sza_deg = max_sza;
+        }
+        if sunz_reducer.max_sza_deg <= sunz_reducer.correction_limit_deg {
+            return Err(ResolveError::Fatal(ComposatError::Recipe(format!(
+                "composite '{comp_name}': sunz_reduce_max_sza ({}) must be > sunz_reduce_limit ({})",
+                sunz_reducer.max_sza_deg, sunz_reducer.correction_limit_deg
+            ))));
         }
         if let Some(strength) = raw.sunz_reduce_strength {
             if !strength.is_finite() || strength <= 0.0 {
