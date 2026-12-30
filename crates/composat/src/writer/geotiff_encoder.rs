@@ -1,24 +1,26 @@
-use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
-use weezl::encode::Encoder as LzwEncoder;
-use weezl::BitOrder;
+use tiff_core::{
+    ByteOrder, Compression as TiffCompression, ExtraSample, PhotometricInterpretation, Predictor,
+    SampleFormat, Tag, TagValue,
+};
+use tiff_writer::compress::{compress_block, BlockEncodingOptions};
+use tiff_writer::{Error as TiffError, ImageBuilder, ImageHandle, TiffVariant, TiffWriter, WriteOptions};
 
 use crate::enhancer::PixelFormat;
 use crate::error::{ComposatError, Result};
 use crate::writer::atomic::AtomicFile;
-use crate::writer::geokeys::GeoTiffMetadata;
-use crate::writer::tiff_ifd::{
-    build_ifd_entries, ifd_alignment, inline_value_limit, patch_first_ifd_offset, resolve_bigtiff,
-    write_ifd_table, write_padding_to, write_tiff_header, IfdParams,
+use crate::writer::geokeys::{
+    GeoTiffMetadata, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS,
+    TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
 };
 
 /// Default file-size threshold (~3.5 GB) above which `BigTiffMode::Auto` switches to BigTIFF.
 ///
-/// Single-pass streaming `GeoTiffWriter` selects Classic vs BigTIFF upfront from the estimated
-/// uncompressed pixel size (`width * height * bpp`). For borderline incompressible or
-/// LZW-expanded images near the 4 GiB Classic TIFF limit, specify `BigTiffMode::Always`.
+/// For images below this threshold, `GeoTiffWriter` uses `TiffVariant::Auto`, selecting Classic
+/// vs BigTIFF from the exact finalized file layout. For images at or above this threshold, it
+/// selects BigTIFF upfront so `is_bigtiff()` reflects the choice immediately.
 pub const BIGTIFF_AUTO_THRESHOLD_BYTES: u64 = 3_500_000_000;
 
 /// Compression codec for GeoTIFF strips/tiles (all 100% pure Rust).
@@ -258,10 +260,6 @@ impl FromStr for TiffLayout {
 }
 
 /// Policy for Classic TIFF (32-bit offsets) vs BigTIFF (64-bit offsets).
-///
-/// Note: in `Auto` mode, single-pass streaming `GeoTiffWriter` chooses the header format
-/// upfront from `width * height * bpp` against `bigtiff_threshold_bytes` and cannot upgrade
-/// mid-stream. Use `Always` for borderline images near 4 GiB (e.g., high-entropy LZW).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BigTiffMode {
     #[default]
@@ -285,25 +283,266 @@ impl FromStr for BigTiffMode {
     }
 }
 
-/// Low-level streaming Classic TIFF / BigTIFF encoder isolated from the rest of `composat`.
-pub(crate) struct GeoTiffEncoder {
-    writer: AtomicFile,
+pub(crate) fn resolve_bigtiff(
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    mode: BigTiffMode,
+    threshold_bytes: u64,
+) -> bool {
+    let bpp = format.bytes_per_pixel() as u64;
+    let est_uncompressed = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(bpp);
+    match mode {
+        BigTiffMode::Always => true,
+        BigTiffMode::Never => false,
+        BigTiffMode::Auto => est_uncompressed >= threshold_bytes,
+    }
+}
+
+#[inline]
+pub(crate) const fn to_tiff_compression(codec: Compression) -> TiffCompression {
+    match codec {
+        Compression::None => TiffCompression::None,
+        Compression::Deflate => TiffCompression::Deflate,
+        Compression::Lzw => TiffCompression::Lzw,
+        Compression::Zstd => TiffCompression::Zstd,
+    }
+}
+
+#[inline]
+pub(crate) const fn to_tiff_predictor(codec: Compression, format: PixelFormat) -> Predictor {
+    match codec {
+        Compression::None => Predictor::None,
+        Compression::Deflate | Compression::Lzw | Compression::Zstd => match format {
+            PixelFormat::Float32 => Predictor::FloatingPoint,
+            _ => Predictor::Horizontal,
+        },
+    }
+}
+
+pub(crate) fn map_tiff_err(err: TiffError) -> ComposatError {
+    match err {
+        TiffError::Io(e) => ComposatError::Io(e),
+        TiffError::BlockAlreadyWritten { index } => {
+            ComposatError::Writer(format!("duplicate GeoTIFF block index {index}"))
+        }
+        TiffError::IncompleteImage { written, total } => ComposatError::Writer(format!(
+            "incomplete GeoTIFF output: missing {}/{total} block(s)",
+            total - written
+        )),
+        other => ComposatError::Writer(other.to_string()),
+    }
+}
+
+/// Build a `tiff_writer::ImageBuilder` configured for the given layout, format, and GeoTIFF tags.
+pub(crate) fn build_image_builder(
     width: usize,
     height: usize,
     layout: TiffLayout,
+    compression: Compression,
     format: PixelFormat,
-    geotiff: GeoTiffMetadata,
+    new_subfile_type: Option<u32>,
+    geotiff: Option<&GeoTiffMetadata>,
+) -> Result<ImageBuilder> {
+    let w32 = u32::try_from(width)
+        .map_err(|_| ComposatError::Writer(format!("image width {width} exceeds u32::MAX")))?;
+    let h32 = u32::try_from(height)
+        .map_err(|_| ComposatError::Writer(format!("image height {height} exceeds u32::MAX")))?;
+
+    let spp = format.samples_per_pixel() as u16;
+    let photometric = if format.is_single_band() {
+        PhotometricInterpretation::MinIsBlack
+    } else {
+        PhotometricInterpretation::Rgb
+    };
+
+    let mut builder = ImageBuilder::new(w32, h32)
+        .samples_per_pixel(spp)
+        .bits_per_sample(format.bits_per_sample())
+        .sample_format(if matches!(format, PixelFormat::Float32) {
+            SampleFormat::Float
+        } else {
+            SampleFormat::Uint
+        })
+        .photometric(photometric)
+        .compression(to_tiff_compression(compression))
+        .predictor(to_tiff_predictor(compression, format));
+
+    if matches!(format, PixelFormat::Rgba8) {
+        builder = builder.extra_samples(vec![ExtraSample::UnassociatedAlpha]);
+    }
+
+    builder = match layout {
+        TiffLayout::Stripped { rows_per_strip } => {
+            let rps = u32::try_from(rows_per_strip).map_err(|_| {
+                ComposatError::Writer(format!("rows_per_strip {rows_per_strip} exceeds u32::MAX"))
+            })?;
+            builder.strips(rps)
+        }
+        TiffLayout::Tiled {
+            tile_width,
+            tile_height,
+        } => {
+            let tw = u32::try_from(tile_width).map_err(|_| {
+                ComposatError::Writer(format!("tile_width {tile_width} exceeds u32::MAX"))
+            })?;
+            let th = u32::try_from(tile_height).map_err(|_| {
+                ComposatError::Writer(format!("tile_height {tile_height} exceeds u32::MAX"))
+            })?;
+            builder.tiles(tw, th)
+        }
+    };
+
+    if matches!(new_subfile_type, Some(1)) {
+        builder = builder.overview();
+    } else if let Some(v) = new_subfile_type {
+        if v != 0 {
+            return Err(ComposatError::Writer(format!(
+                "unsupported NewSubfileType value {v}"
+            )));
+        }
+    }
+
+    if let Some(meta) = geotiff {
+        builder = builder
+            .tag(Tag::new(
+                TAG_MODEL_PIXEL_SCALE,
+                TagValue::Double(meta.pixel_scale.to_vec()),
+            ))
+            .tag(Tag::new(
+                TAG_MODEL_TIEPOINT,
+                TagValue::Double(meta.tiepoint.to_vec()),
+            ))
+            .tag(Tag::new(
+                TAG_GEO_KEY_DIRECTORY,
+                TagValue::Short(meta.geo_key_directory.clone()),
+            ));
+        if !meta.geo_double_params.is_empty() {
+            builder = builder.tag(Tag::new(
+                TAG_GEO_DOUBLE_PARAMS,
+                TagValue::Double(meta.geo_double_params.clone()),
+            ));
+        }
+        if let Some(ref ascii_bytes) = meta.geo_ascii_params {
+            // `tiff_core::TagValue::Ascii` appends a NUL terminator automatically;
+            // strip any trailing NUL already present in `GeoTiffMetadata`.
+            let trimmed = ascii_bytes.strip_suffix(&[0]).unwrap_or(ascii_bytes);
+            let s = String::from_utf8(trimmed.to_vec()).map_err(|e| {
+                ComposatError::Writer(format!("GeoAsciiParamsTag is not valid UTF-8: {e}"))
+            })?;
+            builder = builder.tag(Tag::new(TAG_GEO_ASCII_PARAMS, TagValue::Ascii(s)));
+        }
+        match format {
+            PixelFormat::Rgb8 { nodata } | PixelFormat::Gray8 { nodata } => {
+                builder = builder.tag(Tag::new(
+                    TAG_GDAL_NODATA,
+                    TagValue::Ascii(nodata.to_string()),
+                ));
+            }
+            PixelFormat::Float32 => {
+                builder = builder.tag(Tag::new(
+                    TAG_GDAL_NODATA,
+                    TagValue::Ascii("nan".to_string()),
+                ));
+            }
+            PixelFormat::Rgba8 => {}
+        }
+    }
+
+    Ok(builder)
+}
+
+/// Zero-pad a partial edge tile to `tile_width × tile_height` into `pad_buf`.
+/// Returns `raw_bytes` directly when the tile is already full-sized.
+pub(crate) fn pad_tile_if_needed<'a>(
+    raw_bytes: &'a [u8],
+    w: usize,
+    h: usize,
+    tile_width: usize,
+    tile_height: usize,
+    bpp: usize,
+    pad_buf: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    if w == tile_width && h == tile_height {
+        return Ok(raw_bytes);
+    }
+    if w > tile_width || h > tile_height {
+        return Err(ComposatError::Writer(format!(
+            "tile {w}x{h} exceeds configured {tile_width}x{tile_height}"
+        )));
+    }
+    let full_len = tile_width * tile_height * bpp;
+    pad_buf.clear();
+    pad_buf.resize(full_len, 0);
+    let src_stride = w * bpp;
+    let dst_stride = tile_width * bpp;
+    for row in 0..h {
+        let s0 = row * src_stride;
+        let d0 = row * dst_stride;
+        pad_buf[d0..d0 + src_stride].copy_from_slice(&raw_bytes[s0..s0 + src_stride]);
+    }
+    Ok(pad_buf.as_slice())
+}
+
+/// Reinterpret little-endian f32 pixel bytes into a reusable `Vec<f32>`.
+pub(crate) fn bytes_to_f32_buf(raw: &[u8], f32_buf: &mut Vec<f32>) {
+    f32_buf.clear();
+    f32_buf.reserve(raw.len() / 4);
+    for chunk in raw.chunks_exact(4) {
+        f32_buf.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+}
+
+/// Pad a partial edge tile if needed, apply predictor, and compress via `tiff_writer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_tiled_block(
+    raw_bytes: &[u8],
+    w: usize,
+    h: usize,
+    tile_width: usize,
+    tile_height: usize,
+    compression: Compression,
+    format: PixelFormat,
+    block_index: usize,
+    pad_buf: &mut Vec<u8>,
+    f32_buf: &mut Vec<f32>,
+) -> Result<Vec<u8>> {
+    let bpp = format.bytes_per_pixel();
+    let src = pad_tile_if_needed(raw_bytes, w, h, tile_width, tile_height, bpp, pad_buf)?;
+    let options = BlockEncodingOptions {
+        byte_order: ByteOrder::LittleEndian,
+        compression: to_tiff_compression(compression),
+        predictor: to_tiff_predictor(compression, format),
+        samples_per_pixel: format.samples_per_pixel() as u16,
+        row_width_pixels: tile_width,
+        jpeg_options: None,
+        jpeg_sampling: None,
+        deflate_level: None,
+    };
+    if matches!(format, PixelFormat::Float32) {
+        bytes_to_f32_buf(src, f32_buf);
+        compress_block(f32_buf, options, block_index).map_err(map_tiff_err)
+    } else {
+        compress_block(src, options, block_index).map_err(map_tiff_err)
+    }
+}
+
+/// Low-level streaming Classic TIFF / BigTIFF encoder backed by `tiff-writer`.
+pub(crate) struct GeoTiffEncoder {
+    writer: TiffWriter<AtomicFile>,
+    handle: ImageHandle,
+    layout: TiffLayout,
+    format: PixelFormat,
+    block_count: usize,
     bigtiff: bool,
-    block_offsets: Vec<u64>,
-    block_counts: Vec<u64>,
-    write_pos: u64,
-    compressor: BlockCompressor,
-    pred_buf: Vec<u8>,
-    comp_buf: Vec<u8>,
     pad_buf: Vec<u8>,
+    f32_buf: Vec<f32>,
 }
 
 impl GeoTiffEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         path: &Path,
         width: usize,
@@ -332,32 +571,52 @@ impl GeoTiffEncoder {
                 )));
             }
         }
+        // Check block count overflow before u32 conversion and before creating the output file.
         let block_count = layout.block_count("GeoTIFF", width, height)?;
 
-        let compressor = BlockCompressor::new(compression)?;
-        let bigtiff = resolve_bigtiff(width, height, format, bigtiff_mode, bigtiff_threshold_bytes);
+        let upfront_bigtiff =
+            resolve_bigtiff(width, height, format, bigtiff_mode, bigtiff_threshold_bytes);
+        let variant = match bigtiff_mode {
+            BigTiffMode::Always => TiffVariant::BigTiff,
+            BigTiffMode::Never => TiffVariant::Classic,
+            BigTiffMode::Auto => {
+                if upfront_bigtiff {
+                    TiffVariant::BigTiff
+                } else {
+                    TiffVariant::Auto
+                }
+            }
+        };
 
-        let mut writer = AtomicFile::create(path)?;
-
-        // Write header with placeholder IFD offset (patched in `finish`).
-        let mut write_pos = 0u64;
-        write_tiff_header(&mut writer, &mut write_pos, 0, bigtiff)?;
-
-        Ok(Self {
-            writer,
+        let builder = build_image_builder(
             width,
             height,
             layout,
+            compression,
             format,
-            geotiff,
-            bigtiff,
-            block_offsets: vec![0u64; block_count],
-            block_counts: vec![0u64; block_count],
-            write_pos,
-            compressor,
-            pred_buf: Vec::new(),
-            comp_buf: Vec::new(),
+            None,
+            Some(&geotiff),
+        )?;
+        let atomic = AtomicFile::create(path)?;
+        let mut writer = TiffWriter::new(
+            atomic,
+            WriteOptions {
+                byte_order: ByteOrder::LittleEndian,
+                variant,
+            },
+        )
+        .map_err(map_tiff_err)?;
+        let handle = writer.add_image(builder).map_err(map_tiff_err)?;
+
+        Ok(Self {
+            writer,
+            handle,
+            layout,
+            format,
+            block_count,
+            bigtiff: upfront_bigtiff,
             pad_buf: Vec::new(),
+            f32_buf: Vec::new(),
         })
     }
 
@@ -375,18 +634,12 @@ impl GeoTiffEncoder {
         w: usize,
         h: usize,
     ) -> Result<()> {
-        if block_index >= self.block_offsets.len() {
+        if block_index >= self.block_count {
             return Err(ComposatError::Writer(format!(
                 "block index {block_index} out of range ({})",
-                self.block_offsets.len()
+                self.block_count
             )));
         }
-        if self.block_offsets[block_index] != 0 {
-            return Err(ComposatError::Writer(format!(
-                "duplicate GeoTIFF block index {block_index}"
-            )));
-        }
-        let spp = self.format.samples_per_pixel();
         let bpp = self.format.bytes_per_pixel();
         let expected_in = w
             .checked_mul(h)
@@ -403,326 +656,29 @@ impl GeoTiffEncoder {
             )));
         }
 
-        // Keep each block word-aligned before borrowing internal scratch buffers.
-        write_padding_to(&mut self.writer, &mut self.write_pos, 2)?;
-        let offset = self.write_pos;
-        if !self.bigtiff && offset > (u32::MAX as u64) {
-            return Err(ComposatError::Writer(format!(
-                "file offset {offset} exceeds Classic TIFF 4 GB limit; enable BigTIFF"
-            )));
-        }
-
-        let payload = match self.layout {
+        let src = match self.layout {
             TiffLayout::Tiled {
                 tile_width,
                 tile_height,
-            } => encode_tiled_block(
-                raw_bytes,
-                w,
-                h,
-                tile_width,
-                tile_height,
-                self.format,
-                &mut self.compressor,
-                &mut self.pad_buf,
-                &mut self.pred_buf,
-                &mut self.comp_buf,
-            )?,
-            TiffLayout::Stripped { .. } => {
-                if self.compressor.is_none() {
-                    raw_bytes
-                } else {
-                    if matches!(self.format, PixelFormat::Float32) {
-                        apply_floating_point_predictor_f32(raw_bytes, w, h, &mut self.pred_buf);
-                    } else {
-                        apply_horizontal_predictor_u8(raw_bytes, w, h, spp, &mut self.pred_buf);
-                    }
-                    self.compressor.compress(&self.pred_buf, &mut self.comp_buf)?;
-                    self.comp_buf.as_slice()
-                }
-            }
+            } => pad_tile_if_needed(raw_bytes, w, h, tile_width, tile_height, bpp, &mut self.pad_buf)?,
+            TiffLayout::Stripped { .. } => raw_bytes,
         };
 
-        self.writer.write_all(payload)?;
-        self.write_pos += payload.len() as u64;
-        self.block_offsets[block_index] = offset;
-        self.block_counts[block_index] = payload.len() as u64;
-        Ok(())
-    }
-
-    pub fn finish(mut self) -> Result<()> {
-        let missing = self.block_offsets.iter().filter(|&&off| off == 0).count();
-        if missing > 0 {
-            return Err(ComposatError::Writer(format!(
-                "incomplete GeoTIFF output: missing {missing}/{} block(s)",
-                self.block_offsets.len()
-            )));
-        }
-
-        let entries = build_ifd_entries(&IfdParams {
-            width: self.width,
-            height: self.height,
-            layout: self.layout,
-            compression: self.compressor.codec(),
-            format: self.format,
-            block_offsets: &self.block_offsets,
-            block_counts: &self.block_counts,
-            bigtiff: self.bigtiff,
-            new_subfile_type: None,
-            geotiff: Some(&self.geotiff),
-        })?;
-
-        let inline_limit = inline_value_limit(self.bigtiff);
-        let mut value_offsets = Vec::with_capacity(entries.len());
-
-        // Write out-of-line tag payloads first.
-        for entry in &entries {
-            if entry.data.len() <= inline_limit {
-                value_offsets.push(0u64);
-            } else {
-                write_padding_to(&mut self.writer, &mut self.write_pos, 2)?;
-                let off = self.write_pos;
-                if !self.bigtiff && off > (u32::MAX as u64) {
-                    return Err(ComposatError::Writer(format!(
-                        "tag {} value offset {off} exceeds Classic TIFF 4 GB limit",
-                        entry.tag
-                    )));
-                }
-                self.writer.write_all(&entry.data)?;
-                self.write_pos += entry.data.len() as u64;
-                value_offsets.push(off);
-            }
-        }
-
-        // Align and write IFD.
-        write_padding_to(
-            &mut self.writer,
-            &mut self.write_pos,
-            ifd_alignment(self.bigtiff),
-        )?;
-        let ifd_offset = self.write_pos;
-        if !self.bigtiff && ifd_offset > (u32::MAX as u64) {
-            return Err(ComposatError::Writer(format!(
-                "IFD offset {ifd_offset} exceeds Classic TIFF 4 GB limit; enable BigTIFF"
-            )));
-        }
-
-        write_ifd_table(
-            &mut self.writer,
-            &mut self.write_pos,
-            &entries,
-            &value_offsets,
-            0,
-            self.bigtiff,
-        )?;
-        if !self.bigtiff && self.write_pos > (u32::MAX as u64) {
-            return Err(ComposatError::Writer(format!(
-                "Classic TIFF file size {} exceeds 4 GB limit; enable BigTIFF",
-                self.write_pos
-            )));
-        }
-        patch_first_ifd_offset(&mut self.writer, ifd_offset, self.bigtiff)?;
-        self.writer.persist()?;
-
-        Ok(())
-    }
-}
-
-/// Pad a partial edge tile to `tile_width × tile_height`, apply predictor, and compress.
-/// Returns a slice borrowing either `raw_bytes`, `pad_buf`, or `comp_buf`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_tiled_block<'a>(
-    raw_bytes: &'a [u8],
-    w: usize,
-    h: usize,
-    tile_width: usize,
-    tile_height: usize,
-    format: PixelFormat,
-    compressor: &mut BlockCompressor,
-    pad_buf: &'a mut Vec<u8>,
-    pred_buf: &mut Vec<u8>,
-    comp_buf: &'a mut Vec<u8>,
-) -> Result<&'a [u8]> {
-    let spp = format.samples_per_pixel();
-    let bpp = format.bytes_per_pixel();
-    let src_slice = if w == tile_width && h == tile_height {
-        raw_bytes
-    } else {
-        if w > tile_width || h > tile_height {
-            return Err(ComposatError::Writer(format!(
-                "tile {w}x{h} exceeds configured {tile_width}x{tile_height}"
-            )));
-        }
-        let full_len = tile_width * tile_height * bpp;
-        pad_buf.clear();
-        pad_buf.resize(full_len, 0);
-        let src_stride = w * bpp;
-        let dst_stride = tile_width * bpp;
-        for row in 0..h {
-            let s0 = row * src_stride;
-            let d0 = row * dst_stride;
-            pad_buf[d0..d0 + src_stride].copy_from_slice(&raw_bytes[s0..s0 + src_stride]);
-        }
-        pad_buf.as_slice()
-    };
-
-    if compressor.is_none() {
-        Ok(src_slice)
-    } else {
-        if matches!(format, PixelFormat::Float32) {
-            apply_floating_point_predictor_f32(src_slice, tile_width, tile_height, pred_buf);
+        if matches!(self.format, PixelFormat::Float32) {
+            bytes_to_f32_buf(src, &mut self.f32_buf);
+            self.writer
+                .write_block(&self.handle, block_index, &self.f32_buf)
+                .map_err(map_tiff_err)
         } else {
-            apply_horizontal_predictor_u8(src_slice, tile_width, tile_height, spp, pred_buf);
-        }
-        compressor.compress(pred_buf, comp_buf)?;
-        Ok(comp_buf.as_slice())
-    }
-}
-
-/// Apply TIFF horizontal differencing (`Predictor = 2`) row-by-row per sample.
-pub(crate) fn apply_horizontal_predictor_u8(
-    src: &[u8],
-    width: usize,
-    height: usize,
-    spp: usize,
-    dst: &mut Vec<u8>,
-) {
-    let row_stride = width * spp;
-    dst.resize(row_stride * height, 0);
-    for row in 0..height {
-        let off = row * row_stride;
-        let s = &src[off..off + row_stride];
-        let d = &mut dst[off..off + row_stride];
-        d[..spp].copy_from_slice(&s[..spp]);
-        for i in spp..row_stride {
-            d[i] = s[i].wrapping_sub(s[i - spp]);
-        }
-    }
-}
-
-/// Apply TIFF Tech Note 3 floating-point predictor (`Predictor = 3`) for 1-channel LE `f32`:
-/// scatter bytes into 4 big-endian byte planes (MSB first) then apply horizontal byte differencing.
-pub(crate) fn apply_floating_point_predictor_f32(
-    src: &[u8],
-    width: usize,
-    height: usize,
-    dst: &mut Vec<u8>,
-) {
-    let row_stride = width * 4;
-    dst.resize(row_stride * height, 0);
-    for row in 0..height {
-        let off = row * row_stride;
-        let s = &src[off..off + row_stride];
-        let d = &mut dst[off..off + row_stride];
-        for x in 0..width {
-            let b0 = s[x * 4];
-            let b1 = s[x * 4 + 1];
-            let b2 = s[x * 4 + 2];
-            let b3 = s[x * 4 + 3];
-            d[x] = b3;
-            d[width + x] = b2;
-            d[2 * width + x] = b1;
-            d[3 * width + x] = b0;
-        }
-        for i in (1..row_stride).rev() {
-            d[i] = d[i].wrapping_sub(d[i - 1]);
-        }
-    }
-}
-
-/// Reusable per-encoder block compressor avoiding repeated codec context setup
-/// and output `Vec` reallocations across strips/tiles.
-pub(crate) enum BlockCompressor {
-    None,
-    Deflate(flate2::Compress),
-    Lzw(LzwEncoder),
-    Zstd(Box<mzstd::Compressor>),
-}
-
-impl BlockCompressor {
-    pub(crate) fn new(codec: Compression) -> Result<Self> {
-        match codec {
-            Compression::None => Ok(Self::None),
-            Compression::Deflate => Ok(Self::Deflate(flate2::Compress::new(
-                flate2::Compression::default(),
-                true,
-            ))),
-            Compression::Lzw => Ok(Self::Lzw(LzwEncoder::with_tiff_size_switch(BitOrder::Msb, 8))),
-            Compression::Zstd => {
-                let level = mzstd::Level::try_from(3)
-                    .map_err(|e| ComposatError::Writer(format!("invalid zstd level: {e}")))?;
-                let config = mzstd::EncoderConfig::default().with_level(level);
-                let enc = mzstd::Compressor::new(config)
-                    .map_err(|e| ComposatError::Writer(format!("zstd init failed: {e}")))?;
-                Ok(Self::Zstd(Box::new(enc)))
-            }
+            self.writer
+                .write_block(&self.handle, block_index, src)
+                .map_err(map_tiff_err)
         }
     }
 
-    #[inline]
-    pub(crate) fn codec(&self) -> Compression {
-        match self {
-            Self::None => Compression::None,
-            Self::Deflate(_) => Compression::Deflate,
-            Self::Lzw(_) => Compression::Lzw,
-            Self::Zstd(_) => Compression::Zstd,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    pub(crate) fn compress(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        out.clear();
-        match self {
-            Self::None => {
-                out.extend_from_slice(input);
-            }
-            Self::Deflate(comp) => {
-                comp.reset();
-                let min_cap = input.len().min(65_536).saturating_add(64);
-                if out.capacity() < min_cap {
-                    out.reserve(min_cap);
-                }
-                let mut consumed = 0usize;
-                loop {
-                    let before_in = comp.total_in();
-                    let before_out = out.len();
-                    let status = comp
-                        .compress_vec(&input[consumed..], out, flate2::FlushCompress::Finish)
-                        .map_err(|e| ComposatError::Writer(format!("deflate encode failed: {e}")))?;
-                    consumed += (comp.total_in() - before_in) as usize;
-                    match status {
-                        flate2::Status::StreamEnd => break,
-                        flate2::Status::Ok | flate2::Status::BufError => {
-                            let grow = if out.len() == before_out {
-                                out.capacity()
-                                    .saturating_sub(out.len())
-                                    .saturating_add(4096)
-                                    .max(out.len())
-                            } else {
-                                input.len().saturating_sub(consumed).max(4096)
-                            };
-                            out.reserve(grow);
-                        }
-                    }
-                }
-            }
-            Self::Lzw(enc) => {
-                enc.reset();
-                enc.into_vec(out)
-                    .encode_all(input)
-                    .status
-                    .map_err(|e| ComposatError::Writer(format!("LZW encode failed: {e}")))?;
-            }
-            Self::Zstd(enc) => {
-                enc.compress_into(input, out)
-                    .map_err(|e| ComposatError::Writer(format!("zstd encode failed: {e}")))?;
-            }
-        }
-        Ok(())
+    pub fn finish(self) -> Result<()> {
+        let atomic = self.writer.finish().map_err(map_tiff_err)?;
+        atomic.persist()
     }
 }
 
@@ -760,7 +716,10 @@ mod tests {
         )
         .err()
         .expect("expected tile count overflow error");
-        assert!(matches!(err, ComposatError::Writer(_)), "unexpected err: {err:?}");
+        assert!(
+            matches!(err, ComposatError::Writer(_)),
+            "unexpected err: {err:?}"
+        );
         assert!(err.to_string().contains("overflow"), "{err}");
         assert!(!path.exists());
     }
@@ -785,69 +744,10 @@ mod tests {
         )
         .unwrap();
         let err = enc.write_block(0, &[], usize::MAX, 2).unwrap_err();
-        assert!(matches!(err, ComposatError::Writer(_)), "unexpected err: {err:?}");
+        assert!(
+            matches!(err, ComposatError::Writer(_)),
+            "unexpected err: {err:?}"
+        );
         assert!(err.to_string().contains("overflow"), "{err}");
-    }
-
-    #[test]
-    fn block_compressor_roundtrips_and_reuses_output_buffer() {
-        use std::io::Read;
-
-        let repetitive = vec![42u8; 8192];
-        let mut seed = 0x1234_5678_9ABC_DEF0u64;
-        let incompressible: Vec<u8> = (0..8192)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                (seed & 0xFF) as u8
-            })
-            .collect();
-        let empty: &[u8] = &[];
-        let inputs: [&[u8]; 3] = [&incompressible, &repetitive, empty];
-
-        for codec in [
-            Compression::None,
-            Compression::Deflate,
-            Compression::Lzw,
-            Compression::Zstd,
-        ] {
-            let mut comp = BlockCompressor::new(codec).unwrap();
-            let mut out = Vec::with_capacity(16_384);
-            let init_ptr = out.as_ptr();
-            let init_cap = out.capacity();
-
-            for (idx, input) in inputs.iter().enumerate() {
-                comp.compress(input, &mut out).unwrap();
-                assert_eq!(
-                    out.as_ptr(),
-                    init_ptr,
-                    "codec={codec:?} call={idx} reallocated output buffer"
-                );
-                assert_eq!(out.capacity(), init_cap);
-
-                let decoded = match codec {
-                    Compression::None => out.clone(),
-                    Compression::Deflate => {
-                        let mut dec = flate2::read::ZlibDecoder::new(out.as_slice());
-                        let mut buf = Vec::new();
-                        dec.read_to_end(&mut buf).unwrap();
-                        buf
-                    }
-                    Compression::Lzw => weezl::decode::Decoder::with_tiff_size_switch(
-                        BitOrder::Msb,
-                        8,
-                    )
-                    .decode(&out)
-                    .unwrap(),
-                    Compression::Zstd => mzstd::Decompressor::default().decompress(&out).unwrap(),
-                };
-                assert_eq!(
-                    decoded.as_slice(),
-                    *input,
-                    "codec={codec:?} call={idx} round-trip mismatch"
-                );
-            }
-        }
     }
 }

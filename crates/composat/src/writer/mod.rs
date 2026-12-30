@@ -5,7 +5,6 @@ pub mod geokeys;
 pub mod geotiff_encoder;
 pub mod netcdf;
 pub mod png;
-pub(crate) mod tiff_ifd;
 pub mod webp;
 
 use std::fmt;

@@ -262,7 +262,7 @@ fn test_cog_writer_overviews_layout_formats_and_compressions() {
     let zstd_offs = read_ifd_offsets_vec(&zstd_ifds[0], 324, true);
     let zstd_cnts = read_ifd_offsets_vec(&zstd_ifds[0], 325, true);
     let comp_tile0 = &raw_zstd[zstd_offs[0] as usize..(zstd_offs[0] + zstd_cnts[0]) as usize];
-    let mut tile0 = mzstd::Decompressor::default().decompress(comp_tile0).unwrap();
+    let mut tile0 = zrip::decompress(comp_tile0).unwrap();
     undo_horizontal_predictor(&mut tile0, tw, th, 4);
     for r in 0..th {
         let s0 = r * w * 4;

@@ -187,7 +187,7 @@ fn test_geotiff_tiled_stripped_compressions_and_geokeys_roundtrip() {
         "expected +sweep=x in GeoAsciiParamsTag, got: {ascii}"
     );
 
-    // Verify Zstd compression tag (50000) and byte-for-byte decode via mzstd.
+    // Verify Zstd compression tag (50000) and byte-for-byte decode via zrip.
     let zstd_path = tmp.path().join("zstd_stripped.tif");
     let zstd_area = &areas[0].1;
     let zstd_expected = make_pattern_bytes(w, h, 4);
@@ -211,7 +211,7 @@ fn test_geotiff_tiled_stripped_compressions_and_geokeys_roundtrip() {
     f.seek(SeekFrom::Start(strip_off)).unwrap();
     let mut comp = vec![0u8; strip_len];
     f.read_exact(&mut comp).unwrap();
-    let mut restored = mzstd::Decompressor::default().decompress(&comp).unwrap();
+    let mut restored = zrip::decompress(&comp).unwrap();
     undo_horizontal_predictor(&mut restored, w, h, 4);
     assert_eq!(restored, zstd_expected);
 }
@@ -331,7 +331,7 @@ fn test_geotiff_single_band_gray8_and_float32_roundtrip() {
         assert_eq!(dec.get_tag_u32(Tag::BitsPerSample).unwrap(), 8);
         assert_eq!(dec.get_tag_u32(Tag::SampleFormat).unwrap(), 1);
         let expected_pred = if codec == Compression::None { 1 } else { 2 };
-        assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap(), expected_pred);
+        assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap_or(1), expected_pred);
         assert_eq!(dec.get_tag_ascii_string(t_nodata).unwrap(), "0");
         assert_eq!(decode_u8_tiff(&gray_path), gray_expected);
 
@@ -358,7 +358,7 @@ fn test_geotiff_single_band_gray8_and_float32_roundtrip() {
         assert_eq!(dec.get_tag_u32(Tag::BitsPerSample).unwrap(), 32);
         assert_eq!(dec.get_tag_u32(Tag::SampleFormat).unwrap(), 3);
         let expected_pred_f32 = if codec == Compression::None { 1 } else { 3 };
-        assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap(), expected_pred_f32);
+        assert_eq!(dec.get_tag_u32(Tag::Predictor).unwrap_or(1), expected_pred_f32);
         assert_eq!(dec.get_tag_ascii_string(t_nodata).unwrap(), "nan");
         match dec.read_image().unwrap() {
             DecodingResult::F32(actual) => {
@@ -391,7 +391,7 @@ fn test_geotiff_single_band_gray8_and_float32_roundtrip() {
     f.seek(SeekFrom::Start(strip_off)).unwrap();
     let mut comp = vec![0u8; strip_len];
     f.read_exact(&mut comp).unwrap();
-    let mut restored = mzstd::Decompressor::default().decompress(&comp).unwrap();
+    let mut restored = zrip::decompress(&comp).unwrap();
     let restored_f32 = undo_fp_predictor_f32(&mut restored, w, h);
     assert_f32_slice_eq_with_nan(&restored_f32, &f32_expected, "zstd_f32");
 }

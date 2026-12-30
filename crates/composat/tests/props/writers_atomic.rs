@@ -52,7 +52,7 @@ proptest! {
         width in 16usize..=48,
         height in 16usize..=48,
         tile_size in prop_oneof![Just(16usize), Just(32usize)],
-        comp in prop_oneof![Just(Compression::None), Just(Compression::Deflate), Just(Compression::Zstd)],
+        comp in prop_oneof![Just(Compression::None), Just(Compression::Deflate), Just(Compression::Lzw), Just(Compression::Zstd)],
         fmt in prop_oneof![Just(PixelFormat::Rgba8), Just(PixelFormat::Rgb8 { nodata: 0 }), Just(PixelFormat::Gray8 { nodata: 0 })],
         seed in any::<u64>(),
     ) {

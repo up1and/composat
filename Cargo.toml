@@ -25,7 +25,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 hdf5-reader = { version = "0.13", default-features = false }
 hdf5-writer = "0.13"
 image-webp = "0.2"
-mzstd = "0.2"
 netcdf-reader = { version = "0.13", default-features = false, features = ["netcdf4"] }
 png = "0.18"
 proj4rs = "0.1"
@@ -37,8 +36,10 @@ serde-saphyr = "1"
 tempfile = "3"
 thiserror = "2"
 tiff = "0.9"
+tiff-core = "0.12"
+tiff-writer = { version = "0.12", default-features = false, features = ["zstd"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-weezl = "0.1"
+zrip = { version = "0.8", default-features = false, features = ["std"] }
 composat = { version = "0.1.0", path = "crates/composat" }

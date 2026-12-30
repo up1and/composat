@@ -5,19 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use tiff_core::{ByteOrder, Tag};
+use tiff_writer::encoder;
+
 use crate::enhancer::PixelFormat;
 use crate::error::{ComposatError, Result};
 use crate::geo::AreaDefinition;
 use crate::writer::atomic::AtomicFile;
 use crate::writer::geokeys::{build_geotiff_metadata, GeoTiffMetadata};
 use crate::writer::geotiff_encoder::{
-    encode_tiled_block, BigTiffMode, BlockCompressor, Compression, TiffLayout,
-    BIGTIFF_AUTO_THRESHOLD_BYTES,
-};
-use crate::writer::tiff_ifd::{
-    align_up, build_ifd_entries, header_size, ifd_alignment, ifd_table_size, inline_value_limit,
-    resolve_bigtiff, write_ifd_table, write_padding_to, write_tiff_header, IfdEntry, IfdParams,
-    TAG_TILE_BYTE_COUNTS, TAG_TILE_OFFSETS,
+    build_image_builder, compress_tiled_block, map_tiff_err, resolve_bigtiff, BigTiffMode,
+    Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
 use crate::writer::{GeoTiffOptions, ImageWriter};
 
@@ -138,8 +136,8 @@ impl PyramidLevel {
 ///
 /// Spools compressed full-resolution and 2×2 overview tiles to a temporary file while
 /// accumulating only active partial overview tiles in memory, then writes the final
-/// COG in one sequential pass with IFDs before image data and coarsest-to-finest
-/// overview tile ordering.
+/// COG in one sequential pass via `tiff-writer` with IFDs before image data and
+/// coarsest-to-finest overview tile ordering.
 pub struct CogWriter {
     path: PathBuf,
     options: CogOptions,
@@ -150,11 +148,9 @@ pub struct CogWriter {
     spool_pos: u64,
     bigtiff: bool,
     bigtiff_flag: Arc<AtomicBool>,
-    compressor: BlockCompressor,
     downsample_buf: Vec<u8>,
     pad_buf: Vec<u8>,
-    pred_buf: Vec<u8>,
-    comp_buf: Vec<u8>,
+    f32_buf: Vec<f32>,
 }
 
 impl CogWriter {
@@ -194,7 +190,6 @@ impl CogWriter {
             levels.push(PyramidLevel::new(ow, oh, tw, th));
         }
 
-        let compressor = BlockCompressor::new(options.compression)?;
         let spool_file = if let Some(dir) = spool_dir {
             std::fs::create_dir_all(dir)?;
             tempfile::tempfile_in(dir)?
@@ -220,11 +215,9 @@ impl CogWriter {
             spool_pos: 0,
             bigtiff,
             bigtiff_flag: Arc::new(AtomicBool::new(bigtiff)),
-            compressor,
             downsample_buf: Vec::new(),
             pad_buf: Vec::new(),
-            pred_buf: Vec::new(),
-            comp_buf: Vec::new(),
+            f32_buf: Vec::new(),
         })
     }
 
@@ -272,98 +265,175 @@ impl CogWriter {
             Vec::new()
         };
 
+        let layout = TiffLayout::Tiled {
+            tile_width: self.options.tile_width,
+            tile_height: self.options.tile_height,
+        };
+        let builders: Vec<_> = self
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, lvl)| {
+                build_image_builder(
+                    lvl.width,
+                    lvl.height,
+                    layout,
+                    self.options.compression,
+                    self.options.format,
+                    if i == 0 { None } else { Some(1) },
+                    if i == 0 { Some(&self.metadata) } else { None },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let total_tile_bytes: u64 = self
+            .levels
+            .iter()
+            .flat_map(|lvl| lvl.spooled.iter())
+            .map(|e| e.expect("verified complete above").len)
+            .try_fold(0u64, |acc, len| {
+                acc.checked_add(len).ok_or_else(|| {
+                    ComposatError::Writer("COG total tile byte size overflow".to_string())
+                })
+            })?;
+
+        let bo = ByteOrder::LittleEndian;
         let mut bigtiff = self.bigtiff;
-        let plan = loop {
-            match plan_cog_layout(
-                &self.levels,
-                &self.options,
-                &self.metadata,
-                ghost_header.len() as u64,
-                bigtiff,
-            ) {
-                Ok(p) => break p,
-                Err(LayoutError::ExceedsClassicLimit) => {
-                    if self.options.bigtiff == BigTiffMode::Never {
-                        return Err(ComposatError::Writer(
-                            "COG file exceeds Classic TIFF 4 GB limit; enable BigTIFF".to_string(),
-                        ));
-                    }
-                    bigtiff = true;
-                }
-                Err(LayoutError::Other(e)) => return Err(e),
+        let level_tags: Vec<Vec<Tag>> = loop {
+            let tags_vec: Vec<Vec<Tag>> = builders
+                .iter()
+                .map(|b| b.checked_build_tags(bigtiff).map_err(map_tiff_err))
+                .collect::<Result<Vec<_>>>()?;
+            if bigtiff {
+                break tags_vec;
             }
+            let mut est = encoder::header_len(false) + ghost_header.len() as u64;
+            for (i, tags) in tags_vec.iter().enumerate() {
+                if i > 0 && est % 2 != 0 {
+                    est += 1;
+                }
+                est = est
+                    .checked_add(encoder::estimate_ifd_size(bo, false, tags).map_err(map_tiff_err)?)
+                    .unwrap_or(u64::MAX);
+            }
+            est = est.checked_add(total_tile_bytes).unwrap_or(u64::MAX);
+            if est <= u32::MAX as u64 {
+                break tags_vec;
+            }
+            if self.options.bigtiff == BigTiffMode::Never {
+                return Err(ComposatError::Writer(
+                    "COG file exceeds Classic TIFF 4 GB limit; enable BigTIFF".to_string(),
+                ));
+            }
+            bigtiff = true;
         };
 
         self.bigtiff_flag.store(bigtiff, Ordering::Relaxed);
 
         let mut out = AtomicFile::create(&self.path)?;
-        let mut write_pos = 0u64;
 
-        // 1. TIFF / BigTIFF header
-        write_tiff_header(&mut out, &mut write_pos, plan.ifd_offsets[0], bigtiff)?;
+        // 1. TIFF / BigTIFF header (first IFD offset patched below).
+        encoder::write_header(&mut out, bo, bigtiff).map_err(map_tiff_err)?;
 
-        // 2. Optional GDAL ghost header
+        // 2. Optional GDAL ghost header.
         if !ghost_header.is_empty() {
             out.write_all(&ghost_header)?;
-            write_pos += ghost_header.len() as u64;
         }
 
-        let inline_limit = inline_value_limit(bigtiff);
-        let ifd_align = ifd_alignment(bigtiff);
-
-        // 3. Section 1: IFD tables + non-tile out-of-line tag payloads
-        for (i, ifd) in plan.ifds.iter().enumerate() {
-            write_padding_to(&mut out, &mut write_pos, ifd_align)?;
-            debug_assert_eq!(write_pos, plan.ifd_offsets[i]);
-            let next_ifd = plan.ifd_offsets.get(i + 1).copied().unwrap_or(0);
-            write_ifd_table(
+        // 3. All IFDs immediately after header (+ ghost header) with no padding before IFD 0.
+        let mut ifd_results = Vec::with_capacity(self.levels.len());
+        for (i, (builder, tags)) in builders.iter().zip(level_tags.iter()).enumerate() {
+            if i > 0 {
+                let pos = out.stream_position()?;
+                if pos % 2 != 0 {
+                    out.write_all(&[0u8])?;
+                }
+            }
+            let (offsets_tag_code, byte_counts_tag_code) = builder.offset_tag_codes();
+            let res = encoder::write_ifd(
                 &mut out,
-                &mut write_pos,
-                &ifd.entries,
-                &ifd.value_offsets,
-                next_ifd,
+                bo,
                 bigtiff,
-            )?;
-            for (entry, &val_off) in ifd.entries.iter().zip(ifd.value_offsets.iter()) {
-                if !is_tile_array_tag(entry.tag) && entry.data.len() > inline_limit {
-                    write_padding_to(&mut out, &mut write_pos, 2)?;
-                    debug_assert_eq!(write_pos, val_off);
-                    out.write_all(&entry.data)?;
-                    write_pos += entry.data.len() as u64;
-                }
-            }
+                tags,
+                offsets_tag_code,
+                byte_counts_tag_code,
+                self.levels[i].spooled.len(),
+            )
+            .map_err(map_tiff_err)?;
+            ifd_results.push(res);
         }
 
-        // 4. Section 2: TileOffsets / TileByteCounts out-of-line arrays
-        for ifd in &plan.ifds {
-            for (entry, &val_off) in ifd.entries.iter().zip(ifd.value_offsets.iter()) {
-                if is_tile_array_tag(entry.tag) && entry.data.len() > inline_limit {
-                    write_padding_to(&mut out, &mut write_pos, ifd_align)?;
-                    debug_assert_eq!(write_pos, val_off);
-                    out.write_all(&entry.data)?;
-                    write_pos += entry.data.len() as u64;
-                }
-            }
-        }
-
-        // 5. Section 3: Tile payloads ordered coarsest overview -> finest overview -> main image
+        // 4. Tile payloads ordered coarsest overview -> finest overview -> main image.
+        let mut tile_offsets: Vec<Vec<u64>> = vec![Vec::new(); self.levels.len()];
+        let mut tile_counts: Vec<Vec<u64>> = vec![Vec::new(); self.levels.len()];
         let mut copy_buf = Vec::new();
         for i in (0..self.levels.len()).rev() {
             let lvl = &self.levels[i];
-            for (t, entry_opt) in lvl.spooled.iter().enumerate() {
+            let mut offsets = Vec::with_capacity(lvl.spooled.len());
+            let mut counts = Vec::with_capacity(lvl.spooled.len());
+            for entry_opt in &lvl.spooled {
                 let entry = entry_opt.expect("verified complete above");
-                write_padding_to(&mut out, &mut write_pos, 2)?;
-                debug_assert_eq!(write_pos, plan.tile_offsets[i][t]);
+                let off = out.stream_position()?;
                 let len = entry.len as usize;
                 copy_buf.resize(len, 0);
                 spool_file.seek(SeekFrom::Start(entry.offset))?;
                 spool_file.read_exact(&mut copy_buf[..len])?;
                 out.write_all(&copy_buf[..len])?;
-                write_pos += entry.len;
+                offsets.push(off);
+                counts.push(entry.len);
             }
+            tile_offsets[i] = offsets;
+            tile_counts[i] = counts;
         }
 
-        debug_assert_eq!(write_pos, plan.total_size);
+        // 5. Patch header first-IFD pointer, IFD chain, and tile offset/byte-count arrays.
+        encoder::patch_first_ifd(&mut out, 0, bo, bigtiff, ifd_results[0].ifd_offset)
+            .map_err(map_tiff_err)?;
+        for i in 0..ifd_results.len() {
+            if i + 1 < ifd_results.len() {
+                encoder::patch_next_ifd(
+                    &mut out,
+                    bo,
+                    bigtiff,
+                    ifd_results[i].next_ifd_pointer_offset,
+                    ifd_results[i + 1].ifd_offset,
+                )
+                .map_err(map_tiff_err)?;
+            }
+            let (offsets_tag_code, byte_counts_tag_code) = builders[i].offset_tag_codes();
+            let off_pos = ifd_results[i]
+                .offsets_tag_data_offset
+                .or_else(|| {
+                    encoder::find_tag_value_offset(
+                        ifd_results[i].ifd_offset,
+                        bigtiff,
+                        &level_tags[i],
+                        offsets_tag_code,
+                    )
+                })
+                .ok_or_else(|| {
+                    ComposatError::Writer(format!("missing TileOffsets tag in COG IFD {i}"))
+                })?;
+            encoder::patch_block_offsets(&mut out, bo, bigtiff, off_pos, &tile_offsets[i])
+                .map_err(map_tiff_err)?;
+
+            let cnt_pos = ifd_results[i]
+                .byte_counts_tag_data_offset
+                .or_else(|| {
+                    encoder::find_tag_value_offset(
+                        ifd_results[i].ifd_offset,
+                        bigtiff,
+                        &level_tags[i],
+                        byte_counts_tag_code,
+                    )
+                })
+                .ok_or_else(|| {
+                    ComposatError::Writer(format!("missing TileByteCounts tag in COG IFD {i}"))
+                })?;
+            encoder::patch_block_byte_counts(&mut out, bo, bigtiff, cnt_pos, &tile_counts[i])
+                .map_err(map_tiff_err)?;
+        }
+
         out.persist()?;
         Ok(())
     }
@@ -379,37 +449,32 @@ impl CogWriter {
     ) -> Result<()> {
         let tw = self.options.tile_width;
         let th = self.options.tile_height;
-        let payload = encode_tiled_block(
+        let tile_slot = ty * self.levels[level_idx].tiles_x + tx;
+        let payload = compress_tiled_block(
             data,
             w,
             h,
             tw,
             th,
+            self.options.compression,
             self.options.format,
-            &mut self.compressor,
+            tile_slot,
             &mut self.pad_buf,
-            &mut self.pred_buf,
-            &mut self.comp_buf,
+            &mut self.f32_buf,
         )?;
         let offset = self.spool_pos;
         let len = payload.len() as u64;
-        self.spool.write_all(payload)?;
+        self.spool.write_all(&payload)?;
         self.spool_pos += len;
 
-        let tile_slot = ty * self.levels[level_idx].tiles_x + tx;
         self.levels[level_idx].spooled[tile_slot] = Some(SpoolEntry { offset, len });
 
         if level_idx + 1 >= self.levels.len() {
             return Ok(());
         }
 
-        let (dw, dh) = downsample_tile_2x2(
-            data,
-            w,
-            h,
-            self.options.format,
-            &mut self.downsample_buf,
-        );
+        let (dw, dh) =
+            downsample_tile_2x2(data, w, h, self.options.format, &mut self.downsample_buf);
         let ptx = tx / 2;
         let pty = ty / 2;
         let qx = (tx % 2) * (tw / 2);
@@ -493,143 +558,14 @@ impl ImageWriter for CogWriter {
 }
 
 fn build_gdal_ghost_header() -> Vec<u8> {
-    let prefix = format!("GDAL_STRUCTURAL_METADATA_SIZE={:06} bytes\n", GDAL_GHOST_BODY.len());
+    let prefix = format!(
+        "GDAL_STRUCTURAL_METADATA_SIZE={:06} bytes\n",
+        GDAL_GHOST_BODY.len()
+    );
     let mut out = Vec::with_capacity(prefix.len() + GDAL_GHOST_BODY.len());
     out.extend_from_slice(prefix.as_bytes());
     out.extend_from_slice(GDAL_GHOST_BODY);
     out
-}
-
-#[inline]
-fn is_tile_array_tag(tag: u16) -> bool {
-    tag == TAG_TILE_OFFSETS || tag == TAG_TILE_BYTE_COUNTS
-}
-
-struct PlannedIfd {
-    entries: Vec<IfdEntry>,
-    value_offsets: Vec<u64>,
-}
-
-struct CogLayoutPlan {
-    ifd_offsets: Vec<u64>,
-    ifds: Vec<PlannedIfd>,
-    tile_offsets: Vec<Vec<u64>>,
-    total_size: u64,
-}
-
-enum LayoutError {
-    ExceedsClassicLimit,
-    Other(ComposatError),
-}
-
-fn plan_cog_layout(
-    levels: &[PyramidLevel],
-    options: &CogOptions,
-    metadata: &GeoTiffMetadata,
-    ghost_len: u64,
-    bigtiff: bool,
-) -> std::result::Result<CogLayoutPlan, LayoutError> {
-    let header_len = header_size(bigtiff);
-    let inline_limit = inline_value_limit(bigtiff);
-    let ifd_align = ifd_alignment(bigtiff);
-    let layout = TiffLayout::Tiled {
-        tile_width: options.tile_width,
-        tile_height: options.tile_height,
-    };
-
-    let mut ifds = Vec::with_capacity(levels.len());
-    for (i, lvl) in levels.iter().enumerate() {
-        let tile_counts: Vec<u64> = lvl
-            .spooled
-            .iter()
-            .map(|e| e.expect("verified complete").len)
-            .collect();
-        let placeholder_offsets = vec![0u64; tile_counts.len()];
-        let entries = build_ifd_entries(&IfdParams {
-            width: lvl.width,
-            height: lvl.height,
-            layout,
-            compression: options.compression,
-            format: options.format,
-            block_offsets: &placeholder_offsets,
-            block_counts: &tile_counts,
-            bigtiff,
-            new_subfile_type: if i == 0 { None } else { Some(1) },
-            geotiff: if i == 0 { Some(metadata) } else { None },
-        })
-        .map_err(LayoutError::Other)?;
-        let value_offsets = vec![0u64; entries.len()];
-        ifds.push(PlannedIfd {
-            entries,
-            value_offsets,
-        });
-    }
-
-    let mut pos = header_len + ghost_len;
-    let mut ifd_offsets = Vec::with_capacity(levels.len());
-
-    // Section 1: IFD tables + non-tile out-of-line tag values
-    for ifd in &mut ifds {
-        pos = align_up(pos, ifd_align);
-        ifd_offsets.push(pos);
-        pos += ifd_table_size(ifd.entries.len(), bigtiff);
-        for (j, entry) in ifd.entries.iter().enumerate() {
-            if !is_tile_array_tag(entry.tag) && entry.data.len() > inline_limit {
-                pos = align_up(pos, 2);
-                ifd.value_offsets[j] = pos;
-                pos += entry.data.len() as u64;
-            }
-        }
-    }
-
-    // Section 2: TileOffsets / TileByteCounts out-of-line arrays
-    for ifd in &mut ifds {
-        for (j, entry) in ifd.entries.iter().enumerate() {
-            if is_tile_array_tag(entry.tag) && entry.data.len() > inline_limit {
-                pos = align_up(pos, ifd_align);
-                ifd.value_offsets[j] = pos;
-                pos += entry.data.len() as u64;
-            }
-        }
-    }
-
-    // Section 3: Tile payloads ordered coarsest overview -> finest overview -> main image
-    let mut tile_offsets = vec![Vec::new(); levels.len()];
-    for i in (0..levels.len()).rev() {
-        let lvl = &levels[i];
-        let mut offsets = Vec::with_capacity(lvl.spooled.len());
-        for entry_opt in &lvl.spooled {
-            let entry = entry_opt.expect("verified complete");
-            pos = align_up(pos, 2);
-            offsets.push(pos);
-            pos += entry.len;
-        }
-        tile_offsets[i] = offsets;
-    }
-
-    if !bigtiff && pos > u32::MAX as u64 {
-        return Err(LayoutError::ExceedsClassicLimit);
-    }
-
-    // Patch TileOffsets entry payloads with exact computed offsets.
-    for (i, ifd) in ifds.iter_mut().enumerate() {
-        let real_entry = IfdEntry::offsets_or_counts(TAG_TILE_OFFSETS, &tile_offsets[i], bigtiff)
-            .map_err(LayoutError::Other)?;
-        let slot = ifd
-            .entries
-            .iter_mut()
-            .find(|e| e.tag == TAG_TILE_OFFSETS)
-            .expect("TileOffsets tag always present");
-        debug_assert_eq!(slot.data.len(), real_entry.data.len());
-        *slot = real_entry;
-    }
-
-    Ok(CogLayoutPlan {
-        ifd_offsets,
-        ifds,
-        tile_offsets,
-        total_size: pos,
-    })
 }
 
 /// Exact 2×2 box-filter downsampler handling odd edge pixels (2×1, 1×2, 1×1).

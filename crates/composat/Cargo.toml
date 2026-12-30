@@ -19,7 +19,6 @@ flate2.workspace = true
 hdf5-reader.workspace = true
 hdf5-writer.workspace = true
 image-webp.workspace = true
-mzstd.workspace = true
 png.workspace = true
 proj4rs.workspace = true
 quick_cache.workspace = true
@@ -29,14 +28,16 @@ serde-saphyr.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tiff.workspace = true
+tiff-core.workspace = true
+tiff-writer.workspace = true
 toml.workspace = true
 tracing.workspace = true
-weezl.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 netcdf-reader.workspace = true
 proptest.workspace = true
+zrip.workspace = true
 
 [[bench]]
 name = "kernels"
