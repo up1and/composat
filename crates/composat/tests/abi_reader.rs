@@ -159,7 +159,8 @@ fn test_synthetic_abi_calibration_chunk_cache_and_recipes() {
     let stats1 = store.stats();
     assert_eq!(stats1.lru_misses, 4);
     assert_eq!(stats1.lru_hits, 0);
-    assert_eq!(stats1.segments_decompressed, 4);
+    assert_eq!(stats1.chunks_decompressed, 4);
+    assert_eq!(stats1.segments_decompressed, 0);
     for ry in 0..8usize {
         for rx in 0..10usize {
             assert_eq!(raw[ry * 10 + rx], c02_dn[(ry + 2) * w + (rx + 3)] as u16);
@@ -170,7 +171,8 @@ fn test_synthetic_abi_calibration_chunk_cache_and_recipes() {
     let stats2 = store.stats();
     assert_eq!(stats2.lru_misses, 4);
     assert_eq!(stats2.lru_hits, 4);
-    assert_eq!(stats2.segments_decompressed, 4);
+    assert_eq!(stats2.chunks_decompressed, 4);
+    assert_eq!(stats2.segments_decompressed, 0);
 
     // Check VNIR reflectance % & _FillValue -> NaN.
     let c02_src = store.open_band(&c02).unwrap();
@@ -446,4 +448,64 @@ fn test_abi_discovery_requires_valid_bc1_bc2_for_planck_classification() {
     assert!(src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Radiance).is_ok());
     let err = src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical).err().unwrap().to_string();
     assert!(err.contains("Planck"), "expected error mentioning Planck, got: {err}");
+}
+
+#[test]
+fn test_abi_persistent_mmap_cache_reuses_across_scenes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let (w, h) = (16usize, 12usize);
+    let rad_data: Vec<i16> = (0..(w * h)).map(|i| (100 + (i * 7) % 500) as i16).collect();
+    let spec = AbiBaseSpec {
+        band_id: 13,
+        wavelength_um: 10.33,
+        width: w,
+        height: h,
+        chunk_hw: Some((6, 8)),
+        rad_data: &rad_data,
+        scale_factor: 0.05,
+        add_offset: -1.0,
+        fill_value: -1,
+        valid_range: [0, 4095],
+        units: "mW m-2 sr-1 (cm-1)-1",
+        step_rad: 5.6e-5,
+    };
+    let path = write_abi_file(dir.path(), "OR_ABI-L1b-RadF-M6C13_G19_mmap.nc", &spec, |fb| {
+        fb.dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
+            .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
+            .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[0.0755_f64]).unwrap())
+            .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.99975_f64]).unwrap())
+    });
+
+    let c13 = BandKey::new("C13");
+    let ds = Arc::new(AbiDataset::from_files(&[path]).unwrap());
+    let cold_store = BandStore::with_cache_dir(
+        Arc::clone(&ds) as Arc<dyn SatelliteDataset>,
+        BandStoreMode::auto(),
+        Some(cache_dir.clone()),
+    );
+    let mut cold_full = vec![0u16; w * h];
+    cold_store.read_rect(&c13, 0, 0, w, h, &mut cold_full).unwrap();
+    let cold_stats = cold_store.stats();
+    assert_eq!((cold_stats.persistent_cache_writes, cold_stats.persistent_cache_hits), (1, 0));
+
+    let warm_store = BandStore::with_cache_dir(
+        ds as Arc<dyn SatelliteDataset>,
+        BandStoreMode::auto(),
+        Some(cache_dir),
+    );
+    let mut warm_full = vec![0u16; w * h];
+    warm_store.read_rect(&c13, 0, 0, w, h, &mut warm_full).unwrap();
+    assert_eq!(warm_full, cold_full);
+
+    let mut sub = vec![0u16; 7 * 5];
+    warm_store.read_rect(&c13, 3, 4, 7, 5, &mut sub).unwrap();
+    for ry in 0..5 {
+        for rx in 0..7 {
+            assert_eq!(sub[ry * 7 + rx], cold_full[(4 + ry) * w + (3 + rx)]);
+        }
+    }
+    let warm_stats = warm_store.stats();
+    assert_eq!(warm_stats.segments_decompressed, 0);
+    assert_eq!(warm_stats.persistent_cache_hits, 1);
 }

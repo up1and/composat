@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 use hdf5_reader::error::Error as H5Error;
 use hdf5_reader::{
@@ -15,7 +15,10 @@ use crate::band::{
 use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, GeosProjection, SweepAxis};
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
-use crate::store::{AtomicStoreStats, BandStoreContext, BlockCacheKey, SharedBlockCache};
+use crate::store::{
+    evict_cache_dir_over_limit, AtomicStoreStats, BandStoreContext, BlockCacheKey,
+    PersistentCacheKey, PersistentU16Mmap, PersistentU16Writer, SharedBlockCache,
+};
 
 /// Sentinel magnitude above which NetCDF-4 floating-point values are treated as fill values.
 const NC_FLOAT_FILL_THRESHOLD: f64 = 1e30;
@@ -374,6 +377,35 @@ fn read_h5_u16_with(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stream_h5_u16_to_writer(
+    dataset: &H5Dataset,
+    path: &Path,
+    var_name: &str,
+    y: usize,
+    x: usize,
+    h: usize,
+    w: usize,
+    wr: &mut PersistentU16Writer,
+    scratch: &mut Vec<u16>,
+) -> Result<()> {
+    let (expected, selection) = build_2d_slice_info(path, var_name, y, x, h, w)?;
+    let arr = dataset.read_slice::<RawU16>(&selection).map_err(|e| h5_err(path, e))?;
+    if arr.len() != expected {
+        return Err(h5_err(path, format!("{var_name} read_slice({y},{x},{h},{w}) returned {} elements, expected {expected}", arr.len())));
+    }
+    if let Some(slice) = arr.as_slice() {
+        // SAFETY: `RawU16` is `#[repr(transparent)]` over `u16`.
+        let u16_slice = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u16>(), slice.len()) };
+        wr.write_u16_slice(u16_slice)
+    } else {
+        scratch.clear();
+        scratch.reserve(expected);
+        scratch.extend(arr.iter().map(|s| s.0));
+        wr.write_u16_slice(&scratch[..expected])
+    }
+}
+
 fn chunk_fits_cache(cache: &SharedBlockCache, dataset_height: usize, dataset_width: usize, chunk_shape: Option<(usize, usize)>) -> Option<(usize, usize)> {
     if !cache.is_enabled() { return None; }
     let (ch, cw) = chunk_shape?;
@@ -406,6 +438,17 @@ enum Hdf5DatasetHandle {
     Pooled { pool: Arc<Hdf5FilePool>, dataset_path: String },
 }
 
+struct PartMmapSlot {
+    state: RwLock<Option<Arc<PersistentU16Mmap>>>,
+    load_lock: Mutex<()>,
+}
+
+impl PartMmapSlot {
+    fn new() -> Self {
+        Self { state: RwLock::new(None), load_lock: Mutex::new(()) }
+    }
+}
+
 /// Shared chunk-cached HDF5 `BandSource` used by both GOES-R ABI (single-part) and MTG FCI (multi-part).
 pub(crate) struct Hdf5ChunkedBandSource<C> {
     meta: BandMeta,
@@ -417,6 +460,9 @@ pub(crate) struct Hdf5ChunkedBandSource<C> {
     fill_value_u16: u16,
     band_slot: u32,
     cache: Arc<SharedBlockCache>,
+    cache_dir: Option<PathBuf>,
+    max_cache_bytes: Option<u64>,
+    part_mmaps: Vec<PartMmapSlot>,
     stats: Arc<AtomicStoreStats>,
 }
 
@@ -432,6 +478,9 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
     ) -> Self {
         let (width, height) = (meta.area.width(), meta.area.height());
         let part = Hdf5Part { path, row_start_0: 0, row_end_0: height, height, width, chunk_shape };
+        let cache_dir = ctx.backing().cache_dir.clone();
+        let max_cache_bytes = ctx.backing().max_cache_bytes;
+        let part_mmaps = if cache_dir.is_some() { vec![PartMmapSlot::new()] } else { Vec::new() };
         Self {
             meta,
             calib,
@@ -442,6 +491,9 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
             fill_value_u16: 0,
             band_slot: ctx.band_slot(),
             cache: Arc::clone(ctx.cache()),
+            cache_dir,
+            max_cache_bytes,
+            part_mmaps,
             stats: Arc::clone(ctx.stats()),
         }
     }
@@ -458,6 +510,13 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
         fill_value_u16: u16,
         ctx: &BandStoreContext,
     ) -> Self {
+        let cache_dir = ctx.backing().cache_dir.clone();
+        let max_cache_bytes = ctx.backing().max_cache_bytes;
+        let part_mmaps = if cache_dir.is_some() {
+            (0..parts.len()).map(|_| PartMmapSlot::new()).collect()
+        } else {
+            Vec::new()
+        };
         Self {
             meta,
             calib,
@@ -468,8 +527,72 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
             fill_value_u16,
             band_slot: ctx.band_slot(),
             cache: Arc::clone(ctx.cache()),
+            cache_dir,
+            max_cache_bytes,
+            part_mmaps,
             stats: Arc::clone(ctx.stats()),
         }
+    }
+
+    fn cache_tag(&self) -> &str {
+        match &self.handle {
+            Hdf5DatasetHandle::Direct { name, .. } => name,
+            Hdf5DatasetHandle::Pooled { dataset_path, .. } => dataset_path.as_str(),
+        }
+    }
+
+    fn ensure_part_mmap(&self, part_idx: usize, part: &Hdf5Part, cache_dir: &Path) -> Result<Arc<PersistentU16Mmap>> {
+        let slot = &self.part_mmaps[part_idx];
+        {
+            let guard = slot.state.read().map_err(|_| ComposatError::Store("hdf5 mmap slot rwlock poisoned".to_string()))?;
+            if let Some(mmap) = guard.as_ref() {
+                return Ok(Arc::clone(mmap));
+            }
+        }
+        let _load_guard = slot.load_lock.lock().map_err(|_| ComposatError::Store("hdf5 mmap load mutex poisoned".to_string()))?;
+        {
+            let guard = slot.state.read().map_err(|_| ComposatError::Store("hdf5 mmap slot rwlock poisoned".to_string()))?;
+            if let Some(mmap) = guard.as_ref() {
+                return Ok(Arc::clone(mmap));
+            }
+        }
+        let key = PersistentCacheKey::from_source(&part.path, &self.meta.key, self.cache_tag())?;
+        if let Some(mmap) = PersistentU16Mmap::open_valid(cache_dir, &key, part.width, part.height) {
+            self.stats.record_persistent_cache_hit();
+            let mmap = Arc::new(mmap);
+            let mut guard = slot.state.write().map_err(|_| ComposatError::Store("hdf5 mmap slot rwlock poisoned".to_string()))?;
+            *guard = Some(Arc::clone(&mmap));
+            return Ok(mmap);
+        }
+        let max_rows_by_mem = ((16 * 1024 * 1024) / (part.width.max(1) * 2)).max(1);
+        let strip_rows = part.chunk_shape.map(|(ch, _)| ch.clamp(1, 256)).unwrap_or(256).min(max_rows_by_mem);
+        let mmap = PersistentU16Mmap::create_streaming(cache_dir, &key, part.width, part.height, |wr| {
+            let mut scratch: Vec<u16> = Vec::new();
+            let mut ry = 0usize;
+            while ry < part.height {
+                let rh = (part.height - ry).min(strip_rows);
+                match &self.handle {
+                    Hdf5DatasetHandle::Direct { dataset, name } => {
+                        stream_h5_u16_to_writer(dataset, &part.path, name, ry, 0, rh, part.width, wr, &mut scratch)?;
+                    }
+                    Hdf5DatasetHandle::Pooled { pool, dataset_path } => {
+                        let ds = pool.get_or_open_dataset(&part.path, dataset_path)?;
+                        stream_h5_u16_to_writer(&ds, &part.path, dataset_path, ry, 0, rh, part.width, wr, &mut scratch)?;
+                    }
+                }
+                ry += rh;
+            }
+            Ok(())
+        })?;
+        if let Some(max_bytes) = self.max_cache_bytes {
+            evict_cache_dir_over_limit(cache_dir, max_bytes, Some(&cache_dir.join(&key.filename)));
+        }
+        self.stats.record_segment_decompressed();
+        self.stats.record_persistent_cache_write();
+        let mmap = Arc::new(mmap);
+        let mut guard = slot.state.write().map_err(|_| ComposatError::Store("hdf5 mmap slot rwlock poisoned".to_string()))?;
+        *guard = Some(Arc::clone(&mmap));
+        Ok(mmap)
     }
 
     fn read_part_u16(&self, path: &Path, ry: usize, rx: usize, rh: usize, rw: usize, dst: Option<&mut [u16]>) -> Result<Option<Arc<[u16]>>> {
@@ -514,7 +637,7 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
                     if decoded.len() != chunk_len {
                         return Err(ComposatError::Store(format!("HDF5 chunk length {} does not match {cur_h}x{cur_w} ({chunk_len})", decoded.len())));
                     }
-                    self.stats.record_segment_decompressed();
+                    self.stats.record_chunk_decompressed();
                     Ok(decoded)
                 })?;
                 if hit { self.stats.record_lru_hit(); } else { self.stats.record_lru_miss(); }
@@ -552,7 +675,14 @@ impl<C: Hdf5Calibrator> BandSource for Hdf5ChunkedBandSource<C> {
             let (ov_yf0, ov_yf1) = (yf_start.max(part.row_start_0), yf_end.min(part.row_end_0));
             if ov_yf0 >= ov_yf1 { continue; }
             let (local_y0, local_y1) = (ov_yf0 - part.row_start_0, ov_yf1 - part.row_start_0);
-            if let Some(chunk_shape) = chunk_fits_cache(&self.cache, part.height, part.width, part.chunk_shape) {
+            if let Some(cache_dir) = self.cache_dir.as_deref() {
+                let mmap = self.ensure_part_mmap(first_idx + offset, part, cache_dir)?;
+                for local_row in local_y0..local_y1 {
+                    let yf = part.row_start_0 + local_row;
+                    let dst_row = if flip_y { (height - 1 - yf) - y } else { yf - y };
+                    mmap.read_row_slice(local_row, part.width, x, &mut dst[dst_row * w..(dst_row + 1) * w]);
+                }
+            } else if let Some(chunk_shape) = chunk_fits_cache(&self.cache, part.height, part.width, part.chunk_shape) {
                 self.read_part_cached(first_idx + offset, part, chunk_shape, local_y0, local_y1, x, w, dst, |local_row| {
                     let yf = part.row_start_0 + local_row;
                     if flip_y { (height - 1 - yf) - y } else { yf - y }
@@ -671,5 +801,78 @@ mod tests {
         let _ = pool.get_or_open(&p2).unwrap();
         let _ = pool.get_or_open(&p3).unwrap();
         assert!(pool.files.len() <= 2, "pool exceeded capacity: {} > 2", pool.files.len());
+    }
+
+    struct DummyCalib;
+
+    impl Hdf5Calibrator for DummyCalib {
+        fn build_lut(&self, _mode: CalibMode, _target: CalibrationTarget) -> Result<CalibrationLut> {
+            Ok(CalibrationLut::from_fn(BandKey::new("test"), PhysicalQuantity::BrightnessTemperatureK, |c| c as f32))
+        }
+    }
+
+    #[test]
+    fn hdf5_chunked_source_persistent_mmap_multipart_flip_y_and_no_alias() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let p0 = dir.path().join("part0.nc");
+        let p1 = dir.path().join("part1.nc");
+        let data0_a: Vec<u16> = (0..16).collect();
+        let data0_b: Vec<u16> = (100..116).collect();
+        let data1_a: Vec<u16> = (16..32).collect();
+        let data1_b: Vec<u16> = (116..132).collect();
+        for (p, a, b) in [(&p0, &data0_a, &data0_b), (&p1, &data1_a, &data1_b)] {
+            let bytes = Hdf5Builder::new()
+                .dataset(DatasetBuilder::typed_data("band_a", vec![4, 4], a.as_slice()).unwrap())
+                .dataset(DatasetBuilder::typed_data("band_b", vec![4, 4], b.as_slice()).unwrap())
+                .into_plan().unwrap().encode(WriteOptions::default()).unwrap();
+            fs::write(p, bytes).unwrap();
+        }
+        let area = AreaDefinition::from_lonlat_bbox("t", "EPSG:4326", [0.0, 0.0, 4.0, 8.0], 4, 8).unwrap();
+        let make_src = |key: &str, ds_path: &str, cache: Option<PathBuf>| {
+            let meta = BandMeta {
+                key: BandKey::new(key),
+                area: area.clone(),
+                central_wavelength_um: 10.5,
+                nominal_resolution_m: 2000,
+                quantity: PhysicalQuantity::BrightnessTemperatureK,
+            };
+            let backing = crate::store::TieredBacking {
+                in_memory_budget_bytes: 0,
+                lru_budget_bytes: 0,
+                spill_dir: None,
+                cache_dir: cache,
+                max_cache_bytes: None,
+            };
+            let stats = Arc::new(AtomicStoreStats::default());
+            let ctx = BandStoreContext::new(backing, 0, Arc::new(SharedBlockCache::new(0)), Arc::clone(&stats));
+            let parts = vec![
+                Hdf5Part { path: p0.clone(), row_start_0: 0, row_end_0: 4, height: 4, width: 4, chunk_shape: None },
+                Hdf5Part { path: p1.clone(), row_start_0: 4, row_end_0: 8, height: 4, width: 4, chunk_shape: None },
+            ];
+            (Hdf5ChunkedBandSource::multi_part(meta, DummyCalib, Arc::new(Hdf5FilePool::new(4)), ds_path.to_string(), parts, true, true, 0, &ctx), stats)
+        };
+
+        let (uncached_a, _) = make_src("A", "band_a", None);
+        let (cold_a, st_cold_a) = make_src("A", "band_a", Some(cache_dir.clone()));
+        let (cold_b, st_cold_b) = make_src("B", "band_b", Some(cache_dir.clone()));
+        let (warm_a, st_warm_a) = make_src("A", "band_a", Some(cache_dir));
+
+        let mut expected_a = vec![0u16; 32];
+        let mut got_cold_a = vec![0u16; 32];
+        let mut got_cold_b = vec![0u16; 32];
+        let mut got_warm_a = vec![0u16; 32];
+        uncached_a.read_rect_raw(0, 0, 4, 8, &mut expected_a).unwrap();
+        cold_a.read_rect_raw(0, 0, 4, 8, &mut got_cold_a).unwrap();
+        cold_b.read_rect_raw(0, 0, 4, 8, &mut got_cold_b).unwrap();
+        warm_a.read_rect_raw(0, 0, 4, 8, &mut got_warm_a).unwrap();
+
+        assert_eq!(got_cold_a, expected_a);
+        assert_eq!(got_warm_a, expected_a);
+        assert_eq!(got_cold_b, expected_a.iter().map(|v| v + 100).collect::<Vec<_>>());
+        assert_eq!(st_cold_a.snapshot().persistent_cache_writes, 2);
+        assert_eq!(st_cold_b.snapshot().persistent_cache_writes, 2);
+        assert_eq!(st_warm_a.snapshot().persistent_cache_hits, 2);
+        assert_eq!(st_warm_a.snapshot().segments_decompressed, 0);
     }
 }

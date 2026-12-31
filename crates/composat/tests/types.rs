@@ -58,7 +58,7 @@ fn test_core_enum_from_str() {
     assert_parse(
         &[
             ("auto", BandStoreMode::auto()),
-            ("spill", BandStoreMode::SpillBacked { cache_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
+            ("spill", BandStoreMode::SpillBacked { spill_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
             ("memory_bounded", BandStoreMode::MemoryBounded { max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES, spill_dir: None }),
             ("chunk-cached", BandStoreMode::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
         ],

@@ -187,8 +187,12 @@ fn store_stats_to_dict<'py>(py: Python<'py>, stats: CoreStoreStats) -> PyResult<
     d.set_item("segments_decompressed", stats.segments_decompressed)?;
     d.set_item("bytes_spilled", stats.bytes_spilled)?;
     d.set_item("bytes_in_memory", stats.bytes_in_memory)?;
+    d.set_item("block_cache_bytes", stats.block_cache_bytes)?;
+    d.set_item("chunks_decompressed", stats.chunks_decompressed)?;
     d.set_item("lru_hits", stats.lru_hits)?;
     d.set_item("lru_misses", stats.lru_misses)?;
+    d.set_item("persistent_cache_hits", stats.persistent_cache_hits)?;
+    d.set_item("persistent_cache_writes", stats.persistent_cache_writes)?;
     Ok(d)
 }
 
@@ -196,19 +200,27 @@ py_readonly_wrapper! {
     /// Snapshot of cumulative BandStore I/O and cache statistics.
     struct StoreStats(CoreStoreStats);
     repr(
-        "StoreStats(segments_decompressed={}, bytes_spilled={}, bytes_in_memory={}, lru_hits={}, lru_misses={})",
+        "StoreStats(segments_decompressed={}, chunks_decompressed={}, bytes_spilled={}, bytes_in_memory={}, block_cache_bytes={}, lru_hits={}, lru_misses={}, persistent_cache_hits={}, persistent_cache_writes={})",
         |s| s.segments_decompressed,
+        |s| s.chunks_decompressed,
         |s| s.bytes_spilled,
         |s| s.bytes_in_memory,
+        |s| s.block_cache_bytes,
         |s| s.lru_hits,
         |s| s.lru_misses,
+        |s| s.persistent_cache_hits,
+        |s| s.persistent_cache_writes,
     );
     fields {
         segments_decompressed: u64 => |s| s.segments_decompressed,
+        chunks_decompressed: u64 => |s| s.chunks_decompressed,
         bytes_spilled: u64 => |s| s.bytes_spilled,
         bytes_in_memory: u64 => |s| s.bytes_in_memory,
+        block_cache_bytes: u64 => |s| s.block_cache_bytes,
         lru_hits: u64 => |s| s.lru_hits,
         lru_misses: u64 => |s| s.lru_misses,
+        persistent_cache_hits: u64 => |s| s.persistent_cache_hits,
+        persistent_cache_writes: u64 => |s| s.persistent_cache_writes,
     }
     extra_dict {}
     extra_methods {}
@@ -264,7 +276,7 @@ struct Scene {
 #[pymethods]
 impl Scene {
     #[staticmethod]
-    #[pyo3(signature = (path_or_paths, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, cache_dir = None))]
+    #[pyo3(signature = (path_or_paths, *, lut_dir = None, recipes = None, night_background = None, store_mode = "auto", memory_mb = None, spill_dir = None, cache_dir = None))]
     #[allow(clippy::too_many_arguments)]
     fn open(
         py: Python<'_>,
@@ -274,10 +286,11 @@ impl Scene {
         night_background: Option<PathBuf>,
         store_mode: &str,
         memory_mb: Option<usize>,
+        spill_dir: Option<PathBuf>,
         cache_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         let memory_bytes = memory_mb.map(mib_to_bytes).transpose().map_err(PyValueError::new_err)?;
-        let band_store_mode = BandStoreMode::parse_with_options(store_mode, memory_bytes, cache_dir)
+        let band_store_mode = BandStoreMode::parse_with_options(store_mode, memory_bytes, spill_dir)
             .map_err(PyValueError::new_err)?;
         let inner = py.detach(move || {
             let mut scene = match path_or_paths {
@@ -286,6 +299,9 @@ impl Scene {
             }
             .map_err(to_py_err)?
             .with_band_store(band_store_mode);
+            if let Some(dir) = cache_dir {
+                scene = scene.with_cache_dir(dir);
+            }
             if let Some(dir) = lut_dir {
                 scene = scene.with_lut_dir(dir);
             }

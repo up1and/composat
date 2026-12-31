@@ -108,11 +108,12 @@ fn test_synthetic_fci_calibration_flip_dual_gain_and_recipes() {
     let mut raw_v06 = vec![0u16; w * full_h];
     store.read_rect(&vis06, 0, 0, w, full_h, &mut raw_v06).unwrap();
     let s1 = store.stats();
-    assert!(s1.segments_decompressed > 0);
+    assert!(s1.chunks_decompressed > 0);
+    assert_eq!(s1.segments_decompressed, 0);
     // Repeat read hits LRU with zero additional decompressions.
     store.read_rect(&vis06, 0, 0, w, full_h, &mut raw_v06).unwrap();
     let s2 = store.stats();
-    assert_eq!(s2.segments_decompressed, s1.segments_decompressed);
+    assert_eq!(s2.chunks_decompressed, s1.chunks_decompressed);
     assert!(s2.lru_hits > s1.lru_hits);
 
     // North-up row 0 (yn=0 -> yf=11) must equal chunk 2's top row (ly=5, col 0 -> 500 + 11*100 + 0 = 1600).

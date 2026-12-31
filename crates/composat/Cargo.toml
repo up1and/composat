@@ -19,6 +19,7 @@ flate2.workspace = true
 hdf5-reader.workspace = true
 hdf5-writer.workspace = true
 image-webp.workspace = true
+memmap2.workspace = true
 png.workspace = true
 proj4rs.workspace = true
 quick_cache.workspace = true

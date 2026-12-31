@@ -50,7 +50,10 @@ pub struct RenderArgs {
     /// Memory budget (e.g. `512`, `512M`, `1G`) for `MemoryBounded` BandStore caching.
     #[arg(long)]
     pub memory_limit: Option<String>,
-    /// Optional directory for temporary spill files.
+    /// Optional directory for temporary spill files (removed on exit).
+    #[arg(long)]
+    pub spill_dir: Option<PathBuf>,
+    /// Optional persistent mmap cache directory for reusing decoded bands across runs.
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
     /// Optional directory containing precomputed `.rlut` Rayleigh lookup tables.
@@ -117,9 +120,12 @@ pub fn run(args: RenderArgs) -> CliResult {
     };
     let memory_bytes = args.memory_limit.as_deref().map(parse_memory_limit_bytes).transpose()?;
     let mode_name = if memory_bytes.is_some() { "memory" } else { "auto" };
-    let store_mode = BandStoreMode::parse_with_options(mode_name, memory_bytes, args.cache_dir.clone())?;
+    let store_mode = BandStoreMode::parse_with_options(mode_name, memory_bytes, args.spill_dir.clone())?;
 
     let mut scene = Scene::open(&args.input)?.with_band_store(store_mode);
+    if let Some(ref dir) = args.cache_dir {
+        scene = scene.with_cache_dir(dir);
+    }
     if let Some(ref dir) = args.lut_dir {
         scene = scene.with_lut_dir(dir);
     }

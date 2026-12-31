@@ -175,7 +175,7 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     let spill_store = BandStore::new(
         Arc::clone(&ds_dyn),
         BandStoreMode::SpillBacked {
-            cache_dir: None,
+            spill_dir: None,
             lru_budget_bytes: 1024,
         },
     );
@@ -246,7 +246,7 @@ fn test_multimember_bzip2_stream() {
     let spill_store = BandStore::new(
         ds,
         BandStoreMode::SpillBacked {
-            cache_dir: None,
+            spill_dir: None,
             lru_budget_bytes: 1024,
         },
     );
@@ -311,7 +311,7 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     let spill_store = BandStore::new(
         contig_partial,
         BandStoreMode::SpillBacked {
-            cache_dir: None,
+            spill_dir: None,
             lru_budget_bytes: 4096,
         },
     );
@@ -334,7 +334,7 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     let gap_spill = BandStore::new(
         gap_dyn,
         BandStoreMode::SpillBacked {
-            cache_dir: None,
+            spill_dir: None,
             lru_budget_bytes: 4096,
         },
     );
@@ -587,7 +587,7 @@ fn test_hsd_ring_eviction_and_concurrent_prefetch_parity() {
     // lru_budget_bytes = 400 -> ring_budget = 300 (fits 2 of 6 segments at 128 bytes/seg).
     let store = BandStore::new(
         ds,
-        BandStoreMode::SpillBacked { cache_dir: None, lru_budget_bytes: 400 },
+        BandStoreMode::SpillBacked { spill_dir: None, lru_budget_bytes: 400 },
     );
 
     let read_all_strips = |strip_rows: usize| {

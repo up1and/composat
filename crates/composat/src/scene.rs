@@ -344,6 +344,8 @@ impl PreparedBatch {
 pub struct Scene {
     dataset: Arc<dyn SatelliteDataset>,
     store_mode: BandStoreMode,
+    cache_dir: Option<PathBuf>,
+    max_cache_bytes: Option<u64>,
     cached_store: Mutex<Option<Arc<BandStore>>>,
     rayleigh_cache: Mutex<HashMap<(String, RayleighMode, BandKey), RayleighSource>>,
     coord_map_cache: Arc<TileCoordMapCache>,
@@ -427,6 +429,8 @@ impl Scene {
         Ok(Self {
             dataset,
             store_mode: BandStoreMode::auto(),
+            cache_dir: None,
+            max_cache_bytes: None,
             cached_store: Mutex::new(None),
             rayleigh_cache: Mutex::new(HashMap::new()),
             coord_map_cache: Arc::new(TileCoordMapCache::with_default_budget()),
@@ -439,6 +443,22 @@ impl Scene {
 
     pub fn with_band_store(mut self, mode: BandStoreMode) -> Self {
         self.store_mode = mode;
+        self.cached_store = Mutex::new(None);
+        self
+    }
+
+    /// Set an optional persistent `mmap` cache directory retaining decoded bands across runs.
+    ///
+    /// Files stored here are NOT deleted by [`Scene::clear_cache`] or when `Scene` is dropped.
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self.cached_store = Mutex::new(None);
+        self
+    }
+
+    /// Set an optional soft byte cap for retained `.cmmap` files in the persistent cache directory.
+    pub fn with_max_cache_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_cache_bytes = max_bytes;
         self.cached_store = Mutex::new(None);
         self
     }
@@ -531,9 +551,9 @@ impl Scene {
 
     fn resolve_store_mode(&self) -> BandStoreMode {
         match &self.store_mode {
-            BandStoreMode::Auto { cache_dir, lru_budget_bytes } => match self.dataset.access_pattern() {
+            BandStoreMode::Auto { spill_dir, lru_budget_bytes } => match self.dataset.access_pattern() {
                 BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached { lru_budget_bytes: *lru_budget_bytes },
-                BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked { cache_dir: cache_dir.clone(), lru_budget_bytes: *lru_budget_bytes },
+                BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked { spill_dir: spill_dir.clone(), lru_budget_bytes: *lru_budget_bytes },
             },
             other => other.clone(),
         }
@@ -541,8 +561,9 @@ impl Scene {
 
     fn cog_spool_dir(&self) -> Option<&Path> {
         match &self.store_mode {
-            BandStoreMode::Auto { cache_dir, .. } | BandStoreMode::SpillBacked { cache_dir, .. } => cache_dir.as_deref(),
-            BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
+            BandStoreMode::Auto { spill_dir, .. }
+            | BandStoreMode::SpillBacked { spill_dir, .. }
+            | BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
             BandStoreMode::ChunkCached { .. } => None,
         }
     }
@@ -576,7 +597,12 @@ impl Scene {
         if let Some(store) = guard.as_ref() {
             return Ok(Arc::clone(store));
         }
-        let store = Arc::new(BandStore::new(Arc::clone(&self.dataset), self.resolve_store_mode()));
+        let store = Arc::new(BandStore::with_cache_dir_and_limit(
+            Arc::clone(&self.dataset),
+            self.resolve_store_mode(),
+            self.cache_dir.clone(),
+            self.max_cache_bytes,
+        ));
         *guard = Some(Arc::clone(&store));
         Ok(store)
     }
@@ -774,6 +800,7 @@ impl Scene {
             let store_delta = store_after.delta_since(store_before);
             let live_only = StoreStats {
                 bytes_in_memory: store_after.bytes_in_memory,
+                block_cache_bytes: store_after.block_cache_bytes,
                 ..StoreStats::default()
             };
 

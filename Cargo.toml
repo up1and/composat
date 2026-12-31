@@ -25,6 +25,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hdf5-reader = { version = "0.13", default-features = false }
 hdf5-writer = "0.13"
 image-webp = "0.2"
+memmap2 = "0.9"
 netcdf-reader = { version = "0.13", default-features = false, features = ["netcdf4"] }
 png = "0.18"
 proj4rs = "0.1"

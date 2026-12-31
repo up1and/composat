@@ -1,11 +1,16 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use memmap2::Mmap;
 use quick_cache::sync::{Cache as QuickCache, DefaultLifecycle, GuardResult};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
+use tempfile::Builder as TempFileBuilder;
 
 use crate::band::BandKey;
 use crate::error::{ComposatError, Result};
@@ -41,20 +46,28 @@ pub fn parse_memory_limit_bytes(s: &str) -> std::result::Result<usize, String> {
 }
 
 /// Unified runtime backing configuration derived from [`BandStoreMode`] and dataset access pattern.
+///
+/// Note on memory accounting: OS page-cache pages backing persistent `.cmmap` files in `cache_dir`
+/// are managed by the kernel and sit outside `MemoryBounded`'s process-heap reservation budget.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TieredBacking {
     pub in_memory_budget_bytes: usize,
     pub lru_budget_bytes: usize,
+    /// Temporary spill directory (files removed when dropped or on process exit).
     pub spill_dir: Option<PathBuf>,
+    /// Optional persistent `mmap` cache directory retained across processes.
+    pub cache_dir: Option<PathBuf>,
+    /// Optional soft cap (in bytes) for retained `.cmmap` files in `cache_dir`.
+    pub max_cache_bytes: Option<u64>,
 }
 
 /// Adaptive storage strategy for `BandStore`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BandStoreMode {
     /// Use `SpillBacked` for sequential-segment datasets (HSD) and `ChunkCached` for random-chunk datasets.
-    Auto { cache_dir: Option<PathBuf>, lru_budget_bytes: usize },
+    Auto { spill_dir: Option<PathBuf>, lru_budget_bytes: usize },
     /// Decompress sequential compressed segments once to a temporary file and serve random reads via LRU.
-    SpillBacked { cache_dir: Option<PathBuf>, lru_budget_bytes: usize },
+    SpillBacked { spill_dir: Option<PathBuf>, lru_budget_bytes: usize },
     /// Prefer keeping decompressed `u16` segments in RAM up to `max_memory_bytes`, spilling overflow to disk.
     MemoryBounded { max_memory_bytes: usize, spill_dir: Option<PathBuf> },
     /// Directly cache decoded random-access chunks (e.g. HDF5 2D chunks) in the shared LRU cache without spilling.
@@ -64,22 +77,22 @@ pub enum BandStoreMode {
 impl BandStoreMode {
     /// Adaptive default with default LRU budget and system temp dir.
     pub fn auto() -> Self {
-        Self::Auto { cache_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }
+        Self::Auto { spill_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }
     }
 
-    /// Parse a store mode name and attach optional memory budget and cache/spill directory.
+    /// Parse a store mode name and attach optional memory budget and temporary spill directory.
     pub fn parse_with_options(
         mode: &str,
         memory_bytes: Option<usize>,
-        cache_dir: Option<PathBuf>,
+        spill_dir: Option<PathBuf>,
     ) -> std::result::Result<Self, String> {
         let budget = memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES);
         match Self::from_str(mode)? {
-            Self::Auto { .. } => Ok(Self::Auto { cache_dir, lru_budget_bytes: budget }),
-            Self::SpillBacked { .. } => Ok(Self::SpillBacked { cache_dir, lru_budget_bytes: budget }),
-            Self::MemoryBounded { .. } => Ok(Self::MemoryBounded { max_memory_bytes: budget, spill_dir: cache_dir }),
-            Self::ChunkCached { .. } if cache_dir.is_some() => {
-                Err("store_mode='chunk_cached' cannot be combined with cache_dir".to_string())
+            Self::Auto { .. } => Ok(Self::Auto { spill_dir, lru_budget_bytes: budget }),
+            Self::SpillBacked { .. } => Ok(Self::SpillBacked { spill_dir, lru_budget_bytes: budget }),
+            Self::MemoryBounded { .. } => Ok(Self::MemoryBounded { max_memory_bytes: budget, spill_dir }),
+            Self::ChunkCached { .. } if spill_dir.is_some() => {
+                Err("store_mode='chunk_cached' cannot be combined with spill_dir".to_string())
             }
             Self::ChunkCached { .. } => Ok(Self::ChunkCached { lru_budget_bytes: budget }),
         }
@@ -87,21 +100,31 @@ impl BandStoreMode {
 
     pub(crate) fn resolve_backing(&self, pattern: BandAccessPattern) -> TieredBacking {
         match self {
-            Self::Auto { cache_dir, lru_budget_bytes }
-            | Self::SpillBacked { cache_dir, lru_budget_bytes } => TieredBacking {
+            Self::Auto { spill_dir, lru_budget_bytes }
+            | Self::SpillBacked { spill_dir, lru_budget_bytes } => TieredBacking {
                 in_memory_budget_bytes: 0,
                 lru_budget_bytes: *lru_budget_bytes,
-                spill_dir: cache_dir.clone(),
+                spill_dir: spill_dir.clone(),
+                cache_dir: None,
+                max_cache_bytes: None,
             },
             Self::ChunkCached { lru_budget_bytes } => TieredBacking {
                 in_memory_budget_bytes: 0,
                 lru_budget_bytes: *lru_budget_bytes,
                 spill_dir: None,
+                cache_dir: None,
+                max_cache_bytes: None,
             },
             Self::MemoryBounded { max_memory_bytes, spill_dir } => {
                 let (in_memory_budget_bytes, lru_budget_bytes) =
                     memory_bounded_budgets(pattern, *max_memory_bytes);
-                TieredBacking { in_memory_budget_bytes, lru_budget_bytes, spill_dir: spill_dir.clone() }
+                TieredBacking {
+                    in_memory_budget_bytes,
+                    lru_budget_bytes,
+                    spill_dir: spill_dir.clone(),
+                    cache_dir: None,
+                    max_cache_bytes: None,
+                }
             }
         }
     }
@@ -113,7 +136,7 @@ impl FromStr for BandStoreMode {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "auto" => Ok(Self::auto()),
-            "spill" | "spill_backed" => Ok(Self::SpillBacked { cache_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
+            "spill" | "spill_backed" => Ok(Self::SpillBacked { spill_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
             "memory" | "memory_bounded" => Ok(Self::MemoryBounded { max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES, spill_dir: None }),
             "chunk_cached" => Ok(Self::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
             other => Err(format!("unsupported store_mode '{other}' (expected auto, spill, memory, or chunk_cached)")),
@@ -129,21 +152,30 @@ impl Default for BandStoreMode {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreStats {
     pub segments_decompressed: u64,
+    pub chunks_decompressed: u64,
     pub bytes_spilled: u64,
     pub bytes_in_memory: u64,
+    pub block_cache_bytes: u64,
     pub lru_hits: u64,
     pub lru_misses: u64,
+    pub persistent_cache_hits: u64,
+    pub persistent_cache_writes: u64,
 }
 
 impl StoreStats {
-    /// Compute per-render counter deltas since `before`, keeping live `bytes_in_memory`.
+    /// Compute per-render counter deltas since `before`, keeping live `bytes_in_memory`
+    /// and `block_cache_bytes`.
     pub fn delta_since(self, before: Self) -> Self {
         Self {
             segments_decompressed: self.segments_decompressed.saturating_sub(before.segments_decompressed),
+            chunks_decompressed: self.chunks_decompressed.saturating_sub(before.chunks_decompressed),
             bytes_spilled: self.bytes_spilled.saturating_sub(before.bytes_spilled),
             bytes_in_memory: self.bytes_in_memory,
+            block_cache_bytes: self.block_cache_bytes,
             lru_hits: self.lru_hits.saturating_sub(before.lru_hits),
             lru_misses: self.lru_misses.saturating_sub(before.lru_misses),
+            persistent_cache_hits: self.persistent_cache_hits.saturating_sub(before.persistent_cache_hits),
+            persistent_cache_writes: self.persistent_cache_writes.saturating_sub(before.persistent_cache_writes),
         }
     }
 }
@@ -152,10 +184,13 @@ impl StoreStats {
 #[derive(Default)]
 pub struct AtomicStoreStats {
     segments_decompressed: AtomicU64,
+    chunks_decompressed: AtomicU64,
     bytes_spilled: AtomicU64,
     bytes_in_memory: AtomicUsize,
     lru_hits: AtomicU64,
     lru_misses: AtomicU64,
+    persistent_cache_hits: AtomicU64,
+    persistent_cache_writes: AtomicU64,
 }
 
 /// RAII guard for a byte reservation against [`AtomicStoreStats`].
@@ -184,6 +219,9 @@ impl AtomicStoreStats {
     pub fn record_segment_decompressed(&self) { self.segments_decompressed.fetch_add(1, Ordering::Relaxed); }
 
     #[inline]
+    pub fn record_chunk_decompressed(&self) { self.chunks_decompressed.fetch_add(1, Ordering::Relaxed); }
+
+    #[inline]
     pub fn add_bytes_spilled(&self, bytes: u64) { self.bytes_spilled.fetch_add(bytes, Ordering::Relaxed); }
 
     #[inline]
@@ -191,6 +229,12 @@ impl AtomicStoreStats {
 
     #[inline]
     pub fn record_lru_miss(&self) { self.lru_misses.fetch_add(1, Ordering::Relaxed); }
+
+    #[inline]
+    pub fn record_persistent_cache_hit(&self) { self.persistent_cache_hits.fetch_add(1, Ordering::Relaxed); }
+
+    #[inline]
+    pub fn record_persistent_cache_write(&self) { self.persistent_cache_writes.fetch_add(1, Ordering::Relaxed); }
 
     /// Attempt to reserve `bytes` against `limit_bytes` for in-memory segment storage.
     #[inline]
@@ -220,10 +264,14 @@ impl AtomicStoreStats {
     pub fn snapshot(&self) -> StoreStats {
         StoreStats {
             segments_decompressed: self.segments_decompressed.load(Ordering::Relaxed),
+            chunks_decompressed: self.chunks_decompressed.load(Ordering::Relaxed),
             bytes_spilled: self.bytes_spilled.load(Ordering::Relaxed),
             bytes_in_memory: self.bytes_in_memory.load(Ordering::Relaxed) as u64,
+            block_cache_bytes: 0,
             lru_hits: self.lru_hits.load(Ordering::Relaxed),
             lru_misses: self.lru_misses.load(Ordering::Relaxed),
+            persistent_cache_hits: self.persistent_cache_hits.load(Ordering::Relaxed),
+            persistent_cache_writes: self.persistent_cache_writes.load(Ordering::Relaxed),
         }
     }
 }
@@ -278,6 +326,9 @@ impl SharedBlockCache {
 
     #[inline]
     pub fn is_enabled(&self) -> bool { self.cache.is_some() }
+
+    #[inline]
+    pub fn weight_bytes(&self) -> u64 { self.cache.as_ref().map_or(0, |c| c.weight()) }
 
     /// Look up `key` or load it once across concurrent callers, returning `(data, was_hit)`.
     pub fn get_or_load<F>(&self, key: BlockCacheKey, loader: F) -> Result<(Arc<[u16]>, bool)>
@@ -453,15 +504,416 @@ pub struct BandStore {
     stats: Arc<AtomicStoreStats>,
 }
 
+const CACHE_MAGIC: [u8; 8] = *b"CMPMCAC\0";
+const CACHE_VERSION: u32 = 2;
+const CACHE_HEADER_LEN: usize = 96;
+const HOST_ENDIAN_FLAG: u32 = if cfg!(target_endian = "big") { 1 } else { 0 };
+const SOURCE_HEADER_DIGEST_BYTES: usize = 4096;
+const STALE_TEMP_PREFIX: &str = ".tmp_cmmap_";
+const STALE_TEMP_SUFFIX: &str = ".part";
+const STALE_TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Deterministic content key for a persistent `mmap` band/segment cache entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersistentCacheKey {
+    pub(crate) filename: String,
+    pub(crate) source_len: u64,
+    pub(crate) source_mtime_secs: i64,
+    pub(crate) source_mtime_nanos: u32,
+    pub(crate) source_header_digest: (u64, u64),
+}
+
+fn fnv1a_pair(parts: &[&[u8]]) -> (u64, u64) {
+    const FNV_PRIME_A: u64 = 0x0000_0100_0000_01b3;
+    const FNV_PRIME_B: u64 = 0x9e37_79b1_85eb_ca87;
+    let mut hi: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut lo: u64 = 0x8422_2325_cbf2_9ce4;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            hi = (hi ^ 0xff).wrapping_mul(FNV_PRIME_A);
+            lo = (lo ^ 0xff).wrapping_mul(FNV_PRIME_B);
+        }
+        for &b in *part {
+            hi = (hi ^ u64::from(b)).wrapping_mul(FNV_PRIME_A);
+            lo = (lo ^ u64::from(b)).wrapping_mul(FNV_PRIME_B);
+        }
+    }
+    (hi, lo)
+}
+
+fn file_mtime_parts(meta: &fs::Metadata) -> (i64, u32) {
+    let Ok(modified) = meta.modified() else {
+        return (0, 0);
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), d.subsec_nanos()),
+        Err(err) => {
+            let d = err.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            if d.subsec_nanos() == 0 {
+                (secs.saturating_neg(), 0)
+            } else {
+                (secs.saturating_neg().saturating_sub(1), 1_000_000_000 - d.subsec_nanos())
+            }
+        }
+    }
+}
+
+fn read_source_header_digest(source_path: &Path) -> Result<(u64, u64)> {
+    let mut file = File::open(source_path)?;
+    let mut buf = [0u8; SOURCE_HEADER_DIGEST_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(fnv1a_pair(&[&buf[..filled]]))
+}
+
+impl PersistentCacheKey {
+    pub(crate) fn from_source(source_path: &Path, band: &BandKey, tag: &str) -> Result<Self> {
+        let meta = fs::metadata(source_path)?;
+        let source_len = meta.len();
+        let (source_mtime_secs, source_mtime_nanos) = file_mtime_parts(&meta);
+        let source_header_digest = read_source_header_digest(source_path)?;
+        let canonical = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+        let path_bytes = canonical.to_string_lossy();
+        let (hash_hi, hash_lo) = fnv1a_pair(&[path_bytes.as_bytes(), band.as_str().as_bytes(), tag.as_bytes()]);
+        let sanitized_band: String = band
+            .as_str()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let filename = format!("v{CACHE_VERSION}_{sanitized_band}_{hash_hi:016x}{hash_lo:016x}.cmmap");
+        Ok(Self { filename, source_len, source_mtime_secs, source_mtime_nanos, source_header_digest })
+    }
+}
+
+fn encode_cache_header(width: u64, height: u64, key: &PersistentCacheKey, payload_crc32: u32) -> [u8; CACHE_HEADER_LEN] {
+    let mut h = [0u8; CACHE_HEADER_LEN];
+    h[0..8].copy_from_slice(&CACHE_MAGIC);
+    h[8..12].copy_from_slice(&CACHE_VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&HOST_ENDIAN_FLAG.to_le_bytes());
+    h[16..24].copy_from_slice(&width.to_le_bytes());
+    h[24..32].copy_from_slice(&height.to_le_bytes());
+    h[32..40].copy_from_slice(&key.source_len.to_le_bytes());
+    h[40..48].copy_from_slice(&key.source_mtime_secs.to_le_bytes());
+    h[48..52].copy_from_slice(&key.source_mtime_nanos.to_le_bytes());
+    h[52..56].copy_from_slice(&payload_crc32.to_le_bytes());
+    h[56..64].copy_from_slice(&key.source_header_digest.0.to_le_bytes());
+    h[64..72].copy_from_slice(&key.source_header_digest.1.to_le_bytes());
+    let header_crc = crc32fast::hash(&h[0..72]);
+    h[72..76].copy_from_slice(&header_crc.to_le_bytes());
+    h
+}
+
+/// Remove orphaned `.tmp_cmmap_*.part` files older than `max_age` from `cache_dir`.
+pub(crate) fn sweep_stale_part_files(cache_dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(cache_dir) else { return; };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(STALE_TEMP_PREFIX) || !name.ends_with(STALE_TEMP_SUFFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue; };
+        if !meta.is_file() { continue; }
+        let Ok(modified) = meta.modified() else { continue; };
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Evict oldest `.cmmap` files (by modification time) until total cache size is `<= max_cache_bytes`.
+///
+/// The newly written `keep_path` is never evicted, and transient delete errors (for example,
+/// active memory mappings on Windows) are ignored.
+pub(crate) fn evict_cache_dir_over_limit(cache_dir: &Path, max_cache_bytes: u64, keep_path: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(cache_dir) else { return; };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("cmmap") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue; };
+        if !meta.is_file() { continue; }
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        files.push((mtime, len, path));
+    }
+    if total_bytes <= max_cache_bytes {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in files {
+        if total_bytes <= max_cache_bytes {
+            break;
+        }
+        if keep_path.is_some_and(|keep| keep == path.as_path()) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+/// Streaming writer that writes host-endian `u16` payload bytes and incrementally computes
+/// the full payload CRC32 checksum in a single sequential pass.
+pub(crate) struct PersistentU16Writer {
+    inner: BufWriter<File>,
+    bytes_written: usize,
+    hasher: crc32fast::Hasher,
+    #[cfg(target_endian = "big")]
+    scratch: Vec<u8>,
+}
+
+impl PersistentU16Writer {
+    fn new(file: File, _expected_payload_bytes: usize) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(256 * 1024, file),
+            bytes_written: 0,
+            hasher: crc32fast::Hasher::new(),
+            #[cfg(target_endian = "big")]
+            scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let write_end = self.bytes_written.checked_add(bytes.len()).ok_or_else(|| {
+            ComposatError::Store("persistent cache payload byte count overflow".to_string())
+        })?;
+        self.hasher.update(bytes);
+        self.inner.write_all(bytes)?;
+        self.bytes_written = write_end;
+        Ok(())
+    }
+
+    pub(crate) fn write_u16_slice(&mut self, pixels: &[u16]) -> Result<()> {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `u16` has no padding or invalid bit patterns; we only read its native-endian
+            // byte representation for the lifetime of `pixels`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
+            };
+            self.write_bytes(bytes)
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let res = (|| -> Result<()> {
+                for chunk in pixels.chunks(128 * 1024) {
+                    scratch.clear();
+                    scratch.reserve(chunk.len() * 2);
+                    for &v in chunk {
+                        scratch.extend_from_slice(&v.to_ne_bytes());
+                    }
+                    self.write_bytes(&scratch)?;
+                }
+                Ok(())
+            })();
+            self.scratch = scratch;
+            res
+        }
+    }
+
+    fn finish(mut self) -> Result<(File, usize, u32)> {
+        self.inner.flush()?;
+        let file = self.inner.into_inner().map_err(|e| e.into_error())?;
+        Ok((file, self.bytes_written, self.hasher.finalize()))
+    }
+}
+
+/// Immutable read-only memory-mapped `u16` raster stored in the persistent cache directory.
+///
+/// Safety contract: cache files are written to a unique temp file, flushed and `sync_all`'d,
+/// closed, and atomically renamed into place. Callers and external processes must never mutate
+/// or truncate a published `.cmmap` file in place while it may be mapped.
+pub(crate) struct PersistentU16Mmap {
+    mmap: Mmap,
+}
+
+impl PersistentU16Mmap {
+    fn expected_payload_bytes(width: usize, height: usize) -> Option<usize> {
+        width.checked_mul(height)?.checked_mul(std::mem::size_of::<u16>())
+    }
+
+    /// Open and strictly validate an existing cache entry; returns `None` on miss, staleness, or corruption.
+    pub(crate) fn open_valid(
+        cache_dir: &Path,
+        key: &PersistentCacheKey,
+        width: usize,
+        height: usize,
+    ) -> Option<Self> {
+        let payload_bytes = Self::expected_payload_bytes(width, height)?;
+        let expected_total = CACHE_HEADER_LEN.checked_add(payload_bytes)?;
+        let path = cache_dir.join(&key.filename);
+        let file = File::open(path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        if file_len != expected_total as u64 {
+            return None;
+        }
+        // SAFETY: Cache files are immutable after `sync_all` + atomic rename publication and are
+        // never mutated or truncated in place.
+        let mmap = unsafe { Mmap::map(&file) }.ok()?;
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Sequential);
+        if mmap.len() != expected_total {
+            return None;
+        }
+        let h = &mmap[..CACHE_HEADER_LEN];
+        if h[0..8] != CACHE_MAGIC {
+            return None;
+        }
+        let read_u32 = |off: usize| u32::from_le_bytes(h[off..off + 4].try_into().unwrap());
+        let read_u64 = |off: usize| u64::from_le_bytes(h[off..off + 8].try_into().unwrap());
+        let read_i64 = |off: usize| i64::from_le_bytes(h[off..off + 8].try_into().unwrap());
+        if read_u32(8) != CACHE_VERSION
+            || read_u32(12) != HOST_ENDIAN_FLAG
+            || read_u32(72) != crc32fast::hash(&h[0..72])
+            || read_u64(16) != width as u64
+            || read_u64(24) != height as u64
+            || read_u64(32) != key.source_len
+            || read_i64(40) != key.source_mtime_secs
+            || read_u32(48) != key.source_mtime_nanos
+            || read_u64(56) != key.source_header_digest.0
+            || read_u64(64) != key.source_header_digest.1
+        {
+            return None;
+        }
+        let expected_crc = read_u32(52);
+        if crc32fast::hash(&mmap[CACHE_HEADER_LEN..]) != expected_crc {
+            return None;
+        }
+        Some(Self { mmap })
+    }
+
+    /// Stream-write a new cache entry via temp file + `sync_all` + atomic rename, then open and return it mapped.
+    pub(crate) fn create_streaming<F>(
+        cache_dir: &Path,
+        key: &PersistentCacheKey,
+        width: usize,
+        height: usize,
+        fill: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&mut PersistentU16Writer) -> Result<()>,
+    {
+        let expected_payload_bytes = Self::expected_payload_bytes(width, height).ok_or_else(|| {
+            ComposatError::Store(format!("persistent cache dimensions overflow: {width}x{height}"))
+        })?;
+        fs::create_dir_all(cache_dir)?;
+        let temp = TempFileBuilder::new()
+            .prefix(STALE_TEMP_PREFIX)
+            .suffix(STALE_TEMP_SUFFIX)
+            .tempfile_in(cache_dir)?;
+        let mut writer = PersistentU16Writer::new(temp.reopen()?, expected_payload_bytes);
+        writer.inner.write_all(&[0u8; CACHE_HEADER_LEN])?;
+        fill(&mut writer)?;
+        let (mut file, written, payload_crc32) = writer.finish()?;
+        if written != expected_payload_bytes {
+            return Err(ComposatError::Store(format!(
+                "persistent cache payload size mismatch: wrote {written} bytes, expected {expected_payload_bytes}"
+            )));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let header = encode_cache_header(width as u64, height as u64, key, payload_crc32);
+        file.write_all(&header)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+
+        let final_path = cache_dir.join(&key.filename);
+        match temp.persist(&final_path) {
+            Ok(_) => Self::open_valid(cache_dir, key, width, height).ok_or_else(|| {
+                ComposatError::Store(format!(
+                    "failed to reopen newly written persistent cache file '{}'",
+                    final_path.display()
+                ))
+            }),
+            Err(persist_err) => {
+                if let Some(existing) = Self::open_valid(cache_dir, key, width, height) {
+                    return Ok(existing);
+                }
+                Err(persist_err.error.into())
+            }
+        }
+    }
+
+    /// Borrow the mapped payload as a zero-copy `&[u16]` when properly aligned on host endian.
+    #[inline]
+    pub(crate) fn payload_u16_slice(&self) -> Option<&[u16]> {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `u16` has no invalid bit patterns; `align_to` verifies alignment and exact length.
+            let (prefix, mid, suffix) = unsafe { self.mmap[CACHE_HEADER_LEN..].align_to::<u16>() };
+            (prefix.is_empty() && suffix.is_empty()).then_some(mid)
+        }
+        #[cfg(target_endian = "big")]
+        {
+            None
+        }
+    }
+
+    /// Decode a contiguous slice of `dst.len()` host-endian `u16` pixels from `(x, row)`.
+    #[inline]
+    pub(crate) fn read_row_slice(&self, row: usize, width: usize, x: usize, dst: &mut [u16]) {
+        let elem_start = row * width + x;
+        if let Some(aligned) = self.payload_u16_slice() {
+            dst.copy_from_slice(&aligned[elem_start..elem_start + dst.len()]);
+            return;
+        }
+        let start = CACHE_HEADER_LEN + elem_start * 2;
+        let end = start + dst.len() * 2;
+        let raw = &self.mmap[start..end];
+        for (d, pair) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+            *d = u16::from_ne_bytes([pair[0], pair[1]]);
+        }
+    }
+}
+
 impl BandStore {
     pub fn new(dataset: Arc<dyn SatelliteDataset>, mode: BandStoreMode) -> Self {
+        Self::with_cache_dir_and_limit(dataset, mode, None, None)
+    }
+
+    /// Construct a `BandStore` with an optional persistent `mmap` cache directory retained across runs.
+    pub fn with_cache_dir(
+        dataset: Arc<dyn SatelliteDataset>,
+        mode: BandStoreMode,
+        cache_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_cache_dir_and_limit(dataset, mode, cache_dir, None)
+    }
+
+    /// Construct a `BandStore` with an optional persistent `mmap` cache directory and soft size cap.
+    pub fn with_cache_dir_and_limit(
+        dataset: Arc<dyn SatelliteDataset>,
+        mode: BandStoreMode,
+        cache_dir: Option<PathBuf>,
+        max_cache_bytes: Option<u64>,
+    ) -> Self {
+        if let Some(dir) = cache_dir.as_deref() {
+            sweep_stale_part_files(dir, STALE_TEMP_MAX_AGE);
+        }
         let bands = dataset
             .available_bands()
             .into_iter()
             .enumerate()
             .map(|(idx, band)| (band, BandSlot { slot: idx as u32, source: OnceLock::new(), init_lock: Mutex::new(()) }))
             .collect();
-        let backing = mode.resolve_backing(dataset.access_pattern());
+        let mut backing = mode.resolve_backing(dataset.access_pattern());
+        backing.cache_dir = cache_dir;
+        backing.max_cache_bytes = max_cache_bytes;
         let (ring_budget, cache_budget) = segment_ring_and_cache_budgets(&backing, dataset.access_pattern());
         let cache = Arc::new(SharedBlockCache::new(cache_budget));
         let segment_ring = Arc::new(SegmentRing::with_borrow_budget(ring_budget, backing.lru_budget_bytes));
@@ -478,7 +930,11 @@ impl BandStore {
     pub fn mode(&self) -> &BandStoreMode { &self.mode }
 
     #[inline]
-    pub fn stats(&self) -> StoreStats { self.stats.snapshot() }
+    pub fn stats(&self) -> StoreStats {
+        let mut st = self.stats.snapshot();
+        st.block_cache_bytes = self.cache.weight_bytes();
+        st
+    }
 
     /// Lazily open and retain a `BandSource` handle with lock-free fast path and per-band single-flight init.
     pub fn open_band(&self, band: &BandKey) -> Result<Arc<dyn BandSource>> {
@@ -595,7 +1051,16 @@ mod tests {
         let store = BandStore::new(ds, mode.clone());
         assert_eq!(store.mode(), &mode);
         assert_eq!(store.cache.budget_bytes(), 256);
-        assert_eq!(store.backing, TieredBacking { in_memory_budget_bytes: 768, lru_budget_bytes: 256, spill_dir: None });
+        assert_eq!(
+            store.backing,
+            TieredBacking {
+                in_memory_budget_bytes: 768,
+                lru_budget_bytes: 256,
+                spill_dir: None,
+                cache_dir: None,
+                max_cache_bytes: None,
+            }
+        );
     }
 
     struct MockBandSource { meta: crate::band::BandMeta }
@@ -748,6 +1213,8 @@ mod tests {
             in_memory_budget_bytes: 0,
             lru_budget_bytes: 128 * 1024 * 1024,
             spill_dir: None,
+            cache_dir: None,
+            max_cache_bytes: None,
         };
         let (ring_b, _cache_b) = segment_ring_and_cache_budgets(&backing, BandAccessPattern::SequentialSegments);
         let hsd_ring = SegmentRing::with_borrow_budget(ring_b, backing.lru_budget_bytes);
@@ -755,5 +1222,156 @@ mod tests {
         let seg_500m = 22_000 * 2_200 * 2; // 96.8 MB
         let res = hsd_ring.try_reserve(&hsd_stats, seg_500m).unwrap();
         assert!(res.is_some(), "500 m segment ({seg_500m} B) must fit under 128 MiB budget");
+    }
+
+    #[test]
+    fn persistent_mmap_cache_round_trip_and_invalidation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_path = tmp.path().join("src.dat");
+        let cache_dir = tmp.path().join("cache");
+        fs::write(&src_path, b"source-v1").unwrap();
+
+        let b13 = BandKey::new("B13");
+        let key_a = PersistentCacheKey::from_source(&src_path, &b13, "hsd_seg").unwrap();
+        let key_b = PersistentCacheKey::from_source(&src_path, &b13, "other_tag").unwrap();
+        assert_ne!(key_a.filename, key_b.filename);
+
+        // Small (<= 64 KiB) and large (> 64 KiB, catches mid-payload flips anywhere in file).
+        for (tag, w, h) in [("small", 32usize, 16usize), ("large", 512usize, 256usize)] {
+            let key = PersistentCacheKey::from_source(&src_path, &b13, tag).unwrap();
+            let pixels: Vec<u16> = (0..(w * h)).map(|i| (i * 31 + 7) as u16).collect();
+            let mapped = PersistentU16Mmap::create_streaming(&cache_dir, &key, w, h, |wr| {
+                wr.write_u16_slice(&pixels)
+            })
+            .unwrap();
+            let mut row = vec![0u16; w];
+            for r in [0, h / 2, h - 1] {
+                mapped.read_row_slice(r, w, 0, &mut row);
+                assert_eq!(&row[..], &pixels[r * w..(r + 1) * w]);
+            }
+            drop(mapped);
+
+            assert!(PersistentU16Mmap::open_valid(&cache_dir, &key, w, h).is_some());
+            assert!(PersistentU16Mmap::open_valid(&cache_dir, &key, w + 1, h).is_none());
+
+            let cache_path = cache_dir.join(&key.filename);
+            let orig = fs::read(&cache_path).unwrap();
+
+            // Truncated file.
+            fs::write(&cache_path, &orig[..orig.len() - 1]).unwrap();
+            assert!(PersistentU16Mmap::open_valid(&cache_dir, &key, w, h).is_none());
+
+            // Wrong endian flag in header.
+            let mut bad_endian = orig.clone();
+            bad_endian[12..16].copy_from_slice(&(HOST_ENDIAN_FLAG ^ 1).to_le_bytes());
+            fs::write(&cache_path, &bad_endian).unwrap();
+            assert!(PersistentU16Mmap::open_valid(&cache_dir, &key, w, h).is_none());
+
+            // Corrupted header byte.
+            let mut bad_hdr = orig.clone();
+            bad_hdr[20] ^= 0xff;
+            fs::write(&cache_path, &bad_hdr).unwrap();
+            assert!(PersistentU16Mmap::open_valid(&cache_dir, &key, w, h).is_none());
+
+            // Corrupted payload bytes including arbitrary mid-payload offset (> 64 KiB).
+            let payload_len = w * h * 2;
+            let mid_off = payload_len / 2 + 137;
+            let probes = if payload_len > 65_536 {
+                vec![0, 71_000, mid_off, payload_len - 1]
+            } else {
+                vec![0, mid_off, payload_len - 1]
+            };
+            for off in probes {
+                let mut bad_body = orig.clone();
+                bad_body[CACHE_HEADER_LEN + off] ^= 0x55;
+                fs::write(&cache_path, &bad_body).unwrap();
+                assert!(
+                    PersistentU16Mmap::open_valid(&cache_dir, &key, w, h).is_none(),
+                    "{tag}: flip at payload offset {off} should invalidate entry"
+                );
+            }
+
+            fs::write(&cache_path, &orig).unwrap();
+            assert!(PersistentU16Mmap::open_valid(&cache_dir, &key, w, h).is_some());
+        }
+
+        // Same-length, same-mtime modification is invalidated by 4 KiB source header digest.
+        let (w, h) = (32usize, 16usize);
+        let fixed_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let same_len_a = b"source-AA";
+        let same_len_b = b"source-BB";
+        assert_eq!(same_len_a.len(), same_len_b.len());
+        fs::OpenOptions::new().write(true).truncate(true).open(&src_path).unwrap().write_all(same_len_a).unwrap();
+        fs::File::options().write(true).open(&src_path).unwrap().set_modified(fixed_mtime).unwrap();
+        let digest_key_a = PersistentCacheKey::from_source(&src_path, &b13, "digest").unwrap();
+        let pixels_a = vec![1111u16; w * h];
+        drop(PersistentU16Mmap::create_streaming(&cache_dir, &digest_key_a, w, h, |wr| {
+            wr.write_u16_slice(&pixels_a)
+        }).unwrap());
+        assert!(PersistentU16Mmap::open_valid(&cache_dir, &digest_key_a, w, h).is_some());
+
+        fs::OpenOptions::new().write(true).truncate(true).open(&src_path).unwrap().write_all(same_len_b).unwrap();
+        fs::File::options().write(true).open(&src_path).unwrap().set_modified(fixed_mtime).unwrap();
+        let digest_key_b = PersistentCacheKey::from_source(&src_path, &b13, "digest").unwrap();
+        assert_eq!(digest_key_a.source_len, digest_key_b.source_len);
+        assert_eq!(digest_key_a.source_mtime_secs, digest_key_b.source_mtime_secs);
+        assert_eq!(digest_key_a.source_mtime_nanos, digest_key_b.source_mtime_nanos);
+        assert_ne!(digest_key_a.source_header_digest, digest_key_b.source_header_digest);
+        assert!(PersistentU16Mmap::open_valid(&cache_dir, &digest_key_b, w, h).is_none());
+
+        // Source length change produces a key that rejects the stale file and overwrites cleanly.
+        let new_pixels = vec![4242u16; w * h];
+        let overwritten = PersistentU16Mmap::create_streaming(&cache_dir, &digest_key_b, w, h, |wr| {
+            wr.write_u16_slice(&new_pixels)
+        })
+        .unwrap();
+        let mut got = vec![0u16; w];
+        overwritten.read_row_slice(0, w, 0, &mut got);
+        assert!(got.iter().all(|&v| v == 4242));
+    }
+
+    #[test]
+    fn persistent_cache_sweeps_stale_parts_and_evicts_oldest_cmmap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let stale_part = cache_dir.join(".tmp_cmmap_old.part");
+        let fresh_part = cache_dir.join(".tmp_cmmap_new.part");
+        fs::write(&stale_part, b"stale").unwrap();
+        fs::write(&fresh_part, b"fresh").unwrap();
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(7200);
+        fs::File::options().write(true).open(&stale_part).unwrap().set_modified(two_hours_ago).unwrap();
+
+        sweep_stale_part_files(&cache_dir, STALE_TEMP_MAX_AGE);
+        assert!(!stale_part.exists());
+        assert!(fresh_part.exists());
+
+        let oldest = cache_dir.join("a.cmmap");
+        let middle = cache_dir.join("b.cmmap");
+        let newest = cache_dir.join("c.cmmap");
+        for (p, secs) in [(&oldest, 1_700_000_001), (&middle, 1_700_000_002), (&newest, 1_700_000_003)] {
+            fs::write(p, vec![0u8; 100]).unwrap();
+            fs::File::options().write(true).open(p).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        }
+        evict_cache_dir_over_limit(&cache_dir, 200, Some(&newest));
+        assert!(!oldest.exists());
+        assert!(middle.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn store_stats_reports_block_cache_bytes_and_chunks_decompressed() {
+        let ds = Arc::new(MockDataset::new(BandAccessPattern::RandomChunks, &["B01"], None));
+        let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 1024 * 1024 });
+        let key = BlockCacheKey { band_slot: 0, part_idx: 0, block_idx: 0 };
+        let _ = store.cache.get_or_load(key, || {
+            store.stats.record_chunk_decompressed();
+            Ok(Arc::from(vec![1u16; 128]))
+        }).unwrap();
+        let st = store.stats();
+        assert_eq!(st.chunks_decompressed, 1);
+        assert_eq!(st.segments_decompressed, 0);
+        assert_eq!(st.block_cache_bytes, 256);
     }
 }

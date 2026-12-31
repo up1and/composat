@@ -306,6 +306,7 @@ dependencies = [
  "hdf5-reader",
  "hdf5-writer",
  "image-webp",
+ "memmap2",
  "netcdf-reader",
  "png",
  "proj4rs",

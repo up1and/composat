@@ -201,8 +201,8 @@ class ComposatBindingTest(unittest.TestCase):
         for kwargs in (
             {"store_mode": "bogus"},
             {"store_mode": "streaming", "memory_mb": 16},
-            {"store_mode": "streaming", "cache_dir": "/tmp/c"},
-            {"store_mode": "chunk_cached", "cache_dir": "/tmp/c"},
+            {"store_mode": "streaming", "spill_dir": "/tmp/s"},
+            {"store_mode": "chunk_cached", "spill_dir": "/tmp/s"},
         ):
             with self.assertRaises(ValueError):
                 composat.Scene.open(missing, **kwargs)
@@ -302,17 +302,37 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual(s2.store_stats.segments_decompressed, 0)
             self.assertEqual(auto_scene.store_stats().segments_decompressed, 1)
 
-            # Default store_mode="auto" forwards cache_dir and memory_mb to SpillBacked.
-            auto_cache = root / "auto_cache"
-            auto_zero = composat.Scene.open([hsd_path], memory_mb=0, cache_dir=auto_cache)
+            # Default store_mode="auto" forwards spill_dir and memory_mb to SpillBacked.
+            auto_spill = root / "auto_spill"
+            auto_zero = composat.Scene.open([hsd_path], memory_mb=0, spill_dir=auto_spill)
             az1 = auto_zero.render("B13", root / "az1.tif", target_area=area, tile_size=16, format="gray8")
             az2 = auto_zero.render("B13", root / "az2.tif", target_area=area, tile_size=16, format="gray8")
-            self.assertTrue(auto_cache.is_dir())
+            self.assertTrue(auto_spill.is_dir())
             self.assertGreater(az1.store_stats.bytes_spilled, 0)
             self.assertEqual(az1.store_stats.segments_decompressed, 1)
             self.assertEqual(az2.store_stats.segments_decompressed, 0)
             self.assertEqual(auto_zero.store_stats().segments_decompressed, 1)
             self.assertEqual(auto_zero.store_stats().lru_hits, 0)
+
+            # Persistent mmap cache_dir survives across distinct Scene instances.
+            mmap_cache = root / "mmap_cache"
+            cold_scene = composat.Scene.open([hsd_path], cache_dir=mmap_cache)
+            c1 = cold_scene.render("B13", root / "mc1.tif", target_area=area, tile_size=16, format="gray8")
+            self.assertEqual(c1.store_stats.segments_decompressed, 1)
+            self.assertEqual(c1.store_stats.persistent_cache_writes, 1)
+            self.assertEqual(c1.store_stats.persistent_cache_hits, 0)
+            self.assertEqual(c1.store_stats.bytes_spilled, 0)
+
+            warm_scene = composat.Scene.open([hsd_path], cache_dir=mmap_cache)
+            w1 = warm_scene.render("B13", root / "mw1.tif", target_area=area, tile_size=16, format="gray8")
+            self.assertEqual(w1.store_stats.segments_decompressed, 0)
+            self.assertEqual(w1.store_stats.chunks_decompressed, 0)
+            self.assertEqual(w1.store_stats.persistent_cache_writes, 0)
+            self.assertEqual(w1.store_stats.persistent_cache_hits, 1)
+            self.assertEqual(w1.store_stats.bytes_spilled, 0)
+            self.assertIn("block_cache_bytes", w1.store_stats.to_dict())
+            self.assertIn("chunks_decompressed", w1.store_stats.to_dict())
+            self.assertEqual((root / "mc1.tif").read_bytes(), (root / "mw1.tif").read_bytes())
 
             auto_cached = composat.Scene.open([hsd_path], memory_mb=16)
             auto_cached.render("B13", root / "ac1.tif", target_area=area, tile_size=16, format="gray8")

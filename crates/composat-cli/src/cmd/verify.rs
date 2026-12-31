@@ -41,7 +41,10 @@ pub struct VerifyReadArgs {
     /// Memory budget (MiB) used by memory mode or LRU budget in spill/chunk-cached mode.
     #[arg(long, default_value_t = 512)]
     pub memory_limit_mb: usize,
-    /// Optional temporary directory for spill files.
+    /// Optional temporary directory for spill files (removed on exit).
+    #[arg(long)]
+    pub spill_dir: Option<PathBuf>,
+    /// Optional persistent mmap cache directory for reusing decoded bands across runs.
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
     /// Repeat a full row-window pass twice in spill/memory mode to confirm zero re-decompression.
@@ -136,19 +139,19 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
     let store_mode = match args.mode {
         BandStoreMode::MemoryBounded { .. } => BandStoreMode::MemoryBounded {
             max_memory_bytes: budget_bytes,
-            spill_dir: args.cache_dir,
+            spill_dir: args.spill_dir,
         },
         BandStoreMode::ChunkCached { .. } => BandStoreMode::ChunkCached { lru_budget_bytes },
         BandStoreMode::Auto { .. } if ds.access_pattern() == BandAccessPattern::RandomChunks => {
             BandStoreMode::ChunkCached { lru_budget_bytes }
         }
         BandStoreMode::Auto { .. } | BandStoreMode::SpillBacked { .. } => {
-            BandStoreMode::SpillBacked { cache_dir: args.cache_dir, lru_budget_bytes }
+            BandStoreMode::SpillBacked { spill_dir: args.spill_dir, lru_budget_bytes }
         }
     };
     let mode_label = format!("{store_mode:?}");
 
-    let store = BandStore::new(ds, store_mode);
+    let store = BandStore::with_cache_dir(ds, store_mode, args.cache_dir);
     let band_src = store.open_band(&args.band)?;
     let lut = band_src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)?;
     let mut phys_buf = vec![0.0f32; width * args.strip_rows];
@@ -410,6 +413,7 @@ mod tests {
             mode: BandStoreMode::auto(),
             strip_rows: 0,
             memory_limit_mb: 512,
+            spill_dir: None,
             cache_dir: None,
             repeat: false,
         };

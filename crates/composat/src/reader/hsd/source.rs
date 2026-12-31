@@ -15,13 +15,15 @@ use crate::reader::hsd::discovery::BandSegments;
 use crate::reader::hsd::header::skip_exact;
 use crate::reader::{validate_read_rect, BandAccessPattern, BandSource};
 use crate::store::{
-    AtomicStoreStats, BandStoreContext, BlockCacheKey, SegmentRing, SharedBlockCache,
-    TieredBacking, CACHE_BLOCK_ROWS,
+    evict_cache_dir_over_limit, AtomicStoreStats, BandStoreContext, BlockCacheKey,
+    PersistentCacheKey, PersistentU16Mmap, SegmentRing, SharedBlockCache, TieredBacking,
+    CACHE_BLOCK_ROWS,
 };
 
 enum SegmentState {
     Unloaded,
     RawDat { file: File, data_offset: u64, byte_order: ByteOrder },
+    MmapCache(Arc<PersistentU16Mmap>),
     InMemory { data: Arc<[u16]>, bytes: usize, is_ring: bool },
     SpillFile { _temp: NamedTempFile, file: File },
 }
@@ -190,6 +192,34 @@ impl HsdBandInner {
             return Ok(());
         }
 
+        if let Some(cache_dir) = self.backing.cache_dir.as_deref() {
+            let key = PersistentCacheKey::from_source(&seg.path, &self.meta.key, "hsd_seg")?;
+            if let Some(mmap) = PersistentU16Mmap::open_valid(cache_dir, &key, width, lines) {
+                self.stats.record_persistent_cache_hit();
+                let mut guard = slot.state.write().map_err(|_| ComposatError::Store("segment state rwlock poisoned".to_string()))?;
+                *guard = SegmentState::MmapCache(Arc::new(mmap));
+                return Ok(());
+            }
+            let mmap = PersistentU16Mmap::create_streaming(cache_dir, &key, width, lines, |wr| {
+                decompress_segment_into(
+                    &seg.path,
+                    data_offset,
+                    byte_order,
+                    data_bytes,
+                    &self.cancelled,
+                    |chunk| wr.write_bytes(chunk),
+                )
+            })?;
+            if let Some(max_bytes) = self.backing.max_cache_bytes {
+                evict_cache_dir_over_limit(cache_dir, max_bytes, Some(&cache_dir.join(&key.filename)));
+            }
+            self.stats.record_segment_decompressed();
+            self.stats.record_persistent_cache_write();
+            let mut guard = slot.state.write().map_err(|_| ComposatError::Store("segment state rwlock poisoned".to_string()))?;
+            *guard = SegmentState::MmapCache(Arc::new(mmap));
+            return Ok(());
+        }
+
         if self.backing.in_memory_budget_bytes > 0 {
             if let Some(reservation) = self.stats.try_reserve_memory(data_bytes, self.backing.in_memory_budget_bytes) {
                 let data = decompress_segment_to_memory(&seg.path, data_offset, byte_order, width * lines, &self.cancelled)?;
@@ -278,6 +308,15 @@ impl BandSource for HsdBandSource {
                         drop(guard);
                         inner.ensure_segment_loaded(seg_idx)?;
                     }
+                    SegmentState::MmapCache(mmap) => {
+                        let mmap = Arc::clone(mmap);
+                        drop(guard);
+                        for r in 0..rows {
+                            let dst_off = (dst_row_start + r) * w;
+                            mmap.read_row_slice(local_start + r, width, x, &mut dst[dst_off..dst_off + w]);
+                        }
+                        break;
+                    }
                     SegmentState::InMemory { data, is_ring, .. } => {
                         let data = Arc::clone(data);
                         let record_hit = *is_ring;
@@ -318,18 +357,18 @@ impl BandSource for HsdBandSource {
     }
 }
 
-fn create_spill_temp(cache_dir: Option<&Path>) -> Result<NamedTempFile> {
+fn create_spill_temp(spill_dir: Option<&Path>) -> Result<NamedTempFile> {
     let mut temp_builder = TempFileBuilder::new();
     temp_builder.prefix("composat_seg_").suffix(".bin");
-    let temp = match cache_dir {
+    let temp = match spill_dir {
         Some(dir) => { std::fs::create_dir_all(dir)?; temp_builder.tempfile_in(dir)? }
         None => temp_builder.tempfile()?,
     };
     Ok(temp)
 }
 
-fn write_u16_slice_to_spill(data: &[u16], cache_dir: Option<&Path>) -> Result<(NamedTempFile, File)> {
-    let temp = create_spill_temp(cache_dir)?;
+fn write_u16_slice_to_spill(data: &[u16], spill_dir: Option<&Path>) -> Result<(NamedTempFile, File)> {
+    let temp = create_spill_temp(spill_dir)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, temp.reopen()?);
     let mut buf = Vec::with_capacity(256 * 1024);
     for chunk in data.chunks(128 * 1024) {
@@ -406,10 +445,10 @@ fn decompress_segment_to_spill(
     data_offset: u64,
     byte_order: ByteOrder,
     expected_bytes: usize,
-    cache_dir: Option<&Path>,
+    spill_dir: Option<&Path>,
     cancelled: &AtomicBool,
 ) -> Result<(NamedTempFile, File)> {
-    let temp = create_spill_temp(cache_dir)?;
+    let temp = create_spill_temp(spill_dir)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, temp.reopen()?);
     decompress_segment_into(path, data_offset, byte_order, expected_bytes, cancelled, |chunk| {
         writer.write_all(chunk)?;
