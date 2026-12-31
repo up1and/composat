@@ -1,5 +1,9 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+use quick_cache::sync::{Cache as QuickCache, DefaultLifecycle, GuardResult};
+use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::band::{BandKey, CalibMode, CalibrationLut, CalibrationTarget};
 use crate::error::{ComposatError, Result};
@@ -618,6 +622,13 @@ impl TileCoordMap {
     #[inline]
     pub fn src_bounds(&self) -> Option<TileRect> { self.src_bounds }
 
+    /// Approximate heap and inline byte footprint of this coordinate map.
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + (self.local_cols.capacity() + self.local_lines.capacity()) * std::mem::size_of::<f32>()
+    }
+
     /// Return the mapped source `(col, line)` for destination tile pixel `(lx, ly)`, or `None` if outside coverage.
     #[inline]
     pub fn src_pixel_at(&self, lx: usize, ly: usize) -> Option<(f64, f64)> {
@@ -631,6 +642,216 @@ impl TileCoordMap {
             return None;
         }
         Some((bounds.x as f64 + lc as f64, bounds.y as f64 + self.local_lines[idx] as f64))
+    }
+}
+
+/// Default byte budget (128 MiB) for the shared `TileCoordMapCache`.
+pub const DEFAULT_COORD_MAP_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Hit/miss counters for [`TileCoordMapCache`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoordMapCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct CoordMapCacheKey {
+    src_fp: u128,
+    dst_fp: u128,
+    tile: TileRect,
+}
+
+fn area_fingerprint(area: &AreaDefinition) -> u128 {
+    use crate::geo::CrsDescriptor;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+        h1 = (h1 ^ 0xff).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = (h2 ^ 0xff).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    };
+    let norm_f64 = |v: f64| if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+
+    feed(&area.width().to_le_bytes());
+    feed(&area.height().to_le_bytes());
+    for e in area.extent() {
+        feed(&norm_f64(e).to_le_bytes());
+    }
+    match area.projection().crs_descriptor() {
+        CrsDescriptor::GeographicWgs84 => feed(&[1]),
+        CrsDescriptor::WebMercator => feed(&[2]),
+        CrsDescriptor::Geostationary { lon_0, h, a, b, sweep } => {
+            feed(&[3, sweep as u8]);
+            for v in [lon_0, h, a, b] { feed(&norm_f64(v).to_le_bytes()); }
+        }
+        CrsDescriptor::Proj4 { proj4, epsg, is_geographic } => {
+            feed(&[4, is_geographic as u8]);
+            feed(&epsg.unwrap_or(0).to_le_bytes());
+            feed(proj4.as_bytes());
+        }
+    }
+    (u128::from(h1) << 64) | u128::from(h2)
+}
+
+#[derive(Clone, Default)]
+struct CoordMapWeighter;
+
+impl Weighter<CoordMapCacheKey, Arc<TileCoordMap>> for CoordMapWeighter {
+    #[inline]
+    fn weight(&self, _key: &CoordMapCacheKey, val: &Arc<TileCoordMap>) -> u64 {
+        val.estimated_bytes().max(1) as u64
+    }
+}
+
+type CoordMapQuickCache = QuickCache<CoordMapCacheKey, Arc<TileCoordMap>, CoordMapWeighter>;
+
+/// Bounded, thread-safe, single-flight cache of inverse-projection [`TileCoordMap`]s
+/// shared across renders and fused batches on a `Scene`.
+pub struct TileCoordMapCache {
+    budget_bytes: usize,
+    cache: Option<CoordMapQuickCache>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl std::fmt::Debug for TileCoordMapCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileCoordMapCache")
+            .field("budget_bytes", &self.budget_bytes)
+            .field("enabled", &self.is_enabled())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl TileCoordMapCache {
+    /// Construct a cache bounded to `budget_bytes`. A budget of `0` disables caching.
+    pub fn new(budget_bytes: usize) -> Self {
+        let cache = (budget_bytes > 0).then(|| {
+            let target_shards = (budget_bytes / (32 * 1024 * 1024)).clamp(1, 4);
+            let shards = 1usize << (usize::BITS - 1 - target_shards.leading_zeros());
+            let estimated_items = (budget_bytes / (2 * 1024 * 1024)).max(shards * 4);
+            let options = OptionsBuilder::new()
+                .shards(shards)
+                .estimated_items_capacity(estimated_items)
+                .weight_capacity(budget_bytes as u64)
+                .build()
+                .expect("valid quick_cache options");
+            QuickCache::with_options(
+                options,
+                CoordMapWeighter,
+                DefaultHashBuilder::default(),
+                DefaultLifecycle::default(),
+            )
+        });
+        Self {
+            budget_bytes,
+            cache,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Construct a cache using [`DEFAULT_COORD_MAP_CACHE_BYTES`].
+    #[inline]
+    pub fn with_default_budget() -> Self {
+        Self::new(DEFAULT_COORD_MAP_CACHE_BYTES)
+    }
+
+    #[inline]
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    #[inline]
+    pub fn stats(&self) -> CoordMapCacheStats {
+        CoordMapCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drop all cached coordinate maps and reset hit/miss counters.
+    pub fn clear(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+    }
+
+    /// Compute a collision-resistant 128-bit grid fingerprint for `area` without retaining clones.
+    #[inline]
+    pub fn intern_area(&self, area: &AreaDefinition) -> u128 {
+        area_fingerprint(area)
+    }
+
+    /// Look up or compute the `TileCoordMap` for precomputed `(src_fp, dst_fp, tile)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_compute_with_ids(
+        &self,
+        src_fp: u128,
+        dst_fp: u128,
+        src_area: &AreaDefinition,
+        dst_area: &AreaDefinition,
+        tile: TileRect,
+        method: ResampleMethod,
+        scratch: &mut ResampleScratch,
+    ) -> Result<Arc<TileCoordMap>> {
+        let Some(cache) = &self.cache else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let mut map = TileCoordMap::empty();
+            map.compute_into_with_scratch(src_area, dst_area, tile, method, scratch)?;
+            return Ok(Arc::new(map));
+        };
+        let key = CoordMapCacheKey { src_fp, dst_fp, tile };
+        match cache.get_value_or_guard(&key, None) {
+            GuardResult::Value(val) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Ok(val)
+            }
+            GuardResult::Guard(guard) => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                let mut map = TileCoordMap::empty();
+                map.compute_into_with_scratch(src_area, dst_area, tile, method, scratch)?;
+                let arc = Arc::new(map);
+                if arc.estimated_bytes() <= self.budget_bytes {
+                    let _ = guard.insert(Arc::clone(&arc));
+                }
+                Ok(arc)
+            }
+            GuardResult::Timeout => {
+                unreachable!("get_value_or_guard without timeout cannot time out")
+            }
+        }
+    }
+
+    /// Intern `src_area` and `dst_area` and return a cached or freshly computed `TileCoordMap`.
+    pub fn get_or_compute(
+        &self,
+        src_area: &AreaDefinition,
+        dst_area: &AreaDefinition,
+        tile: TileRect,
+        method: ResampleMethod,
+    ) -> Result<Arc<TileCoordMap>> {
+        if !self.is_enabled() {
+            let mut scratch = ResampleScratch::new();
+            return self.get_or_compute_with_ids(0, 0, src_area, dst_area, tile, method, &mut scratch);
+        }
+        let src_id = self.intern_area(src_area);
+        let dst_id = self.intern_area(dst_area);
+        let mut scratch = ResampleScratch::new();
+        self.get_or_compute_with_ids(src_id, dst_id, src_area, dst_area, tile, method, &mut scratch)
     }
 }
 
@@ -1387,5 +1608,63 @@ mod tests {
                 .unwrap();
         map.compute_into_with_scratch(&src_area, &off_area, TileRect::new(0, 0, 128, 128), ResampleMethod::Bilinear, &mut scratch).unwrap();
         assert!(map.src_bounds().is_none());
+    }
+
+    #[test]
+    fn tile_coord_map_cache_reuses_entries_and_respects_budget() {
+        let src_a = AreaDefinition::from_lonlat_bbox("src_a", "EPSG:4326", [100.0, 0.0, 150.0, 50.0], 256, 256).unwrap();
+        let src_a_dup = AreaDefinition::from_lonlat_bbox("src_a_dup", "EPSG:4326", [100.0, 0.0, 150.0, 50.0], 256, 256).unwrap();
+        let dst = AreaDefinition::from_lonlat_bbox("dst", "EPSG:4326", [110.0, 10.0, 140.0, 40.0], 64, 64).unwrap();
+        let tile = TileRect::new(0, 0, 32, 32);
+
+        // Basic hit/miss and equivalent `is_same_grid` reuse.
+        let cache = TileCoordMapCache::new(1024 * 1024);
+        assert!(cache.is_enabled());
+        assert_eq!(cache.budget_bytes(), 1024 * 1024);
+        let m1 = cache.get_or_compute(&src_a, &dst, tile, ResampleMethod::Bilinear).unwrap();
+        let m2 = cache.get_or_compute(&src_a_dup, &dst, tile, ResampleMethod::Bilinear).unwrap();
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert_eq!(cache.stats(), CoordMapCacheStats { hits: 1, misses: 1 });
+
+        // Concurrent single-flight deduplication returns the same Arc with one miss.
+        cache.clear();
+        assert_eq!(cache.stats(), CoordMapCacheStats { hits: 0, misses: 0 });
+        let shared_cache = Arc::new(TileCoordMapCache::new(1024 * 1024));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let c = Arc::clone(&shared_cache);
+                let b = Arc::clone(&barrier);
+                let s = src_a.clone();
+                let d = dst.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    c.get_or_compute(&s, &d, tile, ResampleMethod::Bilinear).unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for r in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], r));
+        }
+        assert_eq!(shared_cache.stats(), CoordMapCacheStats { hits: 3, misses: 1 });
+
+        // Eviction under a tight 1-entry budget (1 shard).
+        let entry_bytes = m1.estimated_bytes();
+        let tiny = TileCoordMapCache::new(entry_bytes + 64);
+        let t0 = TileRect::new(0, 0, 32, 32);
+        let t1 = TileRect::new(32, 0, 32, 32);
+        let _ = tiny.get_or_compute(&src_a, &dst, t0, ResampleMethod::Bilinear).unwrap();
+        let _ = tiny.get_or_compute(&src_a, &dst, t1, ResampleMethod::Bilinear).unwrap();
+        let _ = tiny.get_or_compute(&src_a, &dst, t0, ResampleMethod::Bilinear).unwrap();
+        assert_eq!(tiny.stats().misses, 3, "t0 should have been evicted by t1");
+
+        // Zero budget bypasses cache.
+        let disabled = TileCoordMapCache::new(0);
+        assert!(!disabled.is_enabled());
+        let d1 = disabled.get_or_compute(&src_a, &dst, t0, ResampleMethod::Bilinear).unwrap();
+        let d2 = disabled.get_or_compute(&src_a, &dst, t0, ResampleMethod::Bilinear).unwrap();
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        assert_eq!(disabled.stats(), CoordMapCacheStats { hits: 0, misses: 2 });
     }
 }

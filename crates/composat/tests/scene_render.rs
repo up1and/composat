@@ -418,3 +418,134 @@ fn test_scene_native_resolution() {
     let full = Scene::from_hsd_dir(&hsd_dir).unwrap().with_recipes_from_file(&custom_recipe).unwrap();
     assert_eq!((full.native_resolution("B03").unwrap(), full.native_resolution("true_color").unwrap(), full.native_resolution("dust_1k").unwrap()), (500, 500, 1000));
 }
+
+#[test]
+fn test_scene_render_batch_fused_parity_and_coord_map_cache() {
+    use composat::{BatchRenderJob, CoordMapCacheStats};
+
+    let tmp = TempDir::new().unwrap();
+    let (hsd_dir, out_dir) = (tmp.path().join("hsd"), tmp.path().join("out"));
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Coarser 550x240 Himawari-like IR4 scene (single segment per band) for fast EPSG:4326 reprojection.
+    let (w, h) = (550u16, 240u16);
+    let cfac_lfac = 2_046_627u32;
+    let coff_loff = 275.5f32;
+    for (band_num, wl, base_count) in [(7u16, 3.885, 900u16), (11, 8.59, 1050), (13, 10.407, 1200), (15, 12.38, 1350)] {
+        let mut pixels = Vec::with_capacity((w as usize) * (h as usize));
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                pixels.push(base_count + ((y % 12) * 40 + (x % 20) * 8) as u16);
+            }
+        }
+        write_synth_ir_seg_bz2(
+            &hsd_dir,
+            &format!("B{band_num:02}_S0101.DAT.bz2"),
+            band_num,
+            wl,
+            w,
+            h,
+            1,
+            1,
+            1,
+            cfac_lfac,
+            coff_loff,
+            -0.005,
+            18.0,
+            &pixels,
+        );
+    }
+
+    let area_a = AreaDefinition::from_lonlat_bbox("area_a", "EPSG:4326", [130.0, 22.0, 150.0, 38.0], 64, 48).unwrap();
+    let area_b = AreaDefinition::from_lonlat_bbox("area_b", "EPSG:4326", [132.0, 24.0, 148.0, 36.0], 48, 36).unwrap();
+    let tiled = TiffLayout::Tiled { tile_width: 32, tile_height: 32 }; // 2x2 = 4 tiles on area_a
+    let tile_count_a = 4u64;
+
+    let opts_a = RenderOptions {
+        target_area: Some(area_a.clone()),
+        layout: tiled,
+        compression: Compression::Deflate,
+        threads: 2,
+        ..Default::default()
+    };
+    let opts_a_cog = RenderOptions { cog: true, ..opts_a.clone() };
+    let opts_b = RenderOptions { target_area: Some(area_b), ..opts_a.clone() };
+
+    let batch_scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    assert_eq!(batch_scene.coord_map_cache_stats(), CoordMapCacheStats { hits: 0, misses: 0 });
+
+    let batch_jobs = vec![
+        BatchRenderJob::new("dust", out_dir.join("batch_dust_cog.tif"), opts_a_cog.clone()),
+        BatchRenderJob::new("ash", out_dir.join("batch_ash.tif"), opts_a.clone()),
+        BatchRenderJob::new("night_microphysics", out_dir.join("batch_night.tif"), opts_a.clone()),
+        BatchRenderJob::new("B13", out_dir.join("batch_b13.tif"), opts_a.clone()),
+    ];
+    let batch_reports = batch_scene.render_batch(&batch_jobs).unwrap();
+    assert_eq!(batch_reports.len(), 4);
+    assert_eq!(batch_reports[0].overview_count, 1);
+    assert_eq!(batch_reports[3].pixel_format, PixelFormat::Gray8 { nodata: 0 });
+    assert_eq!(
+        batch_scene.coord_map_cache_stats(),
+        CoordMapCacheStats { hits: 0, misses: tile_count_a },
+        "fused 4-composite batch must compute each tile coord map only once"
+    );
+
+    // Follow-up single render on the same target_area must hit the cached TileCoordMaps.
+    let followup = out_dir.join("followup_dust.tif");
+    batch_scene.render("dust", &followup, &opts_a).unwrap();
+    assert_eq!(
+        batch_scene.coord_map_cache_stats(),
+        CoordMapCacheStats { hits: tile_count_a, misses: tile_count_a }
+    );
+
+    // Bit-exact parity against fresh individual renders.
+    let ref_scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    for (idx, (comp, opts)) in [
+        ("dust", &opts_a_cog),
+        ("ash", &opts_a),
+        ("night_microphysics", &opts_a),
+        ("B13", &opts_a),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ref_path = out_dir.join(format!("ref_{idx}_{comp}.tif"));
+        ref_scene.render(comp, &ref_path, opts).unwrap();
+        assert_eq!(
+            decode_u8_tiff(&batch_reports[idx].output_path),
+            decode_u8_tiff(&ref_path),
+            "fused batch pixel mismatch for {comp}"
+        );
+    }
+
+    // clear_cache() resets coord_map_cache_stats().
+    batch_scene.clear_cache();
+    assert_eq!(batch_scene.coord_map_cache_stats(), CoordMapCacheStats { hits: 0, misses: 0 });
+
+    // Mixed-grid batch preserves original report order and matches individual renders.
+    let mixed_jobs = vec![
+        BatchRenderJob::new("dust", out_dir.join("mixed_0_dust_a.tif"), opts_a.clone()),
+        BatchRenderJob::new("ash", out_dir.join("mixed_1_ash_b.tif"), opts_b.clone()),
+        BatchRenderJob::new("B13", out_dir.join("mixed_2_b13_a.tif"), opts_a.clone()),
+    ];
+    let mixed_reports = batch_scene.render_batch(&mixed_jobs).unwrap();
+    assert_eq!(
+        mixed_reports.iter().map(|r| r.composite.as_str()).collect::<Vec<_>>(),
+        vec!["dust", "ash", "B13"]
+    );
+    assert_eq!((mixed_reports[0].width, mixed_reports[1].width, mixed_reports[2].width), (64, 48, 64));
+    let ref_ash_b = out_dir.join("ref_ash_b.tif");
+    ref_scene.render("ash", &ref_ash_b, &opts_b).unwrap();
+    assert_eq!(decode_u8_tiff(&mixed_reports[1].output_path), decode_u8_tiff(&ref_ash_b));
+    assert_eq!(decode_u8_tiff(&mixed_reports[2].output_path), decode_u8_tiff(&batch_reports[3].output_path));
+
+    // Fail-fast batch validation: invalid 2nd job fails before creating the 1st job's output file.
+    let first_out = out_dir.join("must_not_exist.tif");
+    let invalid_jobs = vec![
+        BatchRenderJob::new("dust", &first_out, opts_a.clone()),
+        BatchRenderJob::new("does_not_exist", out_dir.join("bad.tif"), opts_a),
+    ];
+    assert!(batch_scene.render_batch(&invalid_jobs).is_err());
+    assert!(!first_out.exists(), "fail-fast validation must prevent creating earlier outputs");
+}

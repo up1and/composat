@@ -149,5 +149,25 @@ class Scene:
         allow_sharpen: bool = True,
         threads: int = 0,
     ) -> RenderReport: ...
+    def render_batch(
+        self,
+        jobs: Sequence[tuple[str, PathLike]],
+        *,
+        target_area: AreaDefinition | None = None,
+        native_resolution_m: int | None = None,
+        output_format: str | None = None,
+        cog: bool = False,
+        tile_size: int = 512,
+        stripped_rows: int | None = None,
+        compression: str = "deflate",
+        format: str = "auto",
+        nodata: int = 0,
+        bigtiff: str = "auto",
+        resample: str = "bilinear",
+        calib: str = "nominal",
+        rayleigh: str = "lut_required",
+        allow_sharpen: bool = True,
+        threads: int = 0,
+    ) -> list[RenderReport]: ...
     def clear_cache(self) -> None: ...
     def store_stats(self) -> StoreStats: ...

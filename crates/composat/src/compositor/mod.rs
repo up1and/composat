@@ -5,6 +5,8 @@ mod true_color;
 
 pub use background::NightBackground;
 
+use std::borrow::Cow;
+
 use crate::band::BandKey;
 use crate::enhancer::{encode_rgb_tile, encode_scalar_tile, PixelFormat};
 use crate::error::{ComposatError, Result};
@@ -15,7 +17,7 @@ use crate::recipe::{ChannelExpr, ChannelSpec, CompositeKind, CompositeRecipe, Mo
 /// Lightweight borrowed lookup of calibrated `f32` tile planes keyed by `BandKey`.
 #[derive(Clone, Debug, Default)]
 pub struct BandTileMap<'a> {
-    entries: Vec<(BandKey, &'a [f32])>,
+    entries: Vec<(Cow<'a, BandKey>, &'a [f32])>,
 }
 
 impl<'a> BandTileMap<'a> {
@@ -23,13 +25,29 @@ impl<'a> BandTileMap<'a> {
 
     #[inline]
     pub fn insert(&mut self, band: BandKey, data: &'a [f32]) {
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &band) { *existing = data; }
-        else { self.entries.push((band, data)); }
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k.as_ref() == &band) {
+            *existing = data;
+        } else {
+            self.entries.push((Cow::Owned(band), data));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_ref(&mut self, band: &'a BandKey, data: &'a [f32]) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k.as_ref() == band) {
+            *existing = data;
+        } else {
+            self.entries.push((Cow::Borrowed(band), data));
+        }
     }
 
     #[inline]
     pub fn get(&self, band: &BandKey) -> Result<&'a [f32]> {
-        self.entries.iter().find(|(k, _)| k == band).map(|(_, data)| *data).ok_or_else(|| ComposatError::BandNotFound(band.clone()))
+        self.entries
+            .iter()
+            .find(|(k, _)| k.as_ref() == band)
+            .map(|(_, data)| *data)
+            .ok_or_else(|| ComposatError::BandNotFound(band.clone()))
     }
 }
 

@@ -15,8 +15,10 @@ use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
 use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
-use crate::resample::ResampleMethod;
-use crate::scheduler::{resolve_thread_count, ScheduleOptions, TileScheduler};
+use crate::resample::{CoordMapCacheStats, ResampleMethod, TileCoordMapCache};
+use crate::scheduler::{
+    resolve_thread_count, BatchCompositeTarget, BatchScheduleOptions, TileScheduler,
+};
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
     BigTiffMode, CogOptions, CogWriter, Compression, GeoTiffOptions, GeoTiffWriter, ImageWriter,
@@ -291,6 +293,52 @@ fn classify_sensor_file(path: &Path) -> Result<SensorKind> {
     }
 }
 
+/// Single job entry for [`Scene::render_batch`].
+#[derive(Clone, Debug)]
+pub struct BatchRenderJob {
+    pub composite: String,
+    pub output_path: PathBuf,
+    pub options: RenderOptions,
+}
+
+impl BatchRenderJob {
+    pub fn new(
+        composite: impl Into<String>,
+        output_path: impl Into<PathBuf>,
+        options: RenderOptions,
+    ) -> Self {
+        Self {
+            composite: composite.into(),
+            output_path: output_path.into(),
+            options,
+        }
+    }
+}
+
+/// Maximum total memory budgeted to concurrent full-frame buffered writers
+/// (`Webp` / `NetCdf`) within a single fused `Scene::render_batch` group (256 MiB).
+const MAX_FUSED_FRAME_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+pub struct PreparedBatch {
+    jobs: Vec<BatchRenderJob>,
+    plans: Vec<ValidatedRenderPlan>,
+    frame_buf_bytes: Vec<usize>,
+    validate_elapsed: Duration,
+}
+
+impl PreparedBatch {
+    #[inline]
+    pub fn len(&self) -> usize { self.jobs.len() }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.jobs.is_empty() }
+
+    #[inline]
+    pub fn uses_rayleigh(&self, idx: usize) -> bool {
+        self.plans.get(idx).is_some_and(|p| p.rayleigh_set.is_some())
+    }
+}
+
 /// High-level scene orchestrator managing dataset discovery, recipe overrides,
 /// adaptive `BandStore` lifecycle & cross-call cache reuse, and composite rendering.
 pub struct Scene {
@@ -298,6 +346,7 @@ pub struct Scene {
     store_mode: BandStoreMode,
     cached_store: Mutex<Option<Arc<BandStore>>>,
     rayleigh_cache: Mutex<HashMap<(String, RayleighMode, BandKey), RayleighSource>>,
+    coord_map_cache: Arc<TileCoordMapCache>,
     thread_pool: CachedThreadPool,
     lut_dir: Option<PathBuf>,
     night_background: Option<Arc<NightBackground>>,
@@ -380,6 +429,7 @@ impl Scene {
             store_mode: BandStoreMode::auto(),
             cached_store: Mutex::new(None),
             rayleigh_cache: Mutex::new(HashMap::new()),
+            coord_map_cache: Arc::new(TileCoordMapCache::with_default_budget()),
             thread_pool: CachedThreadPool::new(),
             lut_dir: None,
             night_background: None,
@@ -433,8 +483,8 @@ impl Scene {
         Ok(recipe.default_native_resolution_m_for(self.dataset.as_ref()))
     }
 
-    /// Release the persistent `BandStore` and cached Rayleigh LUTs, dropping LRU blocks
-    /// and spill tempfiles. The shared Rayon thread pool stays alive until `Scene` drop.
+    /// Release the persistent `BandStore`, cached Rayleigh LUTs, and cached `TileCoordMap`s,
+    /// dropping LRU blocks and spill tempfiles. The shared Rayon thread pool stays alive until `Scene` drop.
     pub fn clear_cache(&self) {
         if let Ok(mut guard) = self.cached_store.lock() {
             *guard = None;
@@ -442,6 +492,12 @@ impl Scene {
         if let Ok(mut guard) = self.rayleigh_cache.lock() {
             guard.clear();
         }
+        self.coord_map_cache.clear();
+    }
+
+    /// Snapshot cumulative hit/miss counters for the shared inverse-projection `TileCoordMapCache`.
+    pub fn coord_map_cache_stats(&self) -> CoordMapCacheStats {
+        self.coord_map_cache.stats()
     }
 
     fn load_rayleigh_set(&self, bands: &[BandKey], atmosphere: &str, mode: RayleighMode, wavelengths_um: &[(BandKey, f64)]) -> Result<Arc<RayleighBandSet>> {
@@ -573,60 +629,189 @@ impl Scene {
         output_path: impl AsRef<Path>,
         options: &RenderOptions,
     ) -> Result<RenderReport> {
-        let t_total = Instant::now();
-        let out_path = output_path.as_ref();
-        let output_format = Self::resolve_output_format(out_path, options)?;
-        let plan = ValidatedRenderPlan::build(self, composite, options, output_format)?;
+        let mut reports = self.render_batch(&[BatchRenderJob::new(
+            composite,
+            output_path.as_ref(),
+            options.clone(),
+        )])?;
+        Ok(reports.pop().expect("single-job batch returns one RenderReport"))
+    }
+
+    /// Validate all batch jobs once up front without creating any output files or directories.
+    pub fn prepare_batch(&self, jobs: &[BatchRenderJob]) -> Result<PreparedBatch> {
+        let t_validate = Instant::now();
+        let mut plans = Vec::with_capacity(jobs.len());
+        let mut frame_buf_bytes = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let output_format = Self::resolve_output_format(&job.output_path, &job.options)?;
+            let plan = ValidatedRenderPlan::build(self, &job.composite, &job.options, output_format)?;
+            let buf_bytes = match plan.writer {
+                WriterPlan::Webp | WriterPlan::NetCdf { .. } => plan
+                    .target_area
+                    .width()
+                    .saturating_mul(plan.target_area.height())
+                    .saturating_mul(plan.format.bytes_per_pixel()),
+                WriterPlan::GeoTiff(_) | WriterPlan::Cog(_) | WriterPlan::Png { .. } => 0,
+            };
+            frame_buf_bytes.push(buf_bytes);
+            plans.push(plan);
+        }
+        Ok(PreparedBatch {
+            jobs: jobs.to_vec(),
+            plans,
+            frame_buf_bytes,
+            validate_elapsed: t_validate.elapsed(),
+        })
+    }
+
+    /// Validate all jobs up front and render compatible jobs in fused multi-composite passes
+    /// sharing `TileCoordMap`s, calibrated band planes, and angle buffers.
+    ///
+    /// Reports are returned in the exact same order as `jobs`.
+    pub fn render_batch(&self, jobs: &[BatchRenderJob]) -> Result<Vec<RenderReport>> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prepared = self.prepare_batch(jobs)?;
+        self.render_prepared_batch(prepared)
+    }
+
+    /// Execute a previously validated [`PreparedBatch`] without re-parsing recipes.
+    pub fn render_prepared_batch(&self, prepared: PreparedBatch) -> Result<Vec<RenderReport>> {
+        let PreparedBatch { jobs, plans, frame_buf_bytes, validate_elapsed } = prepared;
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Partition compatible jobs into fused groups without exceeding the in-memory frame buffer cap
+        // or placing duplicate output paths in the same pass.
+        struct FusedGroup {
+            indices: Vec<usize>,
+            frame_bytes: usize,
+        }
+        let mut groups: Vec<FusedGroup> = Vec::new();
+        for idx in 0..jobs.len() {
+            let job = &jobs[idx];
+            let plan = &plans[idx];
+            let need_bytes = frame_buf_bytes[idx];
+            let found = groups.iter_mut().find(|g| {
+                let rep_idx = g.indices[0];
+                let rep_job = &jobs[rep_idx];
+                let rep_plan = &plans[rep_idx];
+                rep_plan.target_area.is_same_grid(&plan.target_area)
+                    && rep_plan.layout == plan.layout
+                    && rep_job.options.resample_method == job.options.resample_method
+                    && rep_job.options.threads == job.options.threads
+                    && g.indices
+                        .iter()
+                        .all(|&member| jobs[member].output_path != job.output_path)
+                    && (need_bytes == 0
+                        || g.frame_bytes.saturating_add(need_bytes) <= MAX_FUSED_FRAME_BUFFER_BYTES)
+            });
+            if let Some(group) = found {
+                group.frame_bytes = group.frame_bytes.saturating_add(need_bytes);
+                group.indices.push(idx);
+            } else {
+                groups.push(FusedGroup {
+                    indices: vec![idx],
+                    frame_bytes: need_bytes,
+                });
+            }
+        }
 
         let store = self.get_or_init_store()?;
-        let thread_pool = Some(self.thread_pool.get_or_init(options.threads)?);
-        let sched_opts = ScheduleOptions {
-            layout: plan.layout,
-            resample_method: options.resample_method,
-            format: plan.format,
-            threads: options.threads,
-            calib_mode: options.calib_mode,
-            rayleigh_mode: options.rayleigh_mode,
-            lut_dir: self.lut_dir.clone(),
-            rayleigh_set: plan.rayleigh_set.clone(),
-            thread_pool,
-            allow_sharpen: options.allow_sharpen,
-            angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
-            night_background: self.night_background.clone(),
-        };
+        let mut reports: Vec<Option<RenderReport>> = vec![None; jobs.len()];
+        let per_job_validate = validate_elapsed / (jobs.len() as u32);
 
-        let (writer, bigtiff_flag, overview_count) = plan.create_writer(out_path, composite, self)?;
-        let scene_prepare = t_total.elapsed();
-        let store_before = store.stats();
-        let stats = TileScheduler::render_composite(
-            store.as_ref(),
-            &plan.recipe,
-            &plan.target_area,
-            writer,
-            sched_opts,
-        )?;
-        let timings = RenderTimings {
-            prepare: scene_prepare + stats.prepare_elapsed,
-            render: stats.render_elapsed,
-            finalize: stats.finalize_elapsed,
-            total: t_total.elapsed(),
-        };
-        Ok(RenderReport {
-            composite: composite.to_string(),
-            output_path: out_path.to_path_buf(),
-            output_format: plan.output_format,
-            pixel_format: plan.format,
-            width: plan.target_area.width(),
-            height: plan.target_area.height(),
-            file_bytes: std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0),
-            is_bigtiff: bigtiff_flag.load(Ordering::Relaxed),
-            overview_count,
-            tiles_written: stats.tiles_written,
-            used_analytic_rayleigh: stats.used_analytic_rayleigh,
-            sharpened: stats.sharpened,
-            timings,
-            store_stats: store.stats().delta_since(store_before),
-        })
+        for group in groups {
+            let t_group = Instant::now();
+            let rep_idx = group.indices[0];
+            let rep_job = &jobs[rep_idx];
+            let rep_plan = &plans[rep_idx];
+            let thread_pool = Some(self.thread_pool.get_or_init(rep_job.options.threads)?);
+
+            let mut targets = Vec::with_capacity(group.indices.len());
+            let mut bigtiff_flags = Vec::with_capacity(group.indices.len());
+            let mut overview_counts = Vec::with_capacity(group.indices.len());
+            for &idx in &group.indices {
+                let job = &jobs[idx];
+                let plan = &plans[idx];
+                let (writer, bigtiff_flag, overview_count) =
+                    plan.create_writer(&job.output_path, &job.composite, self)?;
+                bigtiff_flags.push(bigtiff_flag);
+                overview_counts.push(overview_count);
+                targets.push(BatchCompositeTarget {
+                    recipe: &plan.recipe,
+                    writer,
+                    format: plan.format,
+                    calib_mode: job.options.calib_mode,
+                    rayleigh_mode: job.options.rayleigh_mode,
+                    lut_dir: self.lut_dir.clone(),
+                    rayleigh_set: plan.rayleigh_set.clone(),
+                    allow_sharpen: job.options.allow_sharpen,
+                });
+            }
+
+            let group_prepare = t_group.elapsed() + per_job_validate;
+            let store_before = store.stats();
+            let batch_opts = BatchScheduleOptions {
+                layout: rep_plan.layout,
+                resample_method: rep_job.options.resample_method,
+                threads: rep_job.options.threads,
+                thread_pool,
+                angle_coarse_step: crate::geo::DEFAULT_ANGLE_COARSE_STEP,
+                night_background: self.night_background.clone(),
+                coord_map_cache: Some(Arc::clone(&self.coord_map_cache)),
+            };
+            let stats_vec = TileScheduler::render_batch(
+                store.as_ref(),
+                &rep_plan.target_area,
+                targets,
+                batch_opts,
+            )?;
+            let group_total = t_group.elapsed() + per_job_validate;
+            let store_after = store.stats();
+            let store_delta = store_after.delta_since(store_before);
+            let live_only = StoreStats {
+                bytes_in_memory: store_after.bytes_in_memory,
+                ..StoreStats::default()
+            };
+
+            for (pos, &idx) in group.indices.iter().enumerate() {
+                let job = &jobs[idx];
+                let plan = &plans[idx];
+                let stats = stats_vec[pos];
+                let timings = RenderTimings {
+                    prepare: group_prepare + stats.prepare_elapsed,
+                    render: stats.render_elapsed,
+                    finalize: stats.finalize_elapsed,
+                    total: group_total,
+                };
+                reports[idx] = Some(RenderReport {
+                    composite: job.composite.clone(),
+                    output_path: job.output_path.clone(),
+                    output_format: plan.output_format,
+                    pixel_format: plan.format,
+                    width: plan.target_area.width(),
+                    height: plan.target_area.height(),
+                    file_bytes: std::fs::metadata(&job.output_path).map(|m| m.len()).unwrap_or(0),
+                    is_bigtiff: bigtiff_flags[pos].load(Ordering::Relaxed),
+                    overview_count: overview_counts[pos],
+                    tiles_written: stats.tiles_written,
+                    used_analytic_rayleigh: stats.used_analytic_rayleigh,
+                    sharpened: stats.sharpened,
+                    timings,
+                    // Attach the group's store delta to the first report so summing across reports
+                    // does not double-count shared band decompressions.
+                    store_stats: if pos == 0 { store_delta } else { live_only },
+                });
+            }
+        }
+
+        Ok(reports
+            .into_iter()
+            .map(|r| r.expect("every batch job produces a report"))
+            .collect())
     }
 
     fn resolve_native_area(

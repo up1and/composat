@@ -4,8 +4,8 @@ use std::time::Instant;
 use clap::Args;
 use composat::store::parse_memory_limit_bytes;
 use composat::{
-    BandStoreMode, Compression, OutputFormat, PixelFormatMode, RayleighMode, RenderOptions,
-    ResampleMethod, Scene, TiffLayout,
+    BandStoreMode, BatchRenderJob, Compression, OutputFormat, PixelFormatMode, RayleighMode,
+    RenderOptions, ResampleMethod, Scene, TiffLayout,
 };
 
 use super::{AreaArgs, CliResult};
@@ -179,24 +179,23 @@ fn run_with_scene(
         jobs.push((name.clone(), out_path, opts));
     }
 
-    // Fail-fast validation before creating any output directory or opening any output file.
-    for (name, out_path, opts) in &jobs {
-        scene.validate_for_path(name, out_path, opts)?;
-    }
+    // Fail-fast single-pass validation before creating any output directory or opening any output file.
+    let batch_jobs: Vec<BatchRenderJob> = jobs
+        .iter()
+        .map(|(name, out_path, opts)| BatchRenderJob::new(name.clone(), out_path.clone(), opts.clone()))
+        .collect();
+    let prepared = scene.prepare_batch(&batch_jobs)?;
+    let uses_rayleigh: Vec<bool> = (0..jobs.len()).map(|i| prepared.uses_rayleigh(i)).collect();
     if let OutputTarget::Directory(ref dir) = output_target {
         std::fs::create_dir_all(dir)?;
     }
 
     let t0 = Instant::now();
-    for (name, out_path, opts) in &jobs {
-        let r = scene.render(name, out_path, opts)?;
+    let reports = scene.render_prepared_batch(prepared)?;
+    for ((idx, (_, _, opts)), r) in jobs.iter().enumerate().zip(reports.iter()) {
         let rayleigh_label = if r.used_analytic_rayleigh {
             "analytic"
-        } else if scene
-            .registry()
-            .resolve_for_dataset(&r.composite, scene.dataset())
-            .is_ok_and(|c| !c.rayleigh_bands().is_empty())
-        {
+        } else if uses_rayleigh[idx] {
             "lut"
         } else {
             "none"

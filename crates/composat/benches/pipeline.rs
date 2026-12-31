@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use composat::reader::abi::AbiDataset;
 use composat::reader::hsd::HsdDataset;
-use composat::{AreaDefinition, Compression, RenderOptions, Scene};
+use composat::{AreaDefinition, BatchRenderJob, Compression, RenderOptions, Scene};
 use criterion::{criterion_group, criterion_main, Criterion};
 
 fn workspace_root() -> PathBuf {
@@ -83,11 +83,18 @@ fn bench_render_pipelines(c: &mut Criterion) {
         g.bench_function("hsd_batch_5_composites_epsg4326", |b| {
             b.iter(|| {
                 let scene = Scene::open(&hsd_dir).expect("open hsd");
-                for name in batch {
-                    let out = tmp.path().join(format!("batch_{name}.tif"));
-                    let report = scene.render(name, &out, &opts).expect("render batch");
-                    black_box(report);
-                }
+                let jobs: Vec<BatchRenderJob> = batch
+                    .iter()
+                    .map(|name| {
+                        BatchRenderJob::new(
+                            *name,
+                            tmp.path().join(format!("batch_{name}.tif")),
+                            opts.clone(),
+                        )
+                    })
+                    .collect();
+                let reports = scene.render_batch(&jobs).expect("render batch");
+                black_box(reports);
             })
         });
     }

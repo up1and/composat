@@ -390,6 +390,74 @@ impl Scene {
         Ok(RenderReport::from(report))
     }
 
+    #[pyo3(signature = (
+        jobs,
+        *,
+        target_area = None,
+        native_resolution_m = None,
+        output_format = None,
+        cog = false,
+        tile_size = 512,
+        stripped_rows = None,
+        compression = "deflate",
+        format = "auto",
+        nodata = 0,
+        bigtiff = "auto",
+        resample = "bilinear",
+        calib = "nominal",
+        rayleigh = "lut_required",
+        allow_sharpen = true,
+        threads = 0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_batch(
+        &self,
+        py: Python<'_>,
+        jobs: Vec<(String, PathBuf)>,
+        target_area: Option<AreaDefinition>,
+        native_resolution_m: Option<u32>,
+        output_format: Option<&str>,
+        cog: bool,
+        tile_size: usize,
+        stripped_rows: Option<usize>,
+        compression: &str,
+        format: &str,
+        nodata: u8,
+        bigtiff: &str,
+        resample: &str,
+        calib: &str,
+        rayleigh: &str,
+        allow_sharpen: bool,
+        threads: usize,
+    ) -> PyResult<Vec<RenderReport>> {
+        let opts = RenderOptions {
+            target_area: target_area.map(|a| a.inner),
+            enhancement: None,
+            native_resolution_m,
+            output_format: output_format.map(parse_opt).transpose()?,
+            layout: TiffLayout::from_options(tile_size, stripped_rows).map_err(PyValueError::new_err)?,
+            compression: parse_opt(compression)?,
+            format: composat::PixelFormatMode::parse_with_nodata(format, nodata)
+                .map_err(PyValueError::new_err)?,
+            bigtiff: parse_opt(bigtiff)?,
+            cog,
+            resample_method: parse_opt(resample)?,
+            calib_mode: parse_opt(calib)?,
+            rayleigh_mode: parse_opt(rayleigh)?,
+            allow_sharpen,
+            threads,
+            ..RenderOptions::default()
+        };
+        let batch_jobs: Vec<composat::BatchRenderJob> = jobs
+            .into_iter()
+            .map(|(comp, path)| composat::BatchRenderJob::new(comp, path, opts.clone()))
+            .collect();
+        let reports = py
+            .detach(|| self.inner.render_batch(&batch_jobs))
+            .map_err(to_py_err)?;
+        Ok(reports.into_iter().map(RenderReport::from).collect())
+    }
+
     fn clear_cache(&self) { self.inner.clear_cache(); }
     fn store_stats(&self) -> StoreStats { StoreStats::from(self.inner.store_stats()) }
 

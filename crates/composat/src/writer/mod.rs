@@ -152,6 +152,9 @@ pub trait ImageWriter: Send {
 
     /// Finalize metadata headers/IFD and flush to disk.
     fn finish(self: Box<Self>) -> Result<()>;
+
+    /// Abort an incomplete write and release/remove any temporary output artifacts.
+    fn abort(self: Box<Self>) {}
 }
 
 /// Options controlling `GeoTiffWriter` output layout, compression, and masking.
