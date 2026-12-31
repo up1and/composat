@@ -1,5 +1,7 @@
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tiff_core::{
     ByteOrder, Compression as TiffCompression, ExtraSample, PhotometricInterpretation, Predictor,
@@ -163,20 +165,18 @@ impl TiffLayout {
         }
     }
 
-    /// Validate tile/strip index, expected dimensions, and byte length.
+    /// Validate tile/strip index and expected dimensions.
     /// Returns `(x0, y0, block_index)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn validate_block(
+    pub(crate) fn validate_block_dims(
         self,
         label: &str,
         width: usize,
         height: usize,
-        bytes_per_pixel: usize,
         tx: usize,
         ty: usize,
         w: usize,
         h: usize,
-        data_len: usize,
     ) -> Result<(usize, usize, usize)> {
         let (x0, y0, expected_w, expected_h, block_idx) = match self {
             Self::Tiled {
@@ -214,6 +214,26 @@ impl TiffLayout {
                 "{label} block ({tx},{ty}) dimensions {w}x{h} != expected {expected_w}x{expected_h}"
             )));
         }
+
+        Ok((x0, y0, block_idx))
+    }
+
+    /// Validate tile/strip index, expected dimensions, and byte length.
+    /// Returns `(x0, y0, block_index)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_block(
+        self,
+        label: &str,
+        width: usize,
+        height: usize,
+        bytes_per_pixel: usize,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        data_len: usize,
+    ) -> Result<(usize, usize, usize)> {
+        let (x0, y0, block_idx) = self.validate_block_dims(label, width, height, tx, ty, w, h)?;
 
         let expected_len = w
             .checked_mul(h)
@@ -495,14 +515,60 @@ pub(crate) fn bytes_to_f32_buf(raw: &[u8], f32_buf: &mut Vec<f32>) {
     }
 }
 
+/// Pass a zero-copy `&[f32]` view on aligned little-endian buffers, falling back to `f32_buf`.
+#[inline]
+fn with_f32_slice<R>(src: &[u8], f32_buf: &mut Vec<f32>, f: impl FnOnce(&[f32]) -> R) -> R {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` allows any 32-bit pattern and `align_to` verifies alignment and exact length.
+        let (prefix, aligned, suffix) = unsafe { src.align_to::<f32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            return f(aligned);
+        }
+    }
+    bytes_to_f32_buf(src, f32_buf);
+    f(f32_buf)
+}
+
+/// Returns `true` when every byte in `bytes` is zero.
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+        if word != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b == 0)
+}
+
+/// Returns `true` when an all-zero tile is equivalent to transparent / nodata
+/// under GDAL `SPARSE_OK` semantics.
+///
+/// Only `Rgba8` (alpha = 0) and `Rgb8` / `Gray8` with `nodata == 0` are eligible.
+/// Non-zero nodata and `Float32` (whose `GDAL_NODATA` is `"nan"`) must never be
+/// emitted sparsely, or readers would reinterpret valid zero pixels as nodata.
+#[inline]
+pub(crate) const fn format_supports_sparse_zero(format: PixelFormat) -> bool {
+    matches!(
+        format,
+        PixelFormat::Rgba8 | PixelFormat::Rgb8 { nodata: 0 } | PixelFormat::Gray8 { nodata: 0 }
+    )
+}
+
+/// Returns `true` when `raw_bytes` can be emitted as a GDAL `SPARSE_OK` zero block.
+#[inline]
+pub(crate) fn is_sparse_zero_block(format: PixelFormat, raw_bytes: &[u8]) -> bool {
+    format_supports_sparse_zero(format) && is_all_zero(raw_bytes)
+}
+
 /// Pad a partial edge tile if needed, apply predictor, and compress via `tiff_writer`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compress_tiled_block(
+pub(crate) fn compress_block_for_layout(
     raw_bytes: &[u8],
     w: usize,
     h: usize,
-    tile_width: usize,
-    tile_height: usize,
+    layout: TiffLayout,
     compression: Compression,
     format: PixelFormat,
     block_index: usize,
@@ -510,20 +576,33 @@ pub(crate) fn compress_tiled_block(
     f32_buf: &mut Vec<f32>,
 ) -> Result<Vec<u8>> {
     let bpp = format.bytes_per_pixel();
-    let src = pad_tile_if_needed(raw_bytes, w, h, tile_width, tile_height, bpp, pad_buf)?;
+    let (src, row_width_pixels) = match layout {
+        TiffLayout::Tiled {
+            tile_width,
+            tile_height,
+        } => (
+            pad_tile_if_needed(raw_bytes, w, h, tile_width, tile_height, bpp, pad_buf)?,
+            tile_width,
+        ),
+        TiffLayout::Stripped { .. } => (raw_bytes, w),
+    };
+    if compression == Compression::None {
+        return Ok(src.to_vec());
+    }
     let options = BlockEncodingOptions {
         byte_order: ByteOrder::LittleEndian,
         compression: to_tiff_compression(compression),
         predictor: to_tiff_predictor(compression, format),
         samples_per_pixel: format.samples_per_pixel() as u16,
-        row_width_pixels: tile_width,
+        row_width_pixels,
         jpeg_options: None,
         jpeg_sampling: None,
         deflate_level: None,
     };
     if matches!(format, PixelFormat::Float32) {
-        bytes_to_f32_buf(src, f32_buf);
-        compress_block(f32_buf, options, block_index).map_err(map_tiff_err)
+        with_f32_slice(src, f32_buf, |vals| {
+            compress_block(vals, options, block_index).map_err(map_tiff_err)
+        })
     } else {
         compress_block(src, options, block_index).map_err(map_tiff_err)
     }
@@ -537,6 +616,7 @@ pub(crate) struct GeoTiffEncoder {
     format: PixelFormat,
     block_count: usize,
     bigtiff: bool,
+    bigtiff_flag: Arc<AtomicBool>,
     pad_buf: Vec<u8>,
     f32_buf: Vec<f32>,
 }
@@ -615,6 +695,7 @@ impl GeoTiffEncoder {
             format,
             block_count,
             bigtiff: upfront_bigtiff,
+            bigtiff_flag: Arc::new(AtomicBool::new(upfront_bigtiff)),
             pad_buf: Vec::new(),
             f32_buf: Vec::new(),
         })
@@ -622,11 +703,43 @@ impl GeoTiffEncoder {
 
     #[inline]
     pub fn is_bigtiff(&self) -> bool {
-        self.bigtiff
+        self.bigtiff_flag.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn bigtiff_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.bigtiff_flag)
+    }
+
+    /// Write a pre-compressed block payload directly at `block_index`.
+    pub fn write_block_raw(&mut self, block_index: usize, compressed_bytes: &[u8]) -> Result<()> {
+        if block_index >= self.block_count {
+            return Err(ComposatError::Writer(format!(
+                "block index {block_index} out of range ({})",
+                self.block_count
+            )));
+        }
+        self.writer
+            .write_block_raw(&self.handle, block_index, compressed_bytes)
+            .map_err(map_tiff_err)
+    }
+
+    /// Record a sparse zero block at `block_index` (offset=0, byte_count=0; GDAL `SPARSE_OK`).
+    pub fn write_block_sparse(&mut self, block_index: usize) -> Result<()> {
+        if block_index >= self.block_count {
+            return Err(ComposatError::Writer(format!(
+                "block index {block_index} out of range ({})",
+                self.block_count
+            )));
+        }
+        self.writer
+            .write_block_sparse(&self.handle, block_index)
+            .map_err(map_tiff_err)
     }
 
     /// Write one strip or tile block at `block_index`.
-    /// For `Tiled` layouts, partial edge tiles are zero-padded to full tile dimensions.
+    /// For `Tiled` layouts, partial edge tiles are zero-padded to full tile dimensions
+    /// and eligible all-zero tiles are recorded sparsely.
     pub fn write_block(
         &mut self,
         block_index: usize,
@@ -656,6 +769,10 @@ impl GeoTiffEncoder {
             )));
         }
 
+        if self.layout.is_tiled() && is_sparse_zero_block(self.format, raw_bytes) {
+            return self.write_block_sparse(block_index);
+        }
+
         let src = match self.layout {
             TiffLayout::Tiled {
                 tile_width,
@@ -665,10 +782,13 @@ impl GeoTiffEncoder {
         };
 
         if matches!(self.format, PixelFormat::Float32) {
-            bytes_to_f32_buf(src, &mut self.f32_buf);
-            self.writer
-                .write_block(&self.handle, block_index, &self.f32_buf)
-                .map_err(map_tiff_err)
+            let writer = &mut self.writer;
+            let handle = &self.handle;
+            with_f32_slice(src, &mut self.f32_buf, |vals| {
+                writer
+                    .write_block(handle, block_index, vals)
+                    .map_err(map_tiff_err)
+            })
         } else {
             self.writer
                 .write_block(&self.handle, block_index, src)
@@ -677,7 +797,13 @@ impl GeoTiffEncoder {
     }
 
     pub fn finish(self) -> Result<()> {
-        let atomic = self.writer.finish().map_err(map_tiff_err)?;
+        let mut atomic = self.writer.finish().map_err(map_tiff_err)?;
+        // Reflect TiffVariant::Auto promotion to BigTIFF (version 43) before persisting.
+        if let Ok(version) = atomic.read_tiff_magic_version() {
+            self.bigtiff_flag.store(version == 43, Ordering::Relaxed);
+        } else {
+            self.bigtiff_flag.store(self.bigtiff, Ordering::Relaxed);
+        }
         atomic.persist()
     }
 }

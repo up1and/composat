@@ -254,8 +254,8 @@ impl ValidatedRenderPlan {
         Ok(match self.writer {
             WriterPlan::GeoTiff(opts) => {
                 let wr = GeoTiffWriter::create(out_path, &self.target_area, opts)?;
-                let is_big = wr.is_bigtiff();
-                (Box::new(wr), Arc::new(AtomicBool::new(is_big)), 0)
+                let flag = wr.bigtiff_flag();
+                (Box::new(wr), flag, 0)
             }
             WriterPlan::Cog(opts) => {
                 let wr = CogWriter::create_in(out_path, &self.target_area, opts, scene.cog_spool_dir())?;

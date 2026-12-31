@@ -20,7 +20,7 @@ pub use crate::writer::geokeys::{
     GeoTiffMetadata, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS,
     TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT,
 };
-use crate::writer::geotiff_encoder::GeoTiffEncoder;
+use crate::writer::geotiff_encoder::{format_supports_sparse_zero, GeoTiffEncoder};
 pub use crate::writer::geotiff_encoder::{
     BigTiffMode, Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
@@ -102,10 +102,53 @@ impl FromStr for OutputFormat {
     }
 }
 
+/// Encoding specification advertising that a writer accepts worker-prepared blocks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TileEncodeSpec {
+    pub layout: TiffLayout,
+    pub compression: Compression,
+    pub format: PixelFormat,
+    pub sparse_zero_tiles: bool,
+    pub downsample_2x2: bool,
+}
+
+/// Block payload produced by scheduler worker threads before handoff to the writer.
+pub enum PreparedTile {
+    Raw(Vec<u8>),
+    Sparse,
+    Compressed {
+        payload: Vec<u8>,
+        downsampled: Option<(usize, usize, Vec<u8>)>,
+    },
+}
+
 /// Abstract streaming image writer trait (extensible to WebP/NetCDF/Zarr later).
 pub trait ImageWriter: Send {
+    /// Optional worker pre-encoding specification. When `Some`, `TileScheduler` may
+    /// compress blocks (and optionally skip sparse zero tiles or downsample 2×2) in workers.
+    fn tile_encode_spec(&self) -> Option<TileEncodeSpec> {
+        None
+    }
+
     /// Write one tiled or stripped RGBA8 / RGB8 block at tile index `(tx, ty)`.
     fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()>;
+
+    /// Write a worker-prepared block at tile index `(tx, ty)`.
+    fn write_prepared_tile(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        tile: &PreparedTile,
+    ) -> Result<()> {
+        match tile {
+            PreparedTile::Raw(bytes) => self.write_tile(tx, ty, w, h, bytes),
+            PreparedTile::Sparse | PreparedTile::Compressed { .. } => Err(ComposatError::Writer(
+                "writer does not support pre-encoded tiles".to_string(),
+            )),
+        }
+    }
 
     /// Finalize metadata headers/IFD and flush to disk.
     fn finish(self: Box<Self>) -> Result<()>;
@@ -139,6 +182,8 @@ pub struct GeoTiffWriter {
     width: usize,
     height: usize,
     layout: TiffLayout,
+    compression: Compression,
+    format: PixelFormat,
     bytes_per_pixel: usize,
 }
 
@@ -165,6 +210,8 @@ impl GeoTiffWriter {
             width: area.width(),
             height: area.height(),
             layout: options.layout,
+            compression: options.compression,
+            format: options.format,
             bytes_per_pixel: options.format.bytes_per_pixel(),
         })
     }
@@ -175,12 +222,27 @@ impl GeoTiffWriter {
     }
 
     #[inline]
+    pub(crate) fn bigtiff_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.encoder.bigtiff_flag()
+    }
+
+    #[inline]
     pub fn finish_owned(self) -> Result<()> {
         self.encoder.finish()
     }
 }
 
 impl ImageWriter for GeoTiffWriter {
+    fn tile_encode_spec(&self) -> Option<TileEncodeSpec> {
+        Some(TileEncodeSpec {
+            layout: self.layout,
+            compression: self.compression,
+            format: self.format,
+            sparse_zero_tiles: self.layout.is_tiled() && format_supports_sparse_zero(self.format),
+            downsample_2x2: false,
+        })
+    }
+
     fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()> {
         let (_, _, block_index) = self.layout.validate_block(
             "GeoTIFF",
@@ -194,6 +256,31 @@ impl ImageWriter for GeoTiffWriter {
             data.len(),
         )?;
         self.encoder.write_block(block_index, data, w, h)
+    }
+
+    fn write_prepared_tile(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        tile: &PreparedTile,
+    ) -> Result<()> {
+        match tile {
+            PreparedTile::Raw(bytes) => self.write_tile(tx, ty, w, h, bytes),
+            PreparedTile::Sparse => {
+                let (_, _, block_index) =
+                    self.layout
+                        .validate_block_dims("GeoTIFF", self.width, self.height, tx, ty, w, h)?;
+                self.encoder.write_block_sparse(block_index)
+            }
+            PreparedTile::Compressed { payload, .. } => {
+                let (_, _, block_index) =
+                    self.layout
+                        .validate_block_dims("GeoTIFF", self.width, self.height, tx, ty, w, h)?;
+                self.encoder.write_block_raw(block_index, payload)
+            }
+        }
     }
 
     fn finish(self: Box<Self>) -> Result<()> {

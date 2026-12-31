@@ -3,12 +3,78 @@
 use std::fs::File;
 use std::path::Path;
 
-use tiff::decoder::{Decoder, DecodingResult};
+use tiff::decoder::{ChunkType, Decoder, DecodingResult};
+use tiff::tags::Tag;
+
+/// Decode the current IFD, expanding GDAL `SPARSE_OK` `(offset=0, byte_count=0)`
+/// tiles to zeros because `tiff 0.9.1` does not handle sparse tiles natively.
+pub fn read_image_sparse_aware(dec: &mut Decoder<File>) -> DecodingResult {
+    if dec.get_chunk_type() == ChunkType::Tile {
+        let offsets = dec.get_tag_u64_vec(Tag::TileOffsets).unwrap();
+        let counts = dec.get_tag_u64_vec(Tag::TileByteCounts).unwrap();
+        if offsets.iter().zip(&counts).any(|(&o, &c)| o == 0 && c == 0) {
+            let (w, h) = dec.dimensions().unwrap();
+            let (w, h) = (w as usize, h as usize);
+            let (tw, th) = dec.chunk_dimensions();
+            let (tw, th) = (tw as usize, th as usize);
+            let tiles_x = w.div_ceil(tw);
+            let spp = dec.get_tag_u32(Tag::SamplesPerPixel).unwrap() as usize;
+            let is_f32 = dec
+                .find_tag_unsigned_vec::<u32>(Tag::SampleFormat)
+                .unwrap()
+                .is_some_and(|v| v.first() == Some(&3));
+            if is_f32 {
+                let mut out = vec![0.0f32; w * h * spp];
+                for (idx, (&off, &cnt)) in offsets.iter().zip(&counts).enumerate() {
+                    if off == 0 && cnt == 0 {
+                        continue;
+                    }
+                    let (cw, ch) = dec.chunk_data_dimensions(idx as u32);
+                    let (cw, ch) = (cw as usize, ch as usize);
+                    let DecodingResult::F32(tile) = dec.read_chunk(idx as u32).unwrap() else {
+                        panic!("expected F32 sparse tile chunk");
+                    };
+                    let x0 = (idx % tiles_x) * tw;
+                    let y0 = (idx / tiles_x) * th;
+                    let row_elems = cw * spp;
+                    for r in 0..ch {
+                        let s0 = r * row_elems;
+                        let d0 = ((y0 + r) * w + x0) * spp;
+                        out[d0..d0 + row_elems].copy_from_slice(&tile[s0..s0 + row_elems]);
+                    }
+                }
+                return DecodingResult::F32(out);
+            } else {
+                let mut out = vec![0u8; w * h * spp];
+                for (idx, (&off, &cnt)) in offsets.iter().zip(&counts).enumerate() {
+                    if off == 0 && cnt == 0 {
+                        continue;
+                    }
+                    let (cw, ch) = dec.chunk_data_dimensions(idx as u32);
+                    let (cw, ch) = (cw as usize, ch as usize);
+                    let DecodingResult::U8(tile) = dec.read_chunk(idx as u32).unwrap() else {
+                        panic!("expected U8 sparse tile chunk");
+                    };
+                    let x0 = (idx % tiles_x) * tw;
+                    let y0 = (idx / tiles_x) * th;
+                    let row_bytes = cw * spp;
+                    for r in 0..ch {
+                        let s0 = r * row_bytes;
+                        let d0 = ((y0 + r) * w + x0) * spp;
+                        out[d0..d0 + row_bytes].copy_from_slice(&tile[s0..s0 + row_bytes]);
+                    }
+                }
+                return DecodingResult::U8(out);
+            }
+        }
+    }
+    dec.read_image().unwrap()
+}
 
 pub fn decode_u8_tiff(path: &Path) -> Vec<u8> {
     let f = File::open(path).unwrap();
     let mut dec = Decoder::new(f).unwrap();
-    match dec.read_image().unwrap() {
+    match read_image_sparse_aware(&mut dec) {
         DecodingResult::U8(v) => v,
         other => panic!("expected U8 image, got {other:?}"),
     }
@@ -213,7 +279,7 @@ pub fn decode_all_ifds(path: &Path) -> Vec<((u32, u32), DecodingResult)> {
     let mut out = Vec::new();
     loop {
         let dims = dec.dimensions().unwrap();
-        let img = dec.read_image().unwrap();
+        let img = read_image_sparse_aware(&mut dec);
         out.push((dims, img));
         if !dec.more_images() {
             break;

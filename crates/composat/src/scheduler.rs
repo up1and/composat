@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,15 +23,17 @@ use crate::resample::{
     BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy, TileCoordMap, TileRect,
 };
 use crate::store::BandStore;
-use crate::writer::{ImageWriter, TiffLayout};
+use crate::writer::cog::downsample_tile_2x2;
+use crate::writer::geotiff_encoder::{compress_block_for_layout, is_all_zero};
+use crate::writer::{ImageWriter, PreparedTile, TiffLayout};
 
-/// Resolve effective worker thread count (`0` = auto, clamped to `1..=8`).
+/// Resolve effective worker thread count (`0` = all available cores, minimum `1`).
 pub(crate) fn resolve_thread_count(threads: usize) -> usize {
     if threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .clamp(1, 8)
+            .max(1)
     } else {
         threads.max(1)
     }
@@ -111,7 +114,7 @@ struct RenderedTile {
     ty: usize,
     w: usize,
     h: usize,
-    bytes: Vec<u8>,
+    tile: PreparedTile,
 }
 
 /// Shared immutable inputs for evaluating one tile/strip.
@@ -284,13 +287,10 @@ impl TileScheduler {
             None => resolve_thread_count(options.threads),
         };
 
-        // Group jobs by tile-row so all workers stay inside the same horizontal band,
-        // maximizing BandStore LRU locality and keeping 500 m full-disk RSS < 512 MB.
-        let jobs_by_row = build_job_rows(width, height, options.layout, n_threads);
-        let total_jobs: usize = jobs_by_row.iter().map(Vec::len).sum();
-        let max_tile_pixels = jobs_by_row
+        let jobs = build_jobs(width, height, options.layout);
+        let total_jobs = jobs.len();
+        let max_tile_pixels = jobs
             .iter()
-            .flat_map(|r| r.iter())
             .map(|j| j.rect.pixel_count())
             .max()
             .unwrap_or(1);
@@ -317,9 +317,14 @@ impl TileScheduler {
         }
         let num_inv_groups = inv_group_areas.len();
 
+        let encode_spec = writer.tile_encode_spec();
         let bpp = options.format.bytes_per_pixel();
         let max_tile_bytes = max_tile_pixels.saturating_mul(bpp).max(1);
-        let channel_cap = ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2));
+        let channel_cap = if encode_spec.is_some() {
+            ((32 * 1024 * 1024) / max_tile_bytes).clamp(4, (n_threads * 4).max(4))
+        } else {
+            ((32 * 1024 * 1024) / max_tile_bytes).clamp(2, (n_threads * 2).max(2))
+        };
         let (tx, rx) = bounded::<RenderedTile>(channel_cap);
         let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(channel_cap);
         let resample_method = options.resample_method;
@@ -345,8 +350,25 @@ impl TileScheduler {
                 let writer_handle = s.spawn(move || -> Result<Option<(usize, Duration, Duration)>> {
                     let mut written = 0usize;
                     for tile in rx.iter() {
-                        writer.write_tile(tile.tx, tile.ty, tile.w, tile.h, &tile.bytes)?;
-                        let _ = recycle_tx.try_send(tile.bytes);
+                        writer.write_prepared_tile(
+                            tile.tx,
+                            tile.ty,
+                            tile.w,
+                            tile.h,
+                            &tile.tile,
+                        )?;
+                        match tile.tile {
+                            PreparedTile::Raw(bytes) => {
+                                let _ = recycle_tx.try_send(bytes);
+                            }
+                            PreparedTile::Compressed {
+                                downsampled: Some((_, _, ds_buf)),
+                                ..
+                            } => {
+                                let _ = recycle_tx.try_send(ds_buf);
+                            }
+                            PreparedTile::Sparse | PreparedTile::Compressed { .. } => {}
+                        }
                         written += 1;
                     }
                     if written != total_jobs {
@@ -359,108 +381,177 @@ impl TileScheduler {
                     Ok(Some((written, render_elapsed, finalize_elapsed)))
                 });
 
-            let prod_res = pool.install(|| {
-                let band_count = band_resamplers.len();
-                for row_jobs in &jobs_by_row {
-                    row_jobs.par_iter().try_for_each_init(
-                        || {
-                            (
-                                ResampleScratch::new(),
-                                CompositeScratch::new(),
-                                TileAngles::new(),
-                                vec![Vec::<f32>::new(); band_count],
-                                vec![TileCoordMap::empty(); num_inv_groups],
-                                vec![false; num_inv_groups],
-                            )
-                        },
-                        |(
-                            res_scratch,
-                            comp_scratch,
-                            angles_buf,
-                            band_planes,
-                            coord_maps,
-                            coord_map_ready,
-                        ),
-                         job|
-                         -> Result<()> {
-                            let px_count = job.rect.pixel_count();
+                let worker_count = n_threads.min(total_jobs.max(1));
+                let next_job = AtomicUsize::new(0);
+                let abort = AtomicBool::new(false);
+                let prod_res = pool.install(|| {
+                    let band_count = band_resamplers.len();
+                    (0..worker_count)
+                        .into_par_iter()
+                        .with_max_len(1)
+                        .try_for_each(|_| -> Result<()> {
+                            let mut res_scratch = ResampleScratch::new();
+                            let mut comp_scratch = CompositeScratch::new();
+                            let mut angles_buf = TileAngles::new();
+                            let mut band_planes = vec![Vec::<f32>::new(); band_count];
+                            let mut coord_maps = vec![TileCoordMap::empty(); num_inv_groups];
+                            let mut coord_map_ready = vec![false; num_inv_groups];
+                            let mut local_raw = Vec::<u8>::new();
+                            let mut pad_buf = Vec::<u8>::new();
+                            let mut f32_buf = Vec::<f32>::new();
 
-                            // Compute shared inverse-projection maps once per unique source grid,
-                            // reusing each `TileCoordMap`'s allocations across tiles.
-                            coord_map_ready.fill(false);
-                            for (bi, r) in band_resamplers.iter().enumerate() {
-                                if let Some(gid) = band_inv_group[bi] {
-                                    if !coord_map_ready[gid] {
-                                        coord_maps[gid].compute_into_with_scratch(
-                                            r.src_area(),
+                            loop {
+                                if abort.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total_jobs {
+                                    break;
+                                }
+                                let job = &jobs[idx];
+                                let px_count = job.rect.pixel_count();
+
+                                // Compute shared inverse-projection maps once per unique source grid,
+                                // reusing each `TileCoordMap`'s allocations across tiles.
+                                coord_map_ready.fill(false);
+                                for (bi, r) in band_resamplers.iter().enumerate() {
+                                    if let Some(gid) = band_inv_group[bi] {
+                                        if !coord_map_ready[gid] {
+                                            if let Err(e) = coord_maps[gid].compute_into_with_scratch(
+                                                r.src_area(),
+                                                target_area,
+                                                job.rect,
+                                                resample_method,
+                                                &mut res_scratch,
+                                            ) {
+                                                abort.store(true, Ordering::Relaxed);
+                                                return Err(e);
+                                            }
+                                            coord_map_ready[gid] = true;
+                                        }
+                                    }
+                                }
+
+                                // Resample each required band into reusable per-worker `f32` planes.
+                                for (bi, r) in band_resamplers.iter().enumerate() {
+                                    let plane = &mut band_planes[bi];
+                                    plane.resize(px_count, 0.0);
+                                    let res = if let Some(gid) = band_inv_group[bi] {
+                                        let map = &coord_maps[gid];
+                                        r.resample_tile_with_map(
+                                            map,
+                                            resample_method,
+                                            &mut res_scratch,
+                                            &mut plane[..px_count],
+                                        )
+                                    } else {
+                                        r.resample_tile(
                                             target_area,
                                             job.rect,
                                             resample_method,
-                                            res_scratch,
-                                        )?;
-                                        coord_map_ready[gid] = true;
+                                            &mut res_scratch,
+                                            &mut plane[..px_count],
+                                        )
+                                    };
+                                    if let Err(e) = res {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(e);
                                     }
                                 }
-                            }
 
-                            // Resample each required band into reusable per-worker `f32` planes.
-                            for (bi, r) in band_resamplers.iter().enumerate() {
-                                let plane = &mut band_planes[bi];
-                                plane.resize(px_count, 0.0);
-                                if let Some(gid) = band_inv_group[bi] {
-                                    let map = &coord_maps[gid];
-                                    r.resample_tile_with_map(
-                                        map,
-                                        resample_method,
-                                        res_scratch,
-                                        &mut plane[..px_count],
-                                    )?;
-                                } else {
-                                    r.resample_tile(
-                                        target_area,
+                                let prepared = if let Some(spec) = encode_spec {
+                                    local_raw.resize(px_count * bpp, 0);
+                                    if let Err(e) = eval_env.eval_rect(
                                         job.rect,
-                                        resample_method,
-                                        res_scratch,
-                                        &mut plane[..px_count],
-                                    )?;
+                                        &band_planes,
+                                        &mut angles_buf,
+                                        &mut comp_scratch,
+                                        &mut local_raw,
+                                    ) {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(e);
+                                    }
+                                    if spec.sparse_zero_tiles && is_all_zero(&local_raw) {
+                                        PreparedTile::Sparse
+                                    } else {
+                                        let payload = match compress_block_for_layout(
+                                            &local_raw,
+                                            job.rect.width,
+                                            job.rect.height,
+                                            spec.layout,
+                                            spec.compression,
+                                            spec.format,
+                                            idx,
+                                            &mut pad_buf,
+                                            &mut f32_buf,
+                                        ) {
+                                            Ok(p) => p,
+                                            Err(e) => {
+                                                abort.store(true, Ordering::Relaxed);
+                                                return Err(e);
+                                            }
+                                        };
+                                        let downsampled = if spec.downsample_2x2 {
+                                            let mut ds_buf = recycle_rx.try_recv().unwrap_or_default();
+                                            let (dw, dh) = downsample_tile_2x2(
+                                                &local_raw,
+                                                job.rect.width,
+                                                job.rect.height,
+                                                spec.format,
+                                                &mut ds_buf,
+                                            );
+                                            Some((dw, dh, ds_buf))
+                                        } else {
+                                            None
+                                        };
+                                        PreparedTile::Compressed {
+                                            payload,
+                                            downsampled,
+                                        }
+                                    }
+                                } else {
+                                    let mut out_bytes = recycle_rx.try_recv().unwrap_or_default();
+                                    out_bytes.resize(px_count * bpp, 0);
+                                    if let Err(e) = eval_env.eval_rect(
+                                        job.rect,
+                                        &band_planes,
+                                        &mut angles_buf,
+                                        &mut comp_scratch,
+                                        &mut out_bytes,
+                                    ) {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(e);
+                                    }
+                                    PreparedTile::Raw(out_bytes)
+                                };
+
+                                if tx
+                                    .send(RenderedTile {
+                                        tx: job.tx,
+                                        ty: job.ty,
+                                        w: job.rect.width,
+                                        h: job.rect.height,
+                                        tile: prepared,
+                                    })
+                                    .is_err()
+                                {
+                                    abort.store(true, Ordering::Relaxed);
+                                    return Err(ComposatError::Writer(
+                                        "writer channel closed unexpectedly during render"
+                                            .to_string(),
+                                    ));
                                 }
                             }
-
-                            let mut out_bytes = recycle_rx.try_recv().unwrap_or_default();
-                            out_bytes.resize(px_count * bpp, 0);
-                            eval_env.eval_rect(
-                                job.rect,
-                                band_planes,
-                                angles_buf,
-                                comp_scratch,
-                                &mut out_bytes,
-                            )?;
-
-                            tx.send(RenderedTile {
-                                tx: job.tx,
-                                ty: job.ty,
-                                w: job.rect.width,
-                                h: job.rect.height,
-                                bytes: out_bytes,
-                            })
-                            .map_err(|_| {
-                                ComposatError::Writer(
-                                    "writer channel closed unexpectedly during render".to_string(),
-                                )
-                            })?;
                             Ok(())
-                        },
-                    )?;
-                }
-                Ok(())
-            });
+                        })
+                });
 
-            drop(tx);
-            let write_res = writer_handle
-                .join()
-                .unwrap_or_else(|_| Err(ComposatError::Writer("writer thread panicked".to_string())));
-            (write_res, prod_res)
-        });
+                drop(tx);
+                let write_res = writer_handle.join().unwrap_or_else(|_| {
+                    Err(ComposatError::Writer("writer thread panicked".to_string()))
+                });
+                (write_res, prod_res)
+            });
 
         let finalized = write_res?;
         prod_res?;
@@ -484,28 +575,23 @@ impl TileScheduler {
     }
 }
 
-fn build_job_rows(
-    width: usize,
-    height: usize,
-    layout: TiffLayout,
-    strip_batch: usize,
-) -> Vec<Vec<TileJob>> {
-    let mut rows = Vec::new();
+fn build_jobs(width: usize, height: usize, layout: TiffLayout) -> Vec<TileJob> {
+    let mut jobs = Vec::new();
     match layout {
         TiffLayout::Tiled {
             tile_width,
             tile_height,
         } => {
+            jobs.reserve(width.div_ceil(tile_width) * height.div_ceil(tile_height));
             let mut ty = 0usize;
             let mut y = 0usize;
             while y < height {
                 let h = (height - y).min(tile_height);
-                let mut row_jobs = Vec::with_capacity(width.div_ceil(tile_width));
                 let mut tx = 0usize;
                 let mut x = 0usize;
                 while x < width {
                     let w = (width - x).min(tile_width);
-                    row_jobs.push(TileJob {
+                    jobs.push(TileJob {
                         tx,
                         ty,
                         rect: TileRect::new(x, y, w, h),
@@ -513,18 +599,17 @@ fn build_job_rows(
                     x += w;
                     tx += 1;
                 }
-                rows.push(row_jobs);
                 y += h;
                 ty += 1;
             }
         }
         TiffLayout::Stripped { rows_per_strip } => {
-            let mut flat = Vec::with_capacity(height.div_ceil(rows_per_strip));
+            jobs.reserve(height.div_ceil(rows_per_strip));
             let mut ty = 0usize;
             let mut y = 0usize;
             while y < height {
                 let h = (height - y).min(rows_per_strip);
-                flat.push(TileJob {
+                jobs.push(TileJob {
                     tx: 0,
                     ty,
                     rect: TileRect::new(0, y, width, h),
@@ -532,18 +617,9 @@ fn build_job_rows(
                 y += h;
                 ty += 1;
             }
-            let chunk_size = strip_batch.max(1);
-            let mut iter = flat.into_iter();
-            loop {
-                let chunk: Vec<TileJob> = iter.by_ref().take(chunk_size).collect();
-                if chunk.is_empty() {
-                    break;
-                }
-                rows.push(chunk);
-            }
         }
     }
-    rows
+    jobs
 }
 
 #[cfg(test)]

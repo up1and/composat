@@ -23,7 +23,7 @@ pub fn assert_valid_cog_structure(
     let mut max_meta_end = 0u64;
     let mut min_tile_start = u64::MAX;
     let mut prev_ifd_start = 0u64;
-    let mut level_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut level_ranges: Vec<Option<(u64, u64)>> = Vec::new();
 
     for (i, (ifd, &(ew, eh))) in ifds.iter().zip(expected_dims.iter()).enumerate() {
         assert!(ifd.ifd_start > prev_ifd_start, "IFD offsets must increase");
@@ -59,24 +59,37 @@ pub fn assert_valid_cog_structure(
         assert!(!offsets.is_empty());
 
         let mut prev_end = 0u64;
+        let mut first_non_sparse = None;
         for (&off, &cnt) in offsets.iter().zip(counts.iter()) {
+            if off == 0 && cnt == 0 {
+                // GDAL SPARSE_OK zero tile.
+                continue;
+            }
+            assert!(cnt > 0, "non-sparse tile in IFD {i} must have byte_count > 0");
             assert!(off >= prev_end, "tiles in IFD {i} overlap or out of order");
             assert!(off + cnt <= bytes.len() as u64);
+            if first_non_sparse.is_none() {
+                first_non_sparse = Some(off);
+            }
             prev_end = off + cnt;
             min_tile_start = min_tile_start.min(off);
         }
-        level_ranges.push((offsets[0], prev_end));
+        level_ranges.push(first_non_sparse.map(|s| (s, prev_end)));
     }
 
-    assert!(
-        max_meta_end <= min_tile_start,
-        "metadata end ({max_meta_end}) must precede smallest tile offset ({min_tile_start})"
-    );
+    if min_tile_start != u64::MAX {
+        assert!(
+            max_meta_end <= min_tile_start,
+            "metadata end ({max_meta_end}) must precede smallest tile offset ({min_tile_start})"
+        );
+    }
 
     // Coarsest overview (last IFD) -> ... -> IFD 1 -> main image (IFD 0).
     let mut prev_lvl_end = 0u64;
     for i in (0..level_ranges.len()).rev() {
-        let (start, end) = level_ranges[i];
+        let Some((start, end)) = level_ranges[i] else {
+            continue;
+        };
         assert!(
             start >= prev_lvl_end,
             "IFD {i} tile start {start} must be >= previous coarser level end {prev_lvl_end}"

@@ -14,10 +14,11 @@ use crate::geo::AreaDefinition;
 use crate::writer::atomic::AtomicFile;
 use crate::writer::geokeys::{build_geotiff_metadata, GeoTiffMetadata};
 use crate::writer::geotiff_encoder::{
-    build_image_builder, compress_tiled_block, map_tiff_err, resolve_bigtiff, BigTiffMode,
-    Compression, TiffLayout, BIGTIFF_AUTO_THRESHOLD_BYTES,
+    build_image_builder, compress_block_for_layout, format_supports_sparse_zero,
+    is_sparse_zero_block, map_tiff_err, resolve_bigtiff, BigTiffMode, Compression, TiffLayout,
+    BIGTIFF_AUTO_THRESHOLD_BYTES,
 };
-use crate::writer::{GeoTiffOptions, ImageWriter};
+use crate::writer::{GeoTiffOptions, ImageWriter, PreparedTile, TileEncodeSpec};
 
 /// GDAL Ghost Header body (77 bytes; trailing space aligns full ghost header to 120 bytes).
 const GDAL_GHOST_BODY: &[u8] =
@@ -373,6 +374,11 @@ impl CogWriter {
             let mut counts = Vec::with_capacity(lvl.spooled.len());
             for entry_opt in &lvl.spooled {
                 let entry = entry_opt.expect("verified complete above");
+                if entry.len == 0 {
+                    offsets.push(0);
+                    counts.push(0);
+                    continue;
+                }
                 let off = out.stream_position()?;
                 let len = entry.len as usize;
                 copy_buf.resize(len, 0);
@@ -438,43 +444,19 @@ impl CogWriter {
         Ok(())
     }
 
-    fn ingest_tile(
+    fn accumulate_parent_tile(
         &mut self,
         level_idx: usize,
         tx: usize,
         ty: usize,
-        w: usize,
-        h: usize,
-        data: &[u8],
+        child_ds: Option<(usize, usize, &[u8])>,
     ) -> Result<()> {
-        let tw = self.options.tile_width;
-        let th = self.options.tile_height;
-        let tile_slot = ty * self.levels[level_idx].tiles_x + tx;
-        let payload = compress_tiled_block(
-            data,
-            w,
-            h,
-            tw,
-            th,
-            self.options.compression,
-            self.options.format,
-            tile_slot,
-            &mut self.pad_buf,
-            &mut self.f32_buf,
-        )?;
-        let offset = self.spool_pos;
-        let len = payload.len() as u64;
-        self.spool.write_all(&payload)?;
-        self.spool_pos += len;
-
-        self.levels[level_idx].spooled[tile_slot] = Some(SpoolEntry { offset, len });
-
         if level_idx + 1 >= self.levels.len() {
             return Ok(());
         }
 
-        let (dw, dh) =
-            downsample_tile_2x2(data, w, h, self.options.format, &mut self.downsample_buf);
+        let tw = self.options.tile_width;
+        let th = self.options.tile_height;
         let ptx = tx / 2;
         let pty = ty / 2;
         let qx = (tx % 2) * (tw / 2);
@@ -494,17 +476,22 @@ impl CogWriter {
                     valid_w,
                     valid_h,
                     remaining_children: (cx * cy) as u8,
-                    pixels: vec![0u8; valid_w * valid_h * bpp],
+                    pixels: Vec::new(),
                 }
             });
 
-            let src_stride = dw * bpp;
-            let dst_stride = entry.valid_w * bpp;
-            for row in 0..dh {
-                let s0 = row * src_stride;
-                let d0 = (qy + row) * dst_stride + qx * bpp;
-                entry.pixels[d0..d0 + src_stride]
-                    .copy_from_slice(&self.downsample_buf[s0..s0 + src_stride]);
+            if let Some((dw, dh, ds_bytes)) = child_ds {
+                if entry.pixels.is_empty() {
+                    entry.pixels.resize(entry.valid_w * entry.valid_h * bpp, 0);
+                }
+                let src_stride = dw * bpp;
+                let dst_stride = entry.valid_w * bpp;
+                for row in 0..dh {
+                    let s0 = row * src_stride;
+                    let d0 = (qy + row) * dst_stride + qx * bpp;
+                    entry.pixels[d0..d0 + src_stride]
+                        .copy_from_slice(&ds_bytes[s0..s0 + src_stride]);
+                }
             }
 
             entry.remaining_children -= 1;
@@ -516,40 +503,172 @@ impl CogWriter {
         };
 
         if let Some(done) = parent_completed {
-            self.ingest_tile(level_idx + 1, ptx, pty, done.valid_w, done.valid_h, &done.pixels)?;
+            if done.pixels.is_empty() {
+                let parent_slot = pty * self.levels[level_idx + 1].tiles_x + ptx;
+                self.levels[level_idx + 1].spooled[parent_slot] =
+                    Some(SpoolEntry { offset: 0, len: 0 });
+                self.accumulate_parent_tile(level_idx + 1, ptx, pty, None)?;
+            } else {
+                self.ingest_tile(level_idx + 1, ptx, pty, done.valid_w, done.valid_h, &done.pixels)?;
+            }
         }
 
         Ok(())
     }
-}
 
-impl ImageWriter for CogWriter {
-    fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()> {
+    fn ingest_tile(
+        &mut self,
+        level_idx: usize,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        data: &[u8],
+    ) -> Result<()> {
         let tw = self.options.tile_width;
         let th = self.options.tile_height;
-        let lvl0 = &self.levels[0];
-        let bpp = self.options.format.bytes_per_pixel();
-        let (_, _, slot) = TiffLayout::Tiled {
-            tile_width: tw,
-            tile_height: th,
+        let tile_slot = ty * self.levels[level_idx].tiles_x + tx;
+        if is_sparse_zero_block(self.options.format, data) {
+            self.levels[level_idx].spooled[tile_slot] = Some(SpoolEntry { offset: 0, len: 0 });
+            return self.accumulate_parent_tile(level_idx, tx, ty, None);
         }
-        .validate_block(
-            "COG",
-            lvl0.width,
-            lvl0.height,
-            bpp,
-            tx,
-            ty,
+
+        let payload = compress_block_for_layout(
+            data,
             w,
             h,
-            data.len(),
+            TiffLayout::Tiled {
+                tile_width: tw,
+                tile_height: th,
+            },
+            self.options.compression,
+            self.options.format,
+            tile_slot,
+            &mut self.pad_buf,
+            &mut self.f32_buf,
         )?;
+        let offset = self.spool_pos;
+        let len = payload.len() as u64;
+        self.spool.write_all(&payload)?;
+        self.spool_pos += len;
+
+        self.levels[level_idx].spooled[tile_slot] = Some(SpoolEntry { offset, len });
+
+        if level_idx + 1 >= self.levels.len() {
+            return Ok(());
+        }
+
+        let mut ds_buf = std::mem::take(&mut self.downsample_buf);
+        let (dw, dh) = downsample_tile_2x2(data, w, h, self.options.format, &mut ds_buf);
+        let res = self.accumulate_parent_tile(level_idx, tx, ty, Some((dw, dh, &ds_buf)));
+        self.downsample_buf = ds_buf;
+        res
+    }
+
+    fn validate_lvl0_slot(
+        &self,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        data_len: Option<usize>,
+    ) -> Result<usize> {
+        let layout = TiffLayout::Tiled {
+            tile_width: self.options.tile_width,
+            tile_height: self.options.tile_height,
+        };
+        let lvl0 = &self.levels[0];
+        let (_, _, slot) = match data_len {
+            Some(len) => layout.validate_block(
+                "COG",
+                lvl0.width,
+                lvl0.height,
+                self.options.format.bytes_per_pixel(),
+                tx,
+                ty,
+                w,
+                h,
+                len,
+            )?,
+            None => layout.validate_block_dims("COG", lvl0.width, lvl0.height, tx, ty, w, h)?,
+        };
         if lvl0.spooled[slot].is_some() {
             return Err(ComposatError::Writer(format!(
                 "duplicate tile write at ({tx},{ty})"
             )));
         }
+        Ok(slot)
+    }
+}
+
+impl ImageWriter for CogWriter {
+    fn tile_encode_spec(&self) -> Option<TileEncodeSpec> {
+        Some(TileEncodeSpec {
+            layout: TiffLayout::Tiled {
+                tile_width: self.options.tile_width,
+                tile_height: self.options.tile_height,
+            },
+            compression: self.options.compression,
+            format: self.options.format,
+            sparse_zero_tiles: format_supports_sparse_zero(self.options.format),
+            downsample_2x2: self.levels.len() > 1,
+        })
+    }
+
+    fn write_tile(&mut self, tx: usize, ty: usize, w: usize, h: usize, data: &[u8]) -> Result<()> {
+        let _ = self.validate_lvl0_slot(tx, ty, w, h, Some(data.len()))?;
         self.ingest_tile(0, tx, ty, w, h, data)
+    }
+
+    fn write_prepared_tile(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        w: usize,
+        h: usize,
+        tile: &PreparedTile,
+    ) -> Result<()> {
+        if let PreparedTile::Raw(bytes) = tile {
+            return self.write_tile(tx, ty, w, h, bytes);
+        }
+        let slot = self.validate_lvl0_slot(tx, ty, w, h, None)?;
+
+        match tile {
+            PreparedTile::Raw(_) => unreachable!(),
+            PreparedTile::Sparse => {
+                self.levels[0].spooled[slot] = Some(SpoolEntry { offset: 0, len: 0 });
+                self.accumulate_parent_tile(0, tx, ty, None)
+            }
+            PreparedTile::Compressed {
+                payload,
+                downsampled,
+            } => {
+                let offset = self.spool_pos;
+                let len = payload.len() as u64;
+                self.spool.write_all(payload)?;
+                self.spool_pos += len;
+                self.levels[0].spooled[slot] = Some(SpoolEntry { offset, len });
+
+                if self.levels.len() > 1 {
+                    let bpp = self.options.format.bytes_per_pixel();
+                    let Some((dw, dh, ds_bytes)) = downsampled else {
+                        return Err(ComposatError::Writer(format!(
+                            "missing downsampled overview buffer for COG tile ({tx},{ty})"
+                        )));
+                    };
+                    if *dw != w.div_ceil(2)
+                        || *dh != h.div_ceil(2)
+                        || ds_bytes.len() != (*dw) * (*dh) * bpp
+                    {
+                        return Err(ComposatError::Writer(format!(
+                            "invalid downsampled overview buffer for COG tile ({tx},{ty})"
+                        )));
+                    }
+                    self.accumulate_parent_tile(0, tx, ty, Some((*dw, *dh, ds_bytes.as_slice())))?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn finish(self: Box<Self>) -> Result<()> {
@@ -568,8 +687,21 @@ fn build_gdal_ghost_header() -> Vec<u8> {
     out
 }
 
+#[inline]
+fn for_each_2x2_cell(w: usize, h: usize, dw: usize, dh: usize, mut f: impl FnMut(usize, usize, usize, usize, usize)) {
+    for dy in 0..dh {
+        let y0 = dy * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        for dx in 0..dw {
+            let x0 = dx * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            f(dy * dw + dx, x0, x1, y0, y1);
+        }
+    }
+}
+
 /// Exact 2×2 box-filter downsampler handling odd edge pixels (2×1, 1×2, 1×1).
-fn downsample_tile_2x2(
+pub(crate) fn downsample_tile_2x2(
     src: &[u8],
     w: usize,
     h: usize,
@@ -583,137 +715,82 @@ fn downsample_tile_2x2(
 
     match format {
         PixelFormat::Rgba8 => {
-            for dy in 0..dh {
-                let y0 = dy * 2;
-                let y1 = (y0 + 1).min(h - 1);
-                for dx in 0..dw {
-                    let x0 = dx * 2;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let mut sum_r = 0u32;
-                    let mut sum_g = 0u32;
-                    let mut sum_b = 0u32;
-                    let mut sum_a = 0u32;
-                    let mut n = 0u32;
-                    for sy in y0..=y1 {
-                        for sx in x0..=x1 {
-                            let off = (sy * w + sx) * 4;
-                            let a = src[off + 3] as u32;
-                            sum_r += src[off] as u32 * a;
-                            sum_g += src[off + 1] as u32 * a;
-                            sum_b += src[off + 2] as u32 * a;
-                            sum_a += a;
-                            n += 1;
-                        }
-                    }
-                    let d_off = (dy * dw + dx) * 4;
-                    if sum_a == 0 {
-                        dst[d_off..d_off + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        dst[d_off] = ((sum_r + sum_a / 2) / sum_a) as u8;
-                        dst[d_off + 1] = ((sum_g + sum_a / 2) / sum_a) as u8;
-                        dst[d_off + 2] = ((sum_b + sum_a / 2) / sum_a) as u8;
-                        dst[d_off + 3] = ((sum_a + n / 2) / n) as u8;
+            for_each_2x2_cell(w, h, dw, dh, |di, x0, x1, y0, y1| {
+                let (mut sum_r, mut sum_g, mut sum_b, mut sum_a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for sy in y0..=y1 {
+                    for sx in x0..=x1 {
+                        let off = (sy * w + sx) * 4;
+                        let a = src[off + 3] as u32;
+                        sum_r += src[off] as u32 * a;
+                        sum_g += src[off + 1] as u32 * a;
+                        sum_b += src[off + 2] as u32 * a;
+                        sum_a += a;
+                        n += 1;
                     }
                 }
-            }
+                let d_off = di * 4;
+                if sum_a == 0 {
+                    dst[d_off..d_off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    dst[d_off] = ((sum_r + sum_a / 2) / sum_a) as u8;
+                    dst[d_off + 1] = ((sum_g + sum_a / 2) / sum_a) as u8;
+                    dst[d_off + 2] = ((sum_b + sum_a / 2) / sum_a) as u8;
+                    dst[d_off + 3] = ((sum_a + n / 2) / n) as u8;
+                }
+            });
         }
         PixelFormat::Rgb8 { nodata } => {
-            for dy in 0..dh {
-                let y0 = dy * 2;
-                let y1 = (y0 + 1).min(h - 1);
-                for dx in 0..dw {
-                    let x0 = dx * 2;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let mut sum_r = 0u32;
-                    let mut sum_g = 0u32;
-                    let mut sum_b = 0u32;
-                    let mut valid = 0u32;
-                    for sy in y0..=y1 {
-                        for sx in x0..=x1 {
-                            let off = (sy * w + sx) * 3;
-                            let r = src[off];
-                            let g = src[off + 1];
-                            let b = src[off + 2];
-                            if r == nodata && g == nodata && b == nodata {
-                                continue;
-                            }
-                            sum_r += r as u32;
-                            sum_g += g as u32;
-                            sum_b += b as u32;
-                            valid += 1;
-                        }
-                    }
-                    let d_off = (dy * dw + dx) * 3;
-                    if valid == 0 {
-                        dst[d_off..d_off + 3].copy_from_slice(&[nodata, nodata, nodata]);
-                    } else {
-                        dst[d_off] = ((sum_r + valid / 2) / valid) as u8;
-                        dst[d_off + 1] = ((sum_g + valid / 2) / valid) as u8;
-                        dst[d_off + 2] = ((sum_b + valid / 2) / valid) as u8;
+            for_each_2x2_cell(w, h, dw, dh, |di, x0, x1, y0, y1| {
+                let (mut sum_r, mut sum_g, mut sum_b, mut valid) = (0u32, 0u32, 0u32, 0u32);
+                for sy in y0..=y1 {
+                    for sx in x0..=x1 {
+                        let off = (sy * w + sx) * 3;
+                        let (r, g, b) = (src[off], src[off + 1], src[off + 2]);
+                        if r == nodata && g == nodata && b == nodata { continue; }
+                        sum_r += r as u32;
+                        sum_g += g as u32;
+                        sum_b += b as u32;
+                        valid += 1;
                     }
                 }
-            }
+                let d_off = di * 3;
+                if valid == 0 {
+                    dst[d_off..d_off + 3].copy_from_slice(&[nodata, nodata, nodata]);
+                } else {
+                    dst[d_off] = ((sum_r + valid / 2) / valid) as u8;
+                    dst[d_off + 1] = ((sum_g + valid / 2) / valid) as u8;
+                    dst[d_off + 2] = ((sum_b + valid / 2) / valid) as u8;
+                }
+            });
         }
         PixelFormat::Gray8 { nodata } => {
-            for dy in 0..dh {
-                let y0 = dy * 2;
-                let y1 = (y0 + 1).min(h - 1);
-                for dx in 0..dw {
-                    let x0 = dx * 2;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let mut sum = 0u32;
-                    let mut valid = 0u32;
-                    for sy in y0..=y1 {
-                        for sx in x0..=x1 {
-                            let v = src[sy * w + sx];
-                            if v == nodata {
-                                continue;
-                            }
-                            sum += v as u32;
-                            valid += 1;
-                        }
+            for_each_2x2_cell(w, h, dw, dh, |di, x0, x1, y0, y1| {
+                let (mut sum, mut valid) = (0u32, 0u32);
+                for sy in y0..=y1 {
+                    for sx in x0..=x1 {
+                        let v = src[sy * w + sx];
+                        if v == nodata { continue; }
+                        sum += v as u32;
+                        valid += 1;
                     }
-                    dst[dy * dw + dx] = if valid == 0 {
-                        nodata
-                    } else {
-                        ((sum + valid / 2) / valid) as u8
-                    };
                 }
-            }
+                dst[di] = if valid == 0 { nodata } else { ((sum + valid / 2) / valid) as u8 };
+            });
         }
         PixelFormat::Float32 => {
-            for dy in 0..dh {
-                let y0 = dy * 2;
-                let y1 = (y0 + 1).min(h - 1);
-                for dx in 0..dw {
-                    let x0 = dx * 2;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let mut sum = 0.0f64;
-                    let mut valid = 0u32;
-                    for sy in y0..=y1 {
-                        for sx in x0..=x1 {
-                            let off = (sy * w + sx) * 4;
-                            let v = f32::from_le_bytes([
-                                src[off],
-                                src[off + 1],
-                                src[off + 2],
-                                src[off + 3],
-                            ]);
-                            if v.is_finite() {
-                                sum += v as f64;
-                                valid += 1;
-                            }
-                        }
+            for_each_2x2_cell(w, h, dw, dh, |di, x0, x1, y0, y1| {
+                let (mut sum, mut valid) = (0.0f64, 0u32);
+                for sy in y0..=y1 {
+                    for sx in x0..=x1 {
+                        let off = (sy * w + sx) * 4;
+                        let v = f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+                        if v.is_finite() { sum += v as f64; valid += 1; }
                     }
-                    let out_v = if valid == 0 {
-                        f32::NAN
-                    } else {
-                        (sum / valid as f64) as f32
-                    };
-                    let d_off = (dy * dw + dx) * 4;
-                    dst[d_off..d_off + 4].copy_from_slice(&out_v.to_le_bytes());
                 }
-            }
+                let out_v = if valid == 0 { f32::NAN } else { (sum / valid as f64) as f32 };
+                let d_off = di * 4;
+                dst[d_off..d_off + 4].copy_from_slice(&out_v.to_le_bytes());
+            });
         }
     }
 

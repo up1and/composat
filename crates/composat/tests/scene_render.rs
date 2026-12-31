@@ -322,6 +322,69 @@ fn test_scene_render_pixel_format_auto() {
 }
 
 #[test]
+fn test_scheduler_worker_compression_and_sparse_parity() {
+    use tiff::tags::Tag;
+
+    let tmp = TempDir::new().unwrap();
+    let (hsd_dir, out_dir) = (tmp.path().join("hsd"), tmp.path().join("out"));
+    std::fs::create_dir_all(&hsd_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 64x64 with left half space mask (65534 -> RGBA8 [0,0,0,0]) so left tile column is sparse.
+    let (w, h) = (64usize, 64usize);
+    let mut pixels = vec![1000u16; w * h];
+    for y in 0..h {
+        for x in 0..(w / 2) {
+            pixels[y * w + x] = 65534;
+        }
+    }
+    common::hsd::write_synth_ir4_dir(&hsd_dir, w as u16, h as u16, &pixels);
+    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+
+    let tiled = TiffLayout::Tiled { tile_width: 32, tile_height: 32 };
+    let stripped = TiffLayout::Stripped { rows_per_strip: 16 };
+
+    let mut tiled_ref = None;
+    let mut stripped_ref = None;
+    let mut cog_ref = None;
+
+    for threads in [1usize, 4usize] {
+        let tiled_out = out_dir.join(format!("tiled_{threads}.tif"));
+        scene.render("dust", &tiled_out, &RenderOptions {
+            layout: tiled, compression: Compression::Deflate, format: PixelFormat::Rgba8.into(),
+            threads, ..Default::default()
+        }).unwrap();
+        let px_tiled = decode_u8_tiff(&tiled_out);
+        let mut dec = Decoder::new(std::fs::File::open(&tiled_out).unwrap()).unwrap();
+        let offs = dec.get_tag_u64_vec(Tag::TileOffsets).unwrap();
+        let cnts = dec.get_tag_u64_vec(Tag::TileByteCounts).unwrap();
+        assert_eq!((offs[0], cnts[0]), (0, 0), "left-top tile must be sparse");
+        assert_eq!((offs[2], cnts[2]), (0, 0), "left-bottom tile must be sparse");
+        assert!(offs[1] > 0 && cnts[1] > 0 && offs[3] > 0 && cnts[3] > 0);
+        if let Some(ref r) = tiled_ref { assert_eq!(&px_tiled, r); } else { tiled_ref = Some(px_tiled.clone()); }
+
+        let stripped_out = out_dir.join(format!("stripped_{threads}.tif"));
+        scene.render("dust", &stripped_out, &RenderOptions {
+            layout: stripped, compression: Compression::Deflate, format: PixelFormat::Rgba8.into(),
+            threads, ..Default::default()
+        }).unwrap();
+        let px_stripped = decode_u8_tiff(&stripped_out);
+        assert_eq!(px_stripped, px_tiled);
+        if let Some(ref r) = stripped_ref { assert_eq!(&px_stripped, r); } else { stripped_ref = Some(px_stripped); }
+
+        let cog_out = out_dir.join(format!("cog_{threads}.tif"));
+        scene.render("dust", &cog_out, &RenderOptions {
+            layout: tiled, compression: Compression::Deflate, format: PixelFormat::Rgba8.into(),
+            cog: true, threads, ..Default::default()
+        }).unwrap();
+        assert_valid_cog_structure(&cog_out, &[(64, 64), (32, 32)], false, true);
+        let px_cog = decode_u8_tiff(&cog_out);
+        assert_eq!(px_cog, px_tiled);
+        if let Some(ref r) = cog_ref { assert_eq!(&px_cog, r); } else { cog_ref = Some(px_cog); }
+    }
+}
+
+#[test]
 fn test_scene_native_resolution() {
     use common::hsd::write_synth_vnir_bz2;
 

@@ -206,3 +206,69 @@ fn test_atomic_output_cleanup_and_overwrite() {
     assert!(list_composat_tmp_files(dir.path()).is_empty());
     assert_eq!(decode_u8_tiff(&existing_path), tile);
 }
+
+#[test]
+fn test_geotiff_sparse_zero_tiles_and_non_zero_nodata_preservation() {
+    let tmp = TempDir::new().unwrap();
+    let (w, h, ts) = (64usize, 64usize, 32usize);
+    let area = AreaDefinition::from_proj4("4326", "EPSG:4326", w, h, [100.0, 10.0, 110.0, 20.0]).unwrap();
+    let layout = TiffLayout::Tiled { tile_width: ts, tile_height: ts };
+
+    // 1. Rgba8: left column tiles (indices 0, 2) are all-zero -> sparse (0, 0).
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in ts..w {
+            let off = (y * w + x) * 4;
+            rgba[off..off + 4].copy_from_slice(&[((x * 3) % 256) as u8, ((y * 5) % 256) as u8, 99, 255]);
+        }
+    }
+    let rgba_path = tmp.path().join("sparse_rgba.tif");
+    write_pattern_geotiff(&rgba_path, &area, &rgba, GeoTiffOptions {
+        layout, compression: Compression::Deflate, format: PixelFormat::Rgba8,
+        bigtiff: BigTiffMode::Never, bigtiff_threshold_bytes: u64::MAX,
+    });
+    let mut dec = Decoder::new(File::open(&rgba_path).unwrap()).unwrap();
+    let offs = dec.get_tag_u64_vec(Tag::TileOffsets).unwrap();
+    let cnts = dec.get_tag_u64_vec(Tag::TileByteCounts).unwrap();
+    assert_eq!((offs[0], cnts[0]), (0, 0));
+    assert_eq!((offs[2], cnts[2]), (0, 0));
+    assert!(offs[1] > 0 && cnts[1] > 0);
+    assert!(offs[3] > 0 && cnts[3] > 0);
+    assert_eq!(decode_u8_tiff(&rgba_path), rgba);
+
+    // 2. Rgb8 { nodata: 7 }: all-zero tile must NOT be emitted sparsely.
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in ts..w {
+            let off = (y * w + x) * 3;
+            rgb[off..off + 3].copy_from_slice(&[10, 20, 30]);
+        }
+    }
+    let rgb_path = tmp.path().join("nosparse_rgb_nd7.tif");
+    write_pattern_geotiff(&rgb_path, &area, &rgb, GeoTiffOptions {
+        layout, compression: Compression::Deflate, format: PixelFormat::Rgb8 { nodata: 7 },
+        bigtiff: BigTiffMode::Never, bigtiff_threshold_bytes: u64::MAX,
+    });
+    let mut rgb_dec = Decoder::new(File::open(&rgb_path).unwrap()).unwrap();
+    let rgb_cnts = rgb_dec.get_tag_u64_vec(Tag::TileByteCounts).unwrap();
+    assert!(rgb_cnts.iter().all(|&c| c > 0));
+    assert_eq!(decode_u8_tiff(&rgb_path), rgb);
+
+    // 3. Float32: all-0.0 tile must NOT be emitted sparsely (GDAL_NODATA is "nan").
+    let mut f32_vals = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in ts..w {
+            f32_vals[y * w + x] = (x + y) as f32 * 0.25;
+        }
+    }
+    let f32_path = tmp.path().join("nosparse_f32.tif");
+    write_pattern_geotiff(&f32_path, &area, &f32_to_le_bytes(&f32_vals), GeoTiffOptions {
+        layout, compression: Compression::Deflate, format: PixelFormat::Float32,
+        bigtiff: BigTiffMode::Never, bigtiff_threshold_bytes: u64::MAX,
+    });
+    let mut fdec = Decoder::new(File::open(&f32_path).unwrap()).unwrap();
+    let f32_cnts = fdec.get_tag_u64_vec(Tag::TileByteCounts).unwrap();
+    assert!(f32_cnts.iter().all(|&c| c > 0));
+    let DecodingResult::F32(actual) = fdec.read_image().unwrap() else { panic!("expected F32"); };
+    assert_f32_slice_eq_with_nan(&actual, &f32_vals, "nosparse_f32");
+}

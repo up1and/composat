@@ -1,4 +1,4 @@
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +33,16 @@ impl AtomicFile {
             path,
             writer: BufWriter::with_capacity(256 * 1024, temp),
         })
+    }
+
+    /// Flush and inspect the 2-byte TIFF version magic at offset 2 (`42` Classic, `43` BigTIFF).
+    pub(crate) fn read_tiff_magic_version(&mut self) -> Result<u16> {
+        self.writer.flush()?;
+        let f = self.writer.get_mut();
+        f.seek(SeekFrom::Start(0))?;
+        let mut hdr = [0u8; 4];
+        f.read_exact(&mut hdr)?;
+        Ok(u16::from_le_bytes([hdr[2], hdr[3]]))
     }
 
     /// Flush buffered bytes and atomically rename the temporary file onto the destination path.

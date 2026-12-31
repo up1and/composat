@@ -84,15 +84,13 @@ proptest! {
         }
         writer.finish_owned().unwrap();
 
-        let mut dec = tiff::decoder::Decoder::new(File::open(&path).unwrap()).unwrap();
         if comp == Compression::Zstd {
             // tiff 0.9 decoder does not implement Zstd (tag 50000); verify readable IFD/dimensions.
+            let mut dec = tiff::decoder::Decoder::new(File::open(&path).unwrap()).unwrap();
             prop_assert_eq!(dec.dimensions().unwrap(), (width as u32, height as u32));
             prop_assert!(std::fs::metadata(&path).unwrap().len() > 0);
         } else {
-            let tiff::decoder::DecodingResult::U8(decoded) = dec.read_image().unwrap() else {
-                panic!("expected u8 TIFF");
-            };
+            let decoded = crate::common::tiff::decode_u8_tiff(&path);
             prop_assert_eq!(decoded, full);
         }
     }

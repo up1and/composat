@@ -126,3 +126,61 @@ fn test_cog_writer_overviews_layout_formats_and_compressions() {
     assert_valid_cog_structure(&small_path, &[(24, 20)], false, true);
     assert_eq!(decode_u8_tiff(&small_path), small_rgba);
 }
+
+#[test]
+fn test_cog_sparse_tiles_cascade_through_overviews() {
+    let tmp = TempDir::new().unwrap();
+    let (w, h, tw, th) = (128usize, 128usize, 32usize, 32usize);
+    let expected_ovs = compute_overview_dimensions(w, h, tw, th);
+    assert_eq!(expected_ovs, vec![(64, 64), (32, 32)]);
+    let mut expected_dims = vec![(w, h)];
+    expected_dims.extend_from_slice(&expected_ovs);
+    let area = AreaDefinition::from_proj4("4326", "EPSG:4326", w, h, [100.0, 10.0, 145.0, 45.0]).unwrap();
+
+    // Left half all-zero, right half patterned -> L0 left 8 tiles and L1 left 2 tiles are sparse.
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in (w / 2)..w {
+            let off = (y * w + x) * 4;
+            rgba[off..off + 4].copy_from_slice(&[((x * 7) % 256) as u8, ((y * 3) % 256) as u8, 120, 255]);
+        }
+    }
+
+    let path = tmp.path().join("sparse_cog.tif");
+    let opts = CogOptions {
+        tile_width: tw,
+        tile_height: th,
+        compression: Compression::Deflate,
+        format: PixelFormat::Rgba8,
+        bigtiff: BigTiffMode::Never,
+        bigtiff_threshold_bytes: u64::MAX,
+        write_gdal_ghost_header: true,
+    };
+    write_pattern_cog(&path, &area, &rgba, opts, false);
+    assert_cog_pyramid_matches(&path, &expected_dims, &rgba, PixelFormat::Rgba8, false, true, "sparse_cog");
+
+    let raw = std::fs::read(&path).unwrap();
+    let ifds = parse_tiff_ifds(&raw, false, true);
+
+    // L0: 4x4 grid, columns 0..2 are sparse.
+    let l0_offs = read_ifd_offsets_vec(&ifds[0], 324, false);
+    let l0_cnts = read_ifd_offsets_vec(&ifds[0], 325, false);
+    for ty in 0..4 {
+        for tx in 0..4 {
+            let idx = ty * 4 + tx;
+            if tx < 2 {
+                assert_eq!((l0_offs[idx], l0_cnts[idx]), (0, 0), "L0 ({tx},{ty}) should be sparse");
+            } else {
+                assert!(l0_offs[idx] > 0 && l0_cnts[idx] > 0, "L0 ({tx},{ty}) should be non-sparse");
+            }
+        }
+    }
+
+    // L1: 2x2 grid, column 0 cascaded to sparse.
+    let l1_offs = read_ifd_offsets_vec(&ifds[1], 324, false);
+    let l1_cnts = read_ifd_offsets_vec(&ifds[1], 325, false);
+    assert_eq!((l1_offs[0], l1_cnts[0]), (0, 0));
+    assert_eq!((l1_offs[2], l1_cnts[2]), (0, 0));
+    assert!(l1_offs[1] > 0 && l1_cnts[1] > 0);
+    assert!(l1_offs[3] > 0 && l1_cnts[3] > 0);
+}

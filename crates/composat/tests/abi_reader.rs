@@ -336,8 +336,11 @@ fn test_real_goes19_dataset_if_present() {
         let r = scene
             .render(name, out_dir.path().join(format!("{name}.tif")), &opts)
             .expect("render GOES-19 crops");
-        let len = std::fs::metadata(&r.output_path).unwrap().len();
-        assert!(len > 1024, "{} output unexpectedly small: {len}", r.composite);
+        let bytes = std::fs::read(&r.output_path).unwrap();
+        assert!(bytes.len() >= 8, "{} output truncated: {}", r.composite, bytes.len());
+        assert_eq!(&bytes[..2], b"II", "{} invalid TIFF byte order", r.composite);
+        let ver = u16::from_le_bytes([bytes[2], bytes[3]]);
+        assert!(ver == 42 || ver == 43, "{} invalid TIFF version {ver}", r.composite);
     }
 }
 
