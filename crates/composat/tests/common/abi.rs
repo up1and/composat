@@ -114,6 +114,24 @@ pub fn base_abi_builder(spec: &AbiBaseSpec<'_>) -> Hdf5Builder {
         .dataset(rad_ds)
 }
 
+pub fn with_scalar_f64(fb: Hdf5Builder, name: &str, value: f64, fill: Option<f64>) -> Hdf5Builder {
+    let mut ds = DatasetBuilder::typed_data(name, vec![1], &[value]).unwrap();
+    if let Some(fv) = fill {
+        ds = ds.attribute(AttributeBuilder::scalar("_FillValue", fv).unwrap());
+    }
+    fb.dataset(ds)
+}
+
+pub fn with_planck(fb: Hdf5Builder, fk1: f64, fk2: f64, bc1: Option<f64>, bc2: f64) -> Hdf5Builder {
+    let fb = with_scalar_f64(with_scalar_f64(fb, "planck_fk1", fk1, None), "planck_fk2", fk2, None);
+    let fb = if let Some(v) = bc1 {
+        with_scalar_f64(fb, "planck_bc1", v, None)
+    } else {
+        fb
+    };
+    with_scalar_f64(fb, "planck_bc2", bc2, None)
+}
+
 pub fn write_abi_file(
     dir: &Path,
     name: &str,

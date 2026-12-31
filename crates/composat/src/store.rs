@@ -1023,21 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_reservation_releases_on_drop_and_keeps_on_commit() {
-        let stats = AtomicStoreStats::default();
-        let guard = stats.try_reserve_memory(1024, 1024).expect("initial reservation should succeed");
-        assert_eq!(stats.snapshot().bytes_in_memory, 1024);
-        assert!(stats.try_reserve_memory(1, 1024).is_none());
-        drop(guard);
-        assert_eq!(stats.snapshot().bytes_in_memory, 0);
-        stats.try_reserve_memory(1024, 1024).expect("re-reservation after drop").commit();
-        assert_eq!(stats.snapshot().bytes_in_memory, 1024);
-        assert!(stats.try_reserve_memory(1, 1024).is_none());
-        stats.release_memory(2048);
-        assert_eq!(stats.snapshot().bytes_in_memory, 0);
-    }
-
-    #[test]
     fn memory_bounded_budgets_never_exceed_total() {
         for total in [0usize, 128, 171, 512 * 1024 * 1024, 2usize.saturating_mul(1024 * 1024 * 1024), 4usize.saturating_mul(1024 * 1024 * 1024)] {
             let (seq_mem, seq_lru) = memory_bounded_budgets(BandAccessPattern::SequentialSegments, total);

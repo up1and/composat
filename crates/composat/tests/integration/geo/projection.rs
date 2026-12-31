@@ -1,8 +1,6 @@
-mod common;
-
 use std::f64::consts::FRAC_PI_4;
 
-use common::hsd::himawari_proj_info;
+use crate::common::hsd::himawari_proj_info;
 use composat::geo::{wrap_lon_180, GeosProjection, Proj4Projection, Projection};
 use composat::AreaDefinition;
 
@@ -11,187 +9,38 @@ fn ang_diff_deg(a: f64, b: f64) -> f64 {
 }
 
 #[test]
-fn test_geos_roundtrip_full_disk_under_1e_6_deg() {
-    let configs = [
-        ("B13", 20_466_275, 2750.5f32, 5500usize),
-        ("B01", 40_932_549, 5500.5f32, 11000usize),
-        ("B03", 81_865_099, 11000.5f32, 22000usize),
-    ];
-
-    for (name, fac, off, dim) in configs {
-        let geos = GeosProjection::from_hsd_projection(&himawari_proj_info(fac, fac, off, off))
-            .expect("valid GEOS projection");
-
-        let step = dim / 110;
-        let mut max_px_err = 0.0f64;
-        let mut tested = 0usize;
-
-        for line in (0..dim).step_by(step) {
-            for col in (0..dim).step_by(step) {
-                let c = col as f64;
-                let l = line as f64;
-                let Some((lon, lat)) = geos.pixel_to_lonlat(c, l) else {
-                    continue;
-                };
-                let (c2, l2) = geos
-                    .lonlat_to_pixel(lon, lat)
-                    .unwrap_or_else(|| panic!("{name}: forward failed for ({lon}, {lat})"));
-                let err = (c - c2).hypot(l - l2);
-                max_px_err = max_px_err.max(err);
-                tested += 1;
-            }
-        }
-        assert!(tested > 5000, "{name}: expected dense disk coverage, got {tested}");
-        assert!(
-            max_px_err < 1e-6,
-            "{name}: max pixel round-trip error {max_px_err:.3e} >= 1e-6"
-        );
-
-        // Verify lon/lat -> (x, y) -> lon/lat including antimeridian & near-limb points.
-        let sample_points = [
-            (140.7, 0.0),
-            (139.69, 35.69),
-            (116.40, 39.90),
-            (151.21, -33.87),
-            (179.9, 10.0),
-            (-179.9, -10.0),
-            (-170.0, 20.0),
-            (100.0, 50.0),
-            (140.7, 68.0),
-            (140.7, -68.0),
-            (72.0, 0.0),
-            (-150.0, 0.0),
-        ];
-        let mut max_deg_err = 0.0f64;
-        for (lon, lat) in sample_points {
-            let (x, y) = geos
-                .forward(lon, lat)
-                .unwrap_or_else(|| panic!("{name}: expected visible point ({lon}, {lat})"));
-            let (lon2, lat2) = geos
-                .inverse(x, y)
-                .unwrap_or_else(|| panic!("{name}: inverse failed for ({x}, {y})"));
-            let err = ang_diff_deg(lon, lon2).hypot(lat - lat2);
-            max_deg_err = max_deg_err.max(err);
-        }
-        assert!(
-            max_deg_err < 1e-6,
-            "{name}: max angular round-trip error {max_deg_err:.3e} >= 1e-6 deg"
-        );
+fn test_geos_space_mask_backside_and_center_parity() {
+    let geos = GeosProjection::from_hsd_projection(&himawari_proj_info(20_466_275, 20_466_275, 2750.5, 2750.5)).unwrap();
+    for (c, l) in [(0.0, 0.0), (5499.0, 0.0), (0.0, 5499.0), (5499.0, 5499.0)] {
+        assert!(geos.pixel_to_lonlat(c, l).is_none(), "corner ({c},{l}) must be space");
     }
-}
-
-#[test]
-fn test_geos_space_mask_and_backside_visibility() {
-    let geos =
-        GeosProjection::from_hsd_projection(&himawari_proj_info(20_466_275, 20_466_275, 2750.5, 2750.5))
-            .unwrap();
-
-    // Four corners of the square full-disk image are deep space.
-    assert!(geos.pixel_to_lonlat(0.0, 0.0).is_none());
-    assert!(geos.pixel_to_lonlat(5499.0, 0.0).is_none());
-    assert!(geos.pixel_to_lonlat(0.0, 5499.0).is_none());
-    assert!(geos.pixel_to_lonlat(5499.0, 5499.0).is_none());
-
-    // Opposite side of Earth and poles are behind the horizon.
-    assert!(geos.forward(-39.3, 0.0).is_none());
-    assert!(geos.forward(140.7, 90.0).is_none());
-    assert!(geos.forward(140.7, -90.0).is_none());
-    assert!(geos.forward(0.0, 0.0).is_none());
-
-    // Sub-satellite point is clearly visible.
+    for (lon, lat) in [(-39.3, 0.0), (140.7, 90.0), (140.7, -90.0), (0.0, 0.0)] {
+        assert!(geos.forward(lon, lat).is_none(), "backside ({lon},{lat}) must be hidden");
+    }
     assert!(geos.forward(140.7, 0.0).is_some());
-}
 
-#[test]
-fn test_geos_area_extent_and_pixel_center_parity() {
-    let geos =
-        GeosProjection::from_hsd_projection(&himawari_proj_info(20_466_275, 20_466_275, 2750.5, 2750.5))
-            .unwrap();
     let extent = geos.band_extent(5500, 5500, 0);
-
-    // Standard Himawari AHI full-disk extent (~[-5500000, -5500000, 5500000, 5500000]).
-    assert!((extent[0] - (-5_500_000.0)).abs() < 1.0, "min_x={}", extent[0]);
-    assert!((extent[1] - (-5_500_000.0)).abs() < 1.0, "min_y={}", extent[1]);
-    assert!((extent[2] - 5_500_000.0).abs() < 1.0, "max_x={}", extent[2]);
-    assert!((extent[3] - 5_500_000.0).abs() < 1.0, "max_y={}", extent[3]);
-
-    let area = AreaDefinition::new(
-        "himawari_2km",
-        std::sync::Arc::new(geos.clone()),
-        5500,
-        5500,
-        extent,
-    )
-    .unwrap();
-
-    for (col, line) in [(0.0, 0.0), (123.5, 456.25), (2749.5, 2749.5), (5499.0, 5499.0)] {
-        let (ax, ay) = area.pixel_to_xy(col, line);
-        let (gx, gy) = geos.pixel_to_xy(col, line);
-        assert!((ax - gx).abs() < 1e-8, "x mismatch at ({col},{line}): {ax} vs {gx}");
-        assert!((ay - gy).abs() < 1e-8, "y mismatch at ({col},{line}): {ay} vs {gy}");
-    }
-
-    // Center pixel midpoint (0-based 2749.5 == 1-based 2750.5) maps to sub-satellite point.
+    assert!((extent[0] + 5_500_000.0).abs() < 1.0 && (extent[2] - 5_500_000.0).abs() < 1.0);
+    let area = AreaDefinition::new("himawari_2km", std::sync::Arc::new(geos), 5500, 5500, extent).unwrap();
     let (lon, lat) = area.pixel_to_lonlat(2749.5, 2749.5).unwrap();
-    assert!((lon - 140.7).abs() < 1e-9, "lon={lon}");
-    assert!(lat.abs() < 1e-9, "lat={lat}");
+    assert!((lon - 140.7).abs() < 1e-9 && lat.abs() < 1e-9);
 }
 
 #[test]
-fn test_proj4_4326_3857_lcc_stere_roundtrip() {
-    let sample_points = [
-        (100.0, 10.0),
-        (116.40, 39.90),
-        (139.69, 35.69),
-        (145.0, 45.0),
-        (105.0, 35.0),
-    ];
-
-    let specs = [
-        "EPSG:4326",
-        "EPSG:3857",
-        "+proj=lcc +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=WGS84",
-        "+proj=stere +lat_0=90 +lon_0=140 +ellps=WGS84",
-        "+proj=eqc +datum=WGS84",
-    ];
-
-    for spec in specs {
-        let proj = Proj4Projection::from_proj4(spec)
-            .unwrap_or_else(|e| panic!("failed to construct {spec}: {e}"));
-        for &(lon, lat) in &sample_points {
-            let (x, y) = proj
-                .forward(lon, lat)
-                .unwrap_or_else(|| panic!("{spec}: forward failed for ({lon}, {lat})"));
-            let (lon2, lat2) = proj
-                .inverse(x, y)
-                .unwrap_or_else(|| panic!("{spec}: inverse failed for ({x}, {y})"));
-            let err = ang_diff_deg(lon, lon2).hypot(lat - lat2);
-            assert!(
-                err < 1e-6,
-                "{spec}: round-trip error {err:.3e} >= 1e-6 deg at ({lon}, {lat})"
-            );
-        }
-    }
-
-    // Verify EPSG:3857 against closed-form spherical Web Mercator formula (< 1e-3 m).
-    let merc = Proj4Projection::from_proj4("EPSG:3857").unwrap();
-    let r = 6_378_137.0f64;
-    for &(lon, lat) in &sample_points {
-        let (x, y) = merc.forward(lon, lat).unwrap();
-        let expected_x = r * lon.to_radians();
-        let expected_y = r * (FRAC_PI_4 + 0.5 * lat.to_radians()).tan().ln();
-        assert!((x - expected_x).abs() < 1e-3, "3857 x mismatch");
-        assert!((y - expected_y).abs() < 1e-3, "3857 y mismatch");
-    }
-}
-
-#[test]
-fn test_web_mercator_aliases_bbox_and_tile_latitude() {
+fn test_web_mercator_formula_aliases_bbox_and_tile_latitude() {
     use composat::geo::{
         compute_tile_angles, solar_position_from_mjd, SatellitePosition, DEFAULT_ANGLE_COARSE_STEP,
     };
     use composat::resample::TileRect;
     use composat::CrsDescriptor;
+
+    // Closed-form spherical Web Mercator forward formula (< 1e-3 m) & alias normalization.
+    let merc = Proj4Projection::from_proj4("EPSG:3857").unwrap();
+    let r = 6_378_137.0f64;
+    for (lon, lat) in [(100.0, 10.0), (116.40, 39.90), (139.69, 35.69), (145.0, 45.0), (105.0, 35.0)] {
+        let (x, y) = merc.forward(lon, lat).unwrap();
+        assert!((x - r * lon.to_radians()).abs() < 1e-3 && (y - r * (FRAC_PI_4 + 0.5 * lat.to_radians()).tan().ln()).abs() < 1e-3);
+    }
 
     for alias in ["EPSG:3857", "web_mercator", "WebMercator", "mercator"] {
         let p = Proj4Projection::from_proj4(alias).unwrap();

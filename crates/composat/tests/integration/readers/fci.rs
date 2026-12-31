@@ -1,6 +1,3 @@
-#[path = "common/fci.rs"]
-mod fci_fixture;
-
 use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +11,7 @@ use composat::{
     AreaDefinition, BandKey, BandStoreMode, CalibMode, RayleighMode, RecipeRegistry, RenderOptions,
     SatelliteDataset, Scene, SensorKind,
 };
-use fci_fixture::{write_synth_fci_3band_chunk, write_vis06_chunk, FciChunkSpec};
+use crate::common::fci::{write_synth_fci_3band_chunk, write_vis06_chunk, FciChunkSpec};
 
 #[test]
 fn test_synthetic_fci_calibration_flip_dual_gain_and_recipes() {
@@ -195,61 +192,31 @@ fn test_real_meteosat12_fci_dataset_if_present() {
 
     let scene = Scene::open(&dir).expect("Scene::open Meteosat-12 FCI dir");
     let ds = scene.dataset();
-    assert_eq!(ds.sensor(), SensorKind::Fci);
-    assert_eq!(ds.platform(), "MTG-I1");
-    assert_eq!(ds.available_bands().len(), 16);
-
-    let utc = mjd_to_utc_string(ds.obs_time_midpoint_mjd());
-    assert!(utc.starts_with("2025-12-15T09:0"), "unexpected UTC {utc}");
-    assert!((ds.satellite_position().lon_deg - 0.0).abs() < 1e-4);
-
-    let v06 = BandKey::new("vis_06");
-    let ir105 = BandKey::new("ir_105");
-    let v06_meta = ds.band_meta(&v06).unwrap();
-    let ir105_meta = ds.band_meta(&ir105).unwrap();
-    assert_eq!((v06_meta.area.width(), v06_meta.area.height()), (11_136, 11_136));
-    assert_eq!((ir105_meta.area.width(), ir105_meta.area.height()), (5_568, 5_568));
-    assert_eq!(v06_meta.nominal_resolution_m, 1000);
-    assert_eq!(ir105_meta.nominal_resolution_m, 2000);
-
-    let geos = ir105_meta.area.projection().as_geos().unwrap();
-    assert_eq!(geos.sweep(), SweepAxis::Y);
-    let ext = ir105_meta.area.extent();
-    assert!((ext[0] - (-5_568_000.0)).abs() < 1500.0, "unexpected extent {ext:?}");
-    assert!((ext[1] - (-5_568_000.0)).abs() < 1500.0, "unexpected extent {ext:?}");
-    assert!((ext[2] - 5_568_000.0).abs() < 1500.0, "unexpected extent {ext:?}");
-    assert!((ext[3] - 5_568_000.0).abs() < 1500.0, "unexpected extent {ext:?}");
-
-    // Verify space corner is NaN and interior ir_105 BT is physically realistic.
-    let store = BandStore::new(
+    super::assert_real_dataset_smoke(
         scene.dataset_arc(),
-        BandStoreMode::ChunkCached {
+        &super::RealDatasetSmoke {
+            sensor: SensorKind::Fci,
+            platform: "MTG-I1",
+            band_count: 16,
+            utc_prefix: "2025-12-15T09:0",
+            sub_lon_deg: 0.0,
+            sweep_band: "ir_105",
+            expected_sweep: SweepAxis::Y,
+            res_checks: &[("vis_06", 1000), ("ir_105", 2000)],
+            space_band: "ir_105",
+            interior_checks: &[("ir_105", false)],
             lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
         },
     );
-    let ir_lut = store
-        .open_band(&ir105)
-        .unwrap()
-        .build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)
-        .unwrap();
-    let mut corner = [0u16; 1];
-    store.read_rect(&ir105, 0, 0, 1, 1, &mut corner).unwrap();
-    assert!(ir_lut.calibrate_pixel(corner[0]).is_nan(), "space corner should be NaN");
+    let v06 = BandKey::new("vis_06");
+    let ir105 = BandKey::new("ir_105");
+    let (v06_meta, ir105_meta) = (ds.band_meta(&v06).unwrap(), ds.band_meta(&ir105).unwrap());
+    assert_eq!((v06_meta.area.width(), v06_meta.area.height()), (11_136, 11_136));
+    assert_eq!((ir105_meta.area.width(), ir105_meta.area.height()), (5_568, 5_568));
+    let ext = ir105_meta.area.extent();
+    assert!((ext[0] + 5_568_000.0).abs() < 1500.0 && (ext[2] - 5_568_000.0).abs() < 1500.0);
 
-    let mut center_buf = vec![0u16; 64 * 64];
-    store
-        .read_rect(&ir105, 2750, 2750, 64, 64, &mut center_buf)
-        .unwrap();
-    let mut valid = 0usize;
-    for &dn in &center_buf {
-        let bt = ir_lut.calibrate_pixel(dn);
-        if bt.is_finite() {
-            assert!((170.0..340.0).contains(&bt), "unrealistic ir_105 BT {bt} K");
-            valid += 1;
-        }
-    }
-    assert!(valid > 3500, "expected mostly valid interior pixels, got {valid}");
-
+    let store = BandStore::new(scene.dataset_arc(), BandStoreMode::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES });
     // Empirical East/West sunlit orientation check on vis_06 at 09:00 UTC in northern subtropics.
     // East (Arabia/East Africa, x~8500..9000) is in bright mid-morning sun;
     // far West (Atlantic, x~1500..2000) is near the morning terminator and much dimmer.

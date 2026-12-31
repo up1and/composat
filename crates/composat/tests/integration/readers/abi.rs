@@ -1,11 +1,8 @@
-#[path = "common/abi.rs"]
-mod abi_fixture;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi_fixture::{write_abi_file, AbiBaseSpec, NC_FILL_FLOAT};
-use hdf5_writer::{AttributeBuilder, DatasetBuilder};
+use crate::common::abi::{with_planck, with_scalar_f64, write_abi_file, AbiBaseSpec, NC_FILL_FLOAT};
+use hdf5_writer::DatasetBuilder;
 use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::geo::SweepAxis;
 use composat::reader::abi::AbiDataset;
@@ -50,12 +47,9 @@ fn build_synthetic_abi_file(
     };
     write_abi_file(path.parent().unwrap(), path.file_name().unwrap().to_str().unwrap(), &spec, |fb| {
         if is_vnir {
-            fb.dataset(DatasetBuilder::typed_data("kappa0", vec![1], &[0.002_f64]).unwrap())
+            with_scalar_f64(fb, "kappa0", 0.002_f64, None)
         } else {
-            fb.dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[0.0755_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.99975_f64]).unwrap())
+            with_planck(fb, 10_803.3_f64, 1_392.74_f64, Some(0.0755_f64), 0.99975_f64)
         }
     });
 }
@@ -232,91 +226,26 @@ fn test_real_goes19_dataset_if_present() {
     }
 
     let ds = Arc::new(AbiDataset::from_dir(&dir).expect("open GOES-19 dataset"));
-    assert_eq!(ds.sensor(), SensorKind::Abi);
-    assert_eq!(ds.platform(), "GOES-19");
-    let bands = ds.available_bands();
-    assert_eq!(bands.len(), 16);
-    assert_eq!(bands[0], BandKey::new("C01"));
-    assert_eq!(bands[15], BandKey::new("C16"));
-
-    let obs_utc = mjd_to_utc_string(ds.obs_time_midpoint_mjd());
-    assert!(
-        obs_utc.starts_with("2026-04-10T04:05:"),
-        "unexpected obs_utc: {obs_utc}"
-    );
-    assert!((ds.satellite_position().lon_deg - (-75.0)).abs() < 1e-4);
-
-    assert_eq!(ds.band_meta(&BandKey::new("C02")).unwrap().nominal_resolution_m, 500);
-    assert_eq!(ds.band_meta(&BandKey::new("C01")).unwrap().nominal_resolution_m, 1000);
-    assert_eq!(ds.band_meta(&BandKey::new("C03")).unwrap().nominal_resolution_m, 1000);
-    assert_eq!(ds.band_meta(&BandKey::new("C05")).unwrap().nominal_resolution_m, 1000);
-    assert_eq!(ds.band_meta(&BandKey::new("C13")).unwrap().nominal_resolution_m, 2000);
-
-    let c01_ext = ds.band_meta(&BandKey::new("C01")).unwrap().area.extent();
-    assert!((c01_ext[0] - (-5_434_894.955)).abs() < 0.5, "c01 ext={c01_ext:?}");
-    assert!((c01_ext[2] - 5_434_894.964).abs() < 0.5, "c01 ext={c01_ext:?}");
-
-    let c13_ext = ds.band_meta(&BandKey::new("C13")).unwrap().area.extent();
-    assert!((c13_ext[0] - (-5_434_894.701)).abs() < 0.5, "c13 ext={c13_ext:?}");
-    assert!((c13_ext[2] - 5_434_895.218).abs() < 0.5, "c13 ext={c13_ext:?}");
-
-    let c13_geos = ds
-        .band_meta(&BandKey::new("C13"))
-        .unwrap()
-        .area
-        .projection()
-        .as_geos()
-        .unwrap();
-    assert_eq!(c13_geos.sweep(), SweepAxis::X);
-
-    // Sample interior windows and confirm realistic physical ranges + space NaN mask.
-    let store = BandStore::new(
+    super::assert_real_dataset_smoke(
         Arc::clone(&ds) as Arc<dyn SatelliteDataset>,
-        BandStoreMode::ChunkCached {
+        &super::RealDatasetSmoke {
+            sensor: SensorKind::Abi,
+            platform: "GOES-19",
+            band_count: 16,
+            utc_prefix: "2026-04-10T04:05:",
+            sub_lon_deg: -75.0,
+            sweep_band: "C13",
+            expected_sweep: SweepAxis::X,
+            res_checks: &[("C02", 500), ("C01", 1000), ("C03", 1000), ("C05", 1000), ("C13", 2000)],
+            space_band: "C13",
+            interior_checks: &[("C01", true), ("C02", true), ("C07", false), ("C13", false)],
             lru_budget_bytes: 32 * 1024 * 1024,
         },
     );
-    let mut raw = vec![0u16; 256 * 256];
-    for (code, is_vnir) in [("C01", true), ("C02", true), ("C07", false), ("C13", false)] {
-        let key = BandKey::new(code);
-        let meta = ds.band_meta(&key).unwrap();
-        let cx = meta.area.width() / 2 - 128;
-        let cy = meta.area.height() / 2 - 128;
-        store.read_rect(&key, cx, cy, 256, 256, &mut raw).unwrap();
-        let src = store.open_band(&key).unwrap();
-        let lut = src
-            .build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)
-            .unwrap();
-        let mut valid = 0usize;
-        for &dn in &raw {
-            let v = lut.calibrate_pixel(dn);
-            if v.is_finite() {
-                valid += 1;
-                if is_vnir {
-                    assert!(
-                        (-10.0..=150.0).contains(&v),
-                        "{code} out-of-range reflectance {v} (dn={dn})"
-                    );
-                } else {
-                    assert!(
-                        (150.0..=360.0).contains(&v),
-                        "{code} out-of-range BT {v} (dn={dn})"
-                    );
-                }
-            }
-        }
-        assert!(valid > 60_000, "{code} expected mostly valid nadir pixels, got {valid}");
-    }
-
-    // Space corner of C13 should be NaN.
-    let mut corner = [0u16; 1];
-    store.read_rect(&BandKey::new("C13"), 0, 0, 1, 1, &mut corner).unwrap();
-    let c13_lut = store
-        .open_band(&BandKey::new("C13"))
-        .unwrap()
-        .build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)
-        .unwrap();
-    assert!(c13_lut.calibrate_pixel(corner[0]).is_nan());
+    let c01_ext = ds.band_meta(&BandKey::new("C01")).unwrap().area.extent();
+    assert!((c01_ext[0] - (-5_434_894.955)).abs() < 0.5 && (c01_ext[2] - 5_434_894.964).abs() < 0.5);
+    let c13_ext = ds.band_meta(&BandKey::new("C13")).unwrap().area.extent();
+    assert!((c13_ext[0] - (-5_434_894.701)).abs() < 0.5 && (c13_ext[2] - 5_434_895.218).abs() < 0.5);
 
     // Render small geographic crops of multiple composites.
     let out_dir = tempfile::tempdir().unwrap();
@@ -357,17 +286,10 @@ fn test_abi_filters_netcdf_fill_sentinels_for_calibration_scalars() {
         "OR_ABI-L1b-RadF-M6C02_G19_s20261000400000.nc",
         &AbiBaseSpec::unchunked(2, 0.64, &rad_data, c02_scale, c02_offset, "W m-2 sr-1 um-1"),
         |fb| {
-            fb.dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[NC_FILL_FLOAT]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[NC_FILL_FLOAT]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[NC_FILL_FLOAT]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[NC_FILL_FLOAT]).unwrap())
-                .dataset(
-                    DatasetBuilder::typed_data("kappa0", vec![1], &[9999.0_f64])
-                        .unwrap()
-                        .attribute(AttributeBuilder::scalar("_FillValue", 9999.0_f64).unwrap()),
-                )
-                .dataset(DatasetBuilder::typed_data("esun", vec![1], &[esun]).unwrap())
-                .dataset(DatasetBuilder::typed_data("earth_sun_distance_anomaly_in_AU", vec![1], &[d_au]).unwrap())
+            let fb = with_planck(fb, NC_FILL_FLOAT as f64, NC_FILL_FLOAT as f64, Some(NC_FILL_FLOAT as f64), NC_FILL_FLOAT as f64);
+            let fb = with_scalar_f64(fb, "kappa0", 9999.0_f64, Some(9999.0_f64));
+            let fb = with_scalar_f64(fb, "esun", esun, None);
+            with_scalar_f64(fb, "earth_sun_distance_anomaly_in_AU", d_au, None)
         },
     );
     let c13_path = write_abi_file(
@@ -375,14 +297,8 @@ fn test_abi_filters_netcdf_fill_sentinels_for_calibration_scalars() {
         "OR_ABI-L1b-RadF-M6C13_G19_s20261000400000.nc",
         &AbiBaseSpec::unchunked(13, 10.35, &rad_data, 0.05, 0.0, "mW m-2 sr-1 (cm-1)-1"),
         |fb| {
-            fb.dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
-                .dataset(
-                    DatasetBuilder::typed_data("planck_bc1", vec![1], &[-999.0_f64])
-                        .unwrap()
-                        .attribute(AttributeBuilder::scalar("_FillValue", -999.0_f64).unwrap()),
-                )
-                .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.99975_f64]).unwrap())
+            let fb = with_planck(fb, 10_803.3_f64, 1_392.74_f64, None, 0.99975_f64);
+            with_scalar_f64(fb, "planck_bc1", -999.0_f64, Some(-999.0_f64))
         },
     );
 
@@ -410,16 +326,8 @@ fn test_abi_discovery_requires_valid_bc1_bc2_for_planck_classification() {
         ("OR_ABI-L1b-RadF-M6C02_G19_zero_bc2.nc", Some(0.0755_f64), 0.0_f64),
         ("OR_ABI-L1b-RadF-M6C02_G19_missing_bc1.nc", None, 0.99975_f64),
     ] {
-        let p = write_abi_file(dir.path(), name, &AbiBaseSpec::unchunked(2, 0.64, &rad_data, 0.5, 0.0, "W m-2 sr-1 um-1"), |mut fb| {
-            fb = fb
-                .dataset(DatasetBuilder::typed_data("kappa0", vec![1], &[0.002_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[bc2]).unwrap());
-            if let Some(v) = bc1 {
-                fb = fb.dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[v]).unwrap());
-            }
-            fb
+        let p = write_abi_file(dir.path(), name, &AbiBaseSpec::unchunked(2, 0.64, &rad_data, 0.5, 0.0, "W m-2 sr-1 um-1"), |fb| {
+            with_planck(with_scalar_f64(fb, "kappa0", 0.002_f64, None), 10_803.3_f64, 1_392.74_f64, bc1, bc2)
         });
         let ds = Arc::new(AbiDataset::from_files(&[p]).unwrap());
         let c02 = BandKey::new("C02");
@@ -433,12 +341,7 @@ fn test_abi_discovery_requires_valid_bc1_bc2_for_planck_classification() {
         dir.path(),
         "OR_ABI-L1b-RadF-M6C13_G19_zero_bc2.nc",
         &AbiBaseSpec::unchunked(13, 10.33, &rad_data, 0.05, -1.0, "mW m-2 sr-1 (cm-1)-1"),
-        |fb| {
-            fb.dataset(DatasetBuilder::typed_data("planck_fk1", vec![1], &[10_803.3_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_fk2", vec![1], &[1_392.74_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc1", vec![1], &[0.0755_f64]).unwrap())
-                .dataset(DatasetBuilder::typed_data("planck_bc2", vec![1], &[0.0_f64]).unwrap())
-        },
+        |fb| with_planck(fb, 10_803.3_f64, 1_392.74_f64, Some(0.0755_f64), 0.0_f64),
     );
     let ds = Arc::new(AbiDataset::from_files(&[c13_path]).unwrap());
     let c13 = BandKey::new("C13");

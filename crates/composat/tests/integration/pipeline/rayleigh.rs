@@ -1,5 +1,3 @@
-mod common;
-
 
 use composat::modifier::{
     analytic_rayleigh_optical_depth, cloud_attenuation_weight, high_zenith_reduction,
@@ -11,8 +9,8 @@ use composat::{
 };
 use tempfile::TempDir;
 
-use common::hsd::write_synth_vnir4_and_rluts;
-use common::tiff::{decode_u8_tiff};
+use crate::common::hsd::write_synth_vnir4_and_rluts;
+use crate::common::tiff::{decode_u8_tiff};
 
 #[test]
 fn test_rlut_binary_roundtrip_crc_and_trilinear_interpolation() {

@@ -1,5 +1,3 @@
-mod common;
-
 use std::sync::Arc;
 
 use composat::geo::GeosProjection;
@@ -11,7 +9,7 @@ use composat::store::BandStore;
 use composat::{AreaDefinition, BandKey, BandStoreMode, CalibMode, ResampleMethod};
 use tempfile::TempDir;
 
-use common::hsd::{write_synth_geos_band};
+use crate::common::hsd::{write_synth_geos_band};
 
 #[test]
 fn test_native_multires_resample_parity_and_nan_safety() {
@@ -135,7 +133,7 @@ fn test_cross_projection_resample_4326_and_lcc_minimal_io() {
     let dim = 200usize;
     let cfac = 744_000u32;
     let coff = 100.5f32;
-    let geos = GeosProjection::from_hsd_projection(&common::hsd::himawari_proj_info(cfac, cfac, coff, coff)).unwrap();
+    let geos = GeosProjection::from_hsd_projection(&crate::common::hsd::himawari_proj_info(cfac, cfac, coff, coff)).unwrap();
 
     let field_fn = |lon: f64, lat: f64| -> f64 { (lon - 90.0) * 1.0 + (lat + 60.0) * 2.0 };
     let mut px_b1 = vec![65534u16; dim * dim];

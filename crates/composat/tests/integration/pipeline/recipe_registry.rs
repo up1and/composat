@@ -1,5 +1,3 @@
-mod common;
-
 use composat::band::CalibrationTarget;
 use composat::compositor::{evaluate_composite_tile, BandTileMap, CompositeScratch};
 use composat::enhancer::{
@@ -10,7 +8,7 @@ use composat::recipe::{ChannelExpr, CompositeKind};
 use composat::{ComposatError, PixelFormat, RecipeRegistry};
 use tempfile::TempDir;
 
-use common::util::{bk, bks};
+use crate::common::util::{bk, bks};
 
 #[test]
 fn test_builtin_recipes_load_and_validate() {

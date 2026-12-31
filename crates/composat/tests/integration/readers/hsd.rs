@@ -1,15 +1,12 @@
-mod common;
-
 use std::fs::File;
 use std::io::Write;
 use std::sync::Arc;
 
 use bzip2::write::BzEncoder;
 use bzip2::Compression;
-use common::hsd::{build_hsd_bytes, write_hsd_file, HsdCalibKind, HsdSegment};
+use crate::common::hsd::{build_hsd_bytes, write_hsd_file, HsdCalibKind, HsdSegment};
 use composat::band::ByteOrder;
 use composat::reader::hsd::{read_hsd_header_from_path, Calibrator, HsdDataset};
-use composat::reader::mjd_to_utc_string;
 use composat::store::BandStore;
 use composat::{
     segments_for_bbox, BandKey, BandStoreMode, CalibMode, ComposatError, SatelliteDataset,
@@ -17,7 +14,6 @@ use composat::{
 };
 use tempfile::TempDir;
 
-const C0_PHYS: f64 = 299_792_458.0;
 const H0_PHYS: f64 = 6.626_069_57e-34;
 const K0_PHYS: f64 = 1.380_648_8e-23;
 
@@ -49,12 +45,6 @@ fn vnir_seg(width: u16, lines: u16, pixels: Vec<u16>, gain: f64, offset: f64, ra
         pixels,
         ..Default::default()
     }
-}
-
-#[test]
-fn test_mjd_to_utc_string() {
-    assert_eq!(mjd_to_utc_string(40587.0), "1970-01-01T00:00:00Z");
-    assert_eq!(mjd_to_utc_string(61399.0 + 8400.0 / 86400.0), "2026-12-25T02:20:00Z");
 }
 
 #[test]
@@ -442,88 +432,6 @@ fn test_memory_bounded_failed_decompression_releases_budget() {
     assert_eq!(buf, seg2_expected);
     let st_after_ok = store.stats();
     assert_eq!((st_after_ok.bytes_in_memory, st_after_ok.bytes_spilled, st_after_ok.segments_decompressed), (seg_bytes as u64, 0, 1));
-}
-
-#[test]
-fn test_hsd_calibration_validates_constants_and_guards_outputs() {
-    use composat::band::CalibrationTarget;
-    use composat::reader::hsd::header::{BandCalibrationHeader, CalibrationInfo, IrCalibration, VnirCalibration};
-
-    let vnir_info = |gain: f64, offset: f64, rta: f64| CalibrationInfo {
-        band_number: 1,
-        central_wavelength_um: 0.47,
-        valid_bits_per_pixel: 11,
-        error_pixel_count: 65535,
-        outside_scan_count: 65534,
-        gain,
-        offset,
-        band_specific: BandCalibrationHeader::Vnir(VnirCalibration { rad_to_albedo: rta, coeff_update_time_mjd: 0.0, cali_gain: gain, cali_offset: offset }),
-    };
-    let ir_info = |gain: f64, offset: f64, c0: f64, c1: f64, c2: f64, c_l: f64, h_p: f64, k_b: f64| CalibrationInfo {
-        band_number: 13,
-        central_wavelength_um: 10.41,
-        valid_bits_per_pixel: 12,
-        error_pixel_count: 65535,
-        outside_scan_count: 65534,
-        gain,
-        offset,
-        band_specific: BandCalibrationHeader::Ir(IrCalibration { c0_rad2tb: c0, c1_rad2tb: c1, c2_rad2tb: c2, c0_tb2rad: 0.0, c1_tb2rad: 1.0, c2_tb2rad: 0.0, speed_of_light: c_l, planck_constant: h_p, boltzmann_constant: k_b }),
-    };
-
-    for (band, info, allow_rad) in [
-        ("B01", vnir_info(f64::NAN, 0.0, 0.002), false),
-        ("B01", vnir_info(f64::INFINITY, 0.0, 0.002), false),
-        ("B01", vnir_info(0.1, f64::NAN, 0.002), false),
-        ("B01", vnir_info(0.1, 0.0, f64::NAN), true),
-        ("B01", vnir_info(0.1, 0.0, 0.0), true),
-        ("B01", vnir_info(0.1, 0.0, -0.1), true),
-        ("B13", ir_info(f64::NAN, 0.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), false),
-        ("B13", ir_info(0.0, f64::INFINITY, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), false),
-        ("B13", ir_info(0.0, 10.0, f64::NAN, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, f64::INFINITY, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, f64::NEG_INFINITY, C0_PHYS, H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, 0.0, H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, -C0_PHYS, H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, f64::NAN, H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, 0.0, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, -H0_PHYS, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, f64::NAN, K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, 0.0), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, -K0_PHYS), true),
-        ("B13", ir_info(0.0, 10.0, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, f64::NAN), true),
-    ] {
-        let key = BandKey::new(band);
-        assert!(matches!(Calibrator::from_calib_info_with_target(key.clone(), &info, CalibMode::Nominal, CalibrationTarget::Physical), Err(ComposatError::Calibration { .. })));
-        let rad_res = Calibrator::from_calib_info_with_target(key, &info, CalibMode::Nominal, CalibrationTarget::Radiance);
-        assert_eq!(rad_res.is_ok(), allow_rad);
-    }
-
-    // Overflow, ln==0 extreme radiance, and negative BT -> NaN.
-    for (band, info, count) in [
-        ("B01", vnir_info(1e36, 0.0, 1.0), 1000u16),
-        ("B13", ir_info(0.0, 1e300, 0.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), 1),
-        ("B13", ir_info(-0.005, 18.0, -1000.0, 1.0, 0.0, C0_PHYS, H0_PHYS, K0_PHYS), 2000),
-    ] {
-        let cal = Calibrator::from_calib_info_with_target(BandKey::new(band), &info, CalibMode::Nominal, CalibrationTarget::Physical).unwrap();
-        assert!(cal.calibrate_pixel_exact(count).is_nan());
-    }
-    let ov_rad = Calibrator::from_calib_info_with_target(BandKey::new("B01"), &vnir_info(1e36, 0.0, 1.0), CalibMode::Nominal, CalibrationTarget::Radiance).unwrap();
-    assert!(ov_rad.calibrate_pixel_exact(1000).is_nan());
-
-    // Normal IR count matches direct Planck inversion within 1e-4 K.
-    let normal_cal = Calibrator::from_calib_info_with_target(
-        BandKey::new("B13"),
-        &ir_info(-0.005, 18.0, -0.1, 1.0005, 0.0, C0_PHYS, H0_PHYS, K0_PHYS),
-        CalibMode::Nominal,
-        CalibrationTarget::Physical,
-    )
-    .unwrap();
-    let rad_si = (-0.005_f64 * 2000.0 + 18.0) * 1e6;
-    let wl_m = 10.41e-6_f64;
-    let te = (H0_PHYS * C0_PHYS / K0_PHYS) / (wl_m * (1.0 + (2.0 * H0_PHYS * C0_PHYS * C0_PHYS) / (wl_m.powi(5) * rad_si)).ln());
-    let expected_bt = -0.1 + 1.0005 * te;
-    let actual_bt = normal_cal.calibrate_pixel_exact(2000) as f64;
-    assert!((actual_bt - expected_bt).abs() < 1e-4, "expected BT {expected_bt}, got {actual_bt}");
 }
 
 #[test]

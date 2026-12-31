@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use proptest::prelude::*;
 
 mod crs_metadata;

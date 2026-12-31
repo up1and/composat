@@ -858,21 +858,16 @@ mod tests {
         let (cold_b, st_cold_b) = make_src("B", "band_b", Some(cache_dir.clone()));
         let (warm_a, st_warm_a) = make_src("A", "band_a", Some(cache_dir));
 
-        let mut expected_a = vec![0u16; 32];
-        let mut got_cold_a = vec![0u16; 32];
-        let mut got_cold_b = vec![0u16; 32];
-        let mut got_warm_a = vec![0u16; 32];
-        uncached_a.read_rect_raw(0, 0, 4, 8, &mut expected_a).unwrap();
-        cold_a.read_rect_raw(0, 0, 4, 8, &mut got_cold_a).unwrap();
-        cold_b.read_rect_raw(0, 0, 4, 8, &mut got_cold_b).unwrap();
-        warm_a.read_rect_raw(0, 0, 4, 8, &mut got_warm_a).unwrap();
-
-        assert_eq!(got_cold_a, expected_a);
-        assert_eq!(got_warm_a, expected_a);
-        assert_eq!(got_cold_b, expected_a.iter().map(|v| v + 100).collect::<Vec<_>>());
-        assert_eq!(st_cold_a.snapshot().persistent_cache_writes, 2);
-        assert_eq!(st_cold_b.snapshot().persistent_cache_writes, 2);
-        assert_eq!(st_warm_a.snapshot().persistent_cache_hits, 2);
-        assert_eq!(st_warm_a.snapshot().segments_decompressed, 0);
+        let read_all = |s: &Hdf5ChunkedBandSource<DummyCalib>| {
+            let mut buf = vec![0u16; 32];
+            s.read_rect_raw(0, 0, 4, 8, &mut buf).unwrap();
+            buf
+        };
+        let expected_a = read_all(&uncached_a);
+        assert_eq!(read_all(&cold_a), expected_a);
+        assert_eq!(read_all(&warm_a), expected_a);
+        assert_eq!(read_all(&cold_b), expected_a.iter().map(|v| v + 100).collect::<Vec<_>>());
+        assert_eq!((st_cold_a.snapshot().persistent_cache_writes, st_cold_b.snapshot().persistent_cache_writes), (2, 2));
+        assert_eq!((st_warm_a.snapshot().persistent_cache_hits, st_warm_a.snapshot().segments_decompressed), (2, 0));
     }
 }

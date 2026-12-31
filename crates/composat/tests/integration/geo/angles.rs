@@ -1,8 +1,6 @@
-mod common;
-
 use std::sync::Arc;
 
-use common::hsd::himawari_proj_info;
+use crate::common::hsd::himawari_proj_info;
 use composat::geo::{
     fill_tile_angles, pixel_angles, relative_azimuth_deg, satellite_angles, solar_angles,
     solar_position_from_mjd, sun_earth_distance_au, GeosProjection, SatellitePosition,

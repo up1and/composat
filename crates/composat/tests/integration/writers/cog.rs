@@ -1,5 +1,3 @@
-mod common;
-
 use std::path::Path;
 
 use composat::writer::{compute_overview_dimensions, CogOptions};
@@ -7,13 +5,12 @@ use composat::{AreaDefinition, BigTiffMode, Compression, PixelFormat};
 use tempfile::TempDir;
 use tiff::decoder::DecodingResult;
 
-use common::cog::{assert_valid_cog_structure, ref_downsample_2x2, write_pattern_cog};
-use common::geotiff::make_pattern_bytes;
-use common::tiff::{
-    decode_all_ifds, decode_u8_tiff, parse_tiff_ifds, read_ifd_offsets_vec, read_ifd_u32,
-    undo_horizontal_predictor,
+use crate::common::tiff::{
+    assert_valid_cog_structure, decode_all_ifds, decode_u8_tiff, make_pattern_bytes,
+    parse_tiff_ifds, read_ifd_offsets_vec, read_ifd_u32, ref_downsample_2x2,
+    undo_horizontal_predictor, write_pattern_cog,
 };
-use common::util::{assert_f32_slice_eq_with_nan, f32_to_le_bytes, make_f32_pattern};
+use crate::common::util::{assert_f32_slice_eq_with_nan, f32_to_le_bytes, make_f32_pattern};
 
 fn assert_cog_pyramid_matches(
     path: &Path,

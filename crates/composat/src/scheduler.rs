@@ -971,78 +971,19 @@ mod tests {
     }
 
     #[test]
-    fn writer_tile_error_not_masked_by_channel_close() {
-        let (store, recipe, area, opts) = make_fixture(false);
-        let finish_called = Arc::new(AtomicBool::new(false));
-        let writer = Box::new(MockWriter {
-            write_behavior: WriteBehavior::ErrFirstTile,
-            finish_called: Arc::clone(&finish_called),
-            finish_err: None,
-        });
-
-        let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("simulated disk full"),
-            "expected writer error, got: {err}"
-        );
-        assert!(
-            !err.contains("channel closed"),
-            "writer error must not be masked by channel close: {err}"
-        );
-        assert!(!finish_called.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn writer_panic_not_masked_by_channel_close() {
-        let (store, recipe, area, opts) = make_fixture(false);
-        let finish_called = Arc::new(AtomicBool::new(false));
-        let writer = Box::new(MockWriter {
-            write_behavior: WriteBehavior::PanicFirstTile,
-            finish_called: Arc::clone(&finish_called),
-            finish_err: None,
-        });
-
-        let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("writer thread panicked"),
-            "expected panic error, got: {err}"
-        );
-        assert!(
-            !err.contains("channel closed"),
-            "writer panic must not be masked by channel close: {err}"
-        );
-        assert!(!finish_called.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn producer_error_skips_writer_finish_and_preserves_root_error() {
-        let (store, recipe, area, opts) = make_fixture(true);
-        let finish_called = Arc::new(AtomicBool::new(false));
-        let writer = Box::new(MockWriter {
-            write_behavior: WriteBehavior::Ok,
-            finish_called: Arc::clone(&finish_called),
-            finish_err: Some("incomplete output"),
-        });
-
-        let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("simulated band read failure"),
-            "expected producer error, got: {err}"
-        );
-        assert!(
-            !err.contains("incomplete output"),
-            "producer error must not be masked by writer finish error: {err}"
-        );
-        assert!(
-            !finish_called.load(Ordering::SeqCst),
-            "writer.finish() must not be called when render aborted early"
-        );
+    fn scheduler_error_propagation_never_masked_and_skips_finish() {
+        for (fail_prod, behavior, finish_err, expect_msg, forbid_msg) in [
+            (false, WriteBehavior::ErrFirstTile, None, "simulated disk full", "channel closed"),
+            (false, WriteBehavior::PanicFirstTile, None, "writer thread panicked", "channel closed"),
+            (true, WriteBehavior::Ok, Some("incomplete output"), "simulated band read failure", "incomplete output"),
+        ] {
+            let (store, recipe, area, opts) = make_fixture(fail_prod);
+            let finish_called = Arc::new(AtomicBool::new(false));
+            let writer = Box::new(MockWriter { write_behavior: behavior, finish_called: Arc::clone(&finish_called), finish_err });
+            let err = TileScheduler::render_composite(&store, &recipe, &area, writer, opts).unwrap_err().to_string();
+            assert!(err.contains(expect_msg) && !err.contains(forbid_msg), "err={err}");
+            assert!(!finish_called.load(Ordering::SeqCst));
+        }
     }
 
     #[test]

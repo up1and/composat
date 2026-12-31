@@ -1,5 +1,3 @@
-mod common;
-
 use std::fs::File;
 
 use composat::{
@@ -9,9 +7,8 @@ use composat::{
 use tempfile::TempDir;
 use tiff::decoder::{Decoder, DecodingResult};
 
-use common::cog::{assert_valid_cog_structure};
-use common::hsd::{write_synth_ir_bz2, write_synth_ir_seg_bz2};
-use common::tiff::{decode_u8_tiff};
+use crate::common::hsd::{write_synth_ir_bz2, write_synth_ir_seg_bz2};
+use crate::common::tiff::{assert_valid_cog_structure, decode_u8_tiff};
 
 #[test]
 fn test_scene_render_single_bands_float32_and_gray8() {
@@ -261,7 +258,7 @@ fn test_scene_render_cog_and_reject_stripped() {
     let (w, h) = (72u16, 56u16);
     let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
     pixels[0] = 65534; // Space Mask
-    common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
+    crate::common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
 
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
 
@@ -299,7 +296,7 @@ fn test_scene_render_pixel_format_auto() {
     let (w, h) = (32u16, 32u16);
     let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
     pixels[0] = 65534;
-    common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
+    crate::common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
 
     for (comp, name, opts, exp_ofmt, exp_pfmt) in [
@@ -338,7 +335,7 @@ fn test_scheduler_worker_compression_and_sparse_parity() {
             pixels[y * w + x] = 65534;
         }
     }
-    common::hsd::write_synth_ir4_dir(&hsd_dir, w as u16, h as u16, &pixels);
+    crate::common::hsd::write_synth_ir4_dir(&hsd_dir, w as u16, h as u16, &pixels);
     let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
 
     let tiled = TiffLayout::Tiled { tile_width: 32, tile_height: 32 };
@@ -386,12 +383,12 @@ fn test_scheduler_worker_compression_and_sparse_parity() {
 
 #[test]
 fn test_scene_native_resolution() {
-    use common::hsd::write_synth_vnir_bz2;
+    use crate::common::hsd::write_synth_vnir_bz2;
 
     let tmp = TempDir::new().unwrap();
     let hsd_dir = tmp.path().join("hsd");
     std::fs::create_dir_all(&hsd_dir).unwrap();
-    common::hsd::write_synth_ir4_dir(&hsd_dir, 16, 16, &vec![1000u16; 16 * 16]);
+    crate::common::hsd::write_synth_ir4_dir(&hsd_dir, 16, 16, &vec![1000u16; 16 * 16]);
 
     let ir_only = Scene::from_hsd_dir(&hsd_dir).unwrap();
     assert_eq!(ir_only.native_resolution("B13").unwrap(), 2000);

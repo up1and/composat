@@ -1,10 +1,8 @@
-mod common;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use common::hsd::{write_synth_ir4_dir, write_synth_ir_bz2};
-use common::tiff::decode_u8_tiff;
+use crate::common::hsd::{write_synth_ir4_dir, write_synth_ir_bz2};
+use crate::common::tiff::decode_u8_tiff;
 use composat::store::{BlockCacheKey, SharedBlockCache};
 use composat::{AreaDefinition, BandStoreMode, Compression, OutputFormat, PixelFormat, RenderOptions, Scene, TiffLayout};
 use tempfile::TempDir;

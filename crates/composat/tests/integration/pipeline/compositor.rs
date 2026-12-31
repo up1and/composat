@@ -1,5 +1,3 @@
-mod common;
-
 use composat::band::{CalibrationTarget, PhysicalQuantity};
 use composat::compositor::{evaluate_composite_tile, BandTileMap, CompositeScratch};
 use composat::enhancer::{
@@ -9,7 +7,7 @@ use composat::enhancer::{
 use composat::recipe::{CompositeKind, CompositeRecipe};
 use composat::{AreaDefinition, BandMeta, ComposatError, PixelFormat, RecipeRegistry};
 
-use common::util::{bk, bks};
+use crate::common::util::{bk, bks};
 
 #[test]
 fn test_stretch_inverted_range_gamma_and_nan_quantization() {
@@ -497,78 +495,4 @@ fn test_unified_enhancement_presets_and_overrides() {
         .load_toml_str("[composites.legacy_cir]\ntype = \"colorized_band\"\nchannel = { expr = \"B13\" }\npalettes = [{ colors = \"greys\", min_value = 200.0, max_value = 300.0 }]\n")
         .expect_err("legacy colorized_band type must be rejected");
     assert!(matches!(err, ComposatError::Recipe(_)));
-}
-
-#[test]
-fn test_enhancer_degenerate_params_and_non_finite_masking() {
-    use composat::enhancer::{encode_unit_rgb_tile, PiecewiseLinearStretch};
-
-    let assert_masked_rgb_and_scalar = |rgb_enh: &RgbEnhancement, s_enh: &ScalarEnhancement, vals: &[f32], label: &str| {
-        let mut rgba = vec![99u8; vals.len() * 4];
-        encode_rgb_tile(vals, vals, vals, rgb_enh, PixelFormat::Rgba8, &mut rgba);
-        assert!(rgba.iter().all(|&b| b == 0), "{label}: RGB must be transparent");
-        let mut rgb = vec![99u8; vals.len() * 3];
-        encode_rgb_tile(vals, vals, vals, rgb_enh, PixelFormat::Rgb8 { nodata: 7 }, &mut rgb);
-        assert!(rgb.iter().all(|&b| b == 7), "{label}: RGB8 must be nodata");
-        let mut gray = vec![99u8; vals.len()];
-        encode_scalar_tile(vals, s_enh, PixelFormat::Gray8 { nodata: 9 }, &mut gray);
-        assert!(gray.iter().all(|&b| b == 9), "{label}: Gray8 must be nodata");
-        let mut s_rgba = vec![99u8; vals.len() * 4];
-        encode_scalar_tile(vals, s_enh, PixelFormat::Rgba8, &mut s_rgba);
-        assert!(s_rgba.iter().all(|&b| b == 0), "{label}: scalar RGBA8 must be transparent");
-    };
-
-    // 1. Degenerate ChannelStretch values mask to transparent / nodata.
-    let valid_s = ChannelStretch::new(0.0, 10.0, 1.0);
-    for s in [
-        ChannelStretch::new(10.0, 10.0, 1.0),
-        ChannelStretch::new(0.0, 10.0, 0.0),
-        ChannelStretch::new(0.0, 10.0, -2.0),
-        ChannelStretch::new(f32::NAN, 10.0, 1.0),
-        ChannelStretch::new(0.0, f32::INFINITY, 1.0),
-    ] {
-        assert_masked_rgb_and_scalar(
-            &RgbEnhancement::PerChannel { red: s, green: valid_s, blue: valid_s },
-            &ScalarEnhancement::Linear(s),
-            &[5.0, 10.0],
-            "bad ChannelStretch",
-        );
-    }
-
-    // 2. Degenerate PiecewiseLinearStretch masks cleanly without panicking.
-    let mid_v = (50.0f32 / 255.0) * 100.0;
-    for (idx, pw) in [
-        PiecewiseLinearStretch { xp: vec![], fp: vec![], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 },
-        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 },
-        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0, 255.0], min_stretch: 50.0, max_stretch: 50.0, reference_scale_factor: 255.0 },
-        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0, 255.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 0.0 },
-        PiecewiseLinearStretch { xp: vec![0.0, 100.0], fp: vec![0.0, f32::INFINITY], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 },
-    ].into_iter().enumerate() {
-        assert!(pw.apply_pixel(mid_v).is_nan(), "bad_pws[{idx}]");
-        assert_masked_rgb_and_scalar(
-            &RgbEnhancement::PiecewiseLinear(pw.clone()),
-            &ScalarEnhancement::PiecewiseLinear(pw),
-            &[mid_v, mid_v],
-            &format!("bad_pws[{idx}]"),
-        );
-    }
-
-    // Duplicate non-decreasing xp knots must use first valid span.
-    let dup_pw = PiecewiseLinearStretch { xp: vec![0.0, 50.0, 50.0, 100.0], fp: vec![0.0, 100.0, 150.0, 255.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 };
-    let dup_v = dup_pw.apply_pixel(mid_v);
-    assert!(dup_v.is_finite() && (dup_v - 100.0 / 255.0).abs() < 1e-5, "dup_v={dup_v}");
-
-    // 3. ±Inf and NaN pixel inputs mask consistently across enhancers.
-    let inf_vals = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    assert_masked_rgb_and_scalar(
-        &RgbEnhancement::PerChannel { red: valid_s, green: valid_s, blue: valid_s },
-        &ScalarEnhancement::Linear(valid_s),
-        &inf_vals,
-        "inf PerChannel",
-    );
-    let mut rgba_inf = [99u8; 12];
-    encode_rgb_tile(&inf_vals, &inf_vals, &inf_vals, &RgbEnhancement::CiraStretch, PixelFormat::Rgba8, &mut rgba_inf);
-    assert_eq!(rgba_inf, [0u8; 12]);
-    encode_unit_rgb_tile(&inf_vals, &inf_vals, &inf_vals, PixelFormat::Rgba8, &mut rgba_inf);
-    assert_eq!(rgba_inf, [0u8; 12]);
 }

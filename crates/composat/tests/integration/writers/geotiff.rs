@@ -1,5 +1,3 @@
-mod common;
-
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -16,10 +14,12 @@ use tempfile::TempDir;
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
 
-use common::geotiff::{make_pattern_bytes, write_pattern_geotiff};
-use common::hsd::himawari_proj_info;
-use common::tiff::{decode_u8_tiff, undo_fp_predictor_f32, undo_horizontal_predictor};
-use common::util::{assert_f32_slice_eq_with_nan, f32_to_le_bytes, list_composat_tmp_files, make_f32_pattern};
+use crate::common::hsd::himawari_proj_info;
+use crate::common::tiff::{
+    decode_u8_tiff, make_pattern_bytes, undo_fp_predictor_f32, undo_horizontal_predictor,
+    write_pattern_geotiff,
+};
+use crate::common::util::{assert_f32_slice_eq_with_nan, f32_to_le_bytes, list_composat_tmp_files, make_f32_pattern};
 
 fn decode_single_zstd_strip(path: &Path, expected_pred: Option<u32>) -> Vec<u8> {
     let mut dec = Decoder::new(File::open(path).unwrap()).unwrap();

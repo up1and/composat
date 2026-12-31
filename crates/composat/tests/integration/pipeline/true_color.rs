@@ -1,5 +1,3 @@
-mod common;
-
 
 use composat::enhancer::{cira_stretch_pixel, PiecewiseLinearStretch};
 use composat::modifier::{
@@ -12,8 +10,9 @@ use composat::{
 };
 use tempfile::TempDir;
 
-use common::hsd::{write_synth_vnir4_and_rluts, write_synth_vnir_bz2};
-use common::tiff::{decode_u8_tiff};
+use crate::common::hsd::{write_synth_vnir4_and_rluts, write_synth_vnir_bz2};
+use crate::common::pipeline::TestTileEnv;
+use crate::common::tiff::decode_u8_tiff;
 
 #[test]
 fn test_cira_and_piecewise_linear_stretches() {
@@ -37,6 +36,10 @@ fn test_cira_and_piecewise_linear_stretches() {
     let knot25 = 25.0 / 255.0 * 100.0;
     assert!((pw.apply_pixel(knot25) - 90.0 / 255.0).abs() < 1e-5);
     assert!(pw.apply_pixel(f32::NAN).is_nan());
+
+    // Duplicate non-decreasing xp knots must use first valid span.
+    let dup_pw = PiecewiseLinearStretch { xp: vec![0.0, 50.0, 50.0, 100.0], fp: vec![0.0, 100.0, 150.0, 255.0], min_stretch: 0.0, max_stretch: 100.0, reference_scale_factor: 255.0 };
+    assert!((dup_pw.apply_pixel((50.0f32 / 255.0) * 100.0) - 100.0 / 255.0).abs() < 1e-5);
 
     // Validate TOML recipe loading of custom `piecewise_linear` and invalid fraction rejection.
     let mut reg = RecipeRegistry::builtin().unwrap();
@@ -461,11 +464,7 @@ fn test_nir_reflectance_39um_and_radiance_calibration_target() {
 
 #[test]
 fn test_synthetic_green_recipe_and_compositor() {
-    use composat::compositor::{
-        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
-    };
     use composat::enhancer::quantize_unit_to_u8;
-    use composat::geo::TileAngles;
 
     let mut reg = RecipeRegistry::builtin_for(SensorKind::Abi).unwrap();
     reg.load_toml_str(
@@ -484,28 +483,15 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
     .unwrap();
 
     let tc = reg.get("true_color").unwrap();
-    let c01 = BandKey::new("C01");
-    let c02 = BandKey::new("C02");
-    let c03 = BandKey::new("C03");
+    let (c01, c02, c03) = (BandKey::new("C01"), BandKey::new("C02"), BandKey::new("C03"));
     assert_eq!(tc.required_bands(), vec![c01.clone(), c02.clone(), c03.clone()]);
-    // NIR band C03 must NOT require Rayleigh LUT.
     assert_eq!(tc.rayleigh_bands(), vec![c01.clone(), c02.clone()]);
 
-    // Write ABI-prefixed .rlut files and verify RayleighBandSet::load_for_bands(SensorKind::Abi, ...).
     let tmp = TempDir::new().unwrap();
     for (band, val) in [("C01", 4.0f32), ("C02", 2.0f32)] {
-        let lut = RayleighLut::new(
-            "us-standard",
-            "abi",
-            band,
-            0,
-            vec![1.0, 5.0],
-            vec![1.0, 5.0],
-            vec![0.0, 180.0],
-            vec![val; 8],
-        )
-        .unwrap();
-        lut.write_to_file(tmp.path().join(format!("abi_{band}_us-standard.rlut")))
+        RayleighLut::new("us-standard", "abi", band, 0, vec![1.0, 5.0], vec![1.0, 5.0], vec![0.0, 180.0], vec![val; 8])
+            .unwrap()
+            .write_to_file(tmp.path().join(format!("abi_{band}_us-standard.rlut")))
             .unwrap();
     }
     let ray = RayleighBandSet::load_for_bands(
@@ -514,60 +500,22 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
         "us-standard",
         RayleighMode::LutRequired,
         Some(tmp.path()),
-        &[(c01.clone(), 0.470), (c02.clone(), 0.640)],
+        &[(c01, 0.470), (c02, 0.640)],
     )
     .unwrap();
     assert!(!ray.used_analytic_fallback());
 
-    // SunZ = 0 deg -> cos(sunz) = 1.0; R=20 (ray=2 -> 18), B=16 (ray=4 -> 12), NIR=50 (no ray -> 50).
-    // Synthetic green = 0.45 * 18 + 0.10 * 50 + 0.45 * 12 = 8.1 + 5.0 + 5.4 = 18.5.
-    let c01_px = [16.0f32];
-    let c02_px = [20.0f32];
-    let c03_px = [50.0f32];
-    let mut map = BandTileMap::new();
-    map.insert(c01, &c01_px);
-    map.insert(c02, &c02_px);
-    map.insert(c03, &c03_px);
-
-    let angles = TileAngles {
-        width: 1,
-        height: 1,
-        sun_zenith: vec![0.0],
-        sat_zenith: vec![0.0],
-        relative_azimuth: vec![0.0],
-        latitude: vec![0.0],
-    };
-    let ctx = CompositeContext {
-        tile_width: 1,
-        tile_height: 1,
-        angles: Some(&angles),
-        rayleigh: Some(&ray),
-        enable_sharpen: false,
-        target_area: None,
-        tile_origin: (0, 0),
-        night_background: None,
-        nir_wavelength_um: 3.9,
-        sun_earth_distance_au: 1.0,
-        guide_wavelength_um: None,
-    };
-    let mut scratch = CompositeScratch::new();
-    let mut out = [0u8; 4];
-    evaluate_composite_tile_with_context(tc, &map, ctx, PixelFormat::Rgba8, &mut scratch, &mut out)
+    // SunZ=0 -> R=20-2=18, B=16-4=12, NIR=50 -> G = 0.45*18 + 0.10*50 + 0.45*12 = 18.5.
+    let out = TestTileEnv::uniform(1, 1, 0.0)
+        .with_rayleigh(&ray)
+        .eval_recipe(tc, &[("C01", &[16.0]), ("C02", &[20.0]), ("C03", &[50.0])], PixelFormat::Rgba8)
         .unwrap();
-
-    assert_eq!(out[0], quantize_unit_to_u8(18.0 / 100.0));
-    assert_eq!(out[1], quantize_unit_to_u8(18.5 / 100.0));
-    assert_eq!(out[2], quantize_unit_to_u8(12.0 / 100.0));
-    assert_eq!(out[3], 255);
+    assert_eq!(out, vec![quantize_unit_to_u8(0.18), quantize_unit_to_u8(0.185), quantize_unit_to_u8(0.12), 255]);
 }
 
 #[test]
 fn test_external_guide_channel_applies_sunz_and_available_rayleigh() {
-    use composat::compositor::{
-        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
-    };
     use composat::enhancer::quantize_unit_to_u8;
-    use composat::geo::TileAngles;
     use composat::modifier::RayleighSource;
     use std::sync::Arc;
 
@@ -595,48 +543,32 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
     )
     .unwrap();
 
-    let make_const_lut = |band: &str, val: f32| {
-        RayleighSource::Lut(Arc::new(
-            RayleighLut::new("us-standard", "ahi", band, 0, vec![1.0, 2.0], vec![1.0, 2.0], vec![0.0, 180.0], vec![val; 8]).unwrap(),
-        ))
-    };
     let mut ray_set = RayleighBandSet::new();
     for (b, v) in [("B01", 0.0), ("B02", 10.0), ("B03", 0.0)] {
-        ray_set.insert(BandKey::new(b), make_const_lut(b, v));
+        let lut = RayleighLut::new("us-standard", "ahi", b, 0, vec![1.0, 2.0], vec![1.0, 2.0], vec![0.0, 180.0], vec![v; 8]).unwrap();
+        ray_set.insert(BandKey::new(b), RayleighSource::Lut(Arc::new(lut)));
     }
 
-    let eval = |name: &str, sza: f32, b_rb: [f32; 4], b02: [f32; 4], b04: [f32; 4]| {
-        let angles = TileAngles { width: 2, height: 2, sun_zenith: vec![sza; 4], sat_zenith: vec![0.0; 4], relative_azimuth: vec![0.0; 4], latitude: vec![0.0; 4] };
-        let ctx = CompositeContext { tile_width: 2, tile_height: 2, angles: Some(&angles), rayleigh: Some(&ray_set), enable_sharpen: true, ..Default::default() };
-        let mut map = BandTileMap::new();
-        map.insert(BandKey::new("B01"), &b_rb);
-        map.insert(BandKey::new("B02"), &b02);
-        map.insert(BandKey::new("B03"), &b_rb);
-        map.insert(BandKey::new("B04"), &b04);
-        let mut out = [0u8; 16];
-        evaluate_composite_tile_with_context(reg.get(name).unwrap(), &map, ctx, PixelFormat::Rgba8, &mut CompositeScratch::new(), &mut out).unwrap();
-        out
+    let eval = |name: &str, sza: f32, b_rb: &[f32; 4], b02: &[f32; 4], b04: &[f32; 4]| {
+        TestTileEnv::uniform(2, 2, sza)
+            .with_rayleigh(&ray_set)
+            .with_sharpen(true)
+            .eval_recipe(reg.get(name).unwrap(), &[("B01", b_rb), ("B02", b02), ("B03", b_rb), ("B04", b04)], PixelFormat::Rgba8)
+            .unwrap()
     };
 
     // B1: external guide B02 has Rayleigh source -> B02-10=[4,12,4,12], ratios=[0.5,1.5], R/B=[8,24].
-    let out_b1 = eval("ext_rayleigh_applied", 0.0, [16.0; 4], [14.0, 22.0, 14.0, 22.0], [20.0; 4]);
+    let out_b1 = eval("ext_rayleigh_applied", 0.0, &[16.0; 4], &[14.0, 22.0, 14.0, 22.0], &[20.0; 4]);
     for (px, exp) in [8.0f32, 24.0, 8.0, 24.0].into_iter().enumerate() {
         let q = quantize_unit_to_u8(exp / 100.0);
         assert_eq!((out_b1[px * 4], out_b1[px * 4 + 2]), (q, q), "px={px}");
     }
-    // B2: external guide B04 lacks dedicated LUT -> falls back to analytic Rayleigh (0.64 um default)
-    // alongside SunZ correction.
-    let out_b2 = eval("ext_rayleigh_missing", 60.0, [10.0; 4], [10.0; 4], [6.0, 9.0, 6.0, 9.0]);
-    let analytic = RayleighSource::Analytic {
-        optical_depth: composat::modifier::analytic_rayleigh_optical_depth(0.64),
-    };
-    let ray_r = analytic.reflectance_pct(60.0, 0.0, 0.0);
+    // B2: external guide B04 lacks dedicated LUT -> analytic Rayleigh fallback (0.64 um default) + SunZ.
+    let out_b2 = eval("ext_rayleigh_missing", 60.0, &[10.0; 4], &[10.0; 4], &[6.0, 9.0, 6.0, 9.0]);
+    let ray_r = RayleighSource::Analytic { optical_depth: composat::modifier::analytic_rayleigh_optical_depth(0.64) }.reflectance_pct(60.0, 0.0, 0.0);
     let g_lo_hi = [12.0 - ray_r, 18.0 - ray_r];
     let mean_g = 0.5 * (g_lo_hi[0] + g_lo_hi[1]);
-    let exp_b2 = [
-        20.0 * (g_lo_hi[0] / mean_g).clamp(0.0, 1.5),
-        20.0 * (g_lo_hi[1] / mean_g).clamp(0.0, 1.5),
-    ];
+    let exp_b2 = [20.0 * (g_lo_hi[0] / mean_g).clamp(0.0, 1.5), 20.0 * (g_lo_hi[1] / mean_g).clamp(0.0, 1.5)];
     for (px, exp) in [exp_b2[0], exp_b2[1], exp_b2[0], exp_b2[1]].into_iter().enumerate() {
         let q = quantize_unit_to_u8(exp / 100.0);
         assert_eq!((out_b2[px * 4], out_b2[px * 4 + 2]), (q, q), "b2 px={px}");
@@ -645,48 +577,23 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
 
 #[test]
 fn test_degenerate_true_color_and_day_night_specs_return_recipe_error() {
-    use composat::compositor::{
-        evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
-    };
     use composat::geo::TileAngles;
     use composat::recipe::{DayNightSpec, NightLayerSpec, TrueColorGreenSpec, TrueColorSpec};
 
     let reg = RecipeRegistry::builtin().unwrap();
     let base_geo = reg.get("geo_color").unwrap();
-    let base_dn = match &base_geo.kind {
-        CompositeKind::DayNight(dn) => dn.clone(),
-        _ => panic!("expected geo_color to be DayNight"),
-    };
+    let CompositeKind::DayNight(base_dn) = &base_geo.kind else { panic!("expected geo_color DayNight"); };
     let mut tc_base = base_dn.day.clone();
     tc_base.red.modifiers.clear();
     tc_base.blue.modifiers.clear();
-    if let TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } = &mut tc_base.green {
-        modifiers.clear();
-    }
+    if let TrueColorGreenSpec::NdviHybridGreen { modifiers, .. } = &mut tc_base.green { modifiers.clear(); }
 
-    let (b01, b02, b03, b04, b07, b13) = ([20.0f32], [25.0f32], [30.0f32], [35.0f32], [280.0f32], [285.0f32]);
-    let mut map = BandTileMap::new();
-    for (k, v) in [("B01", &b01), ("B02", &b02), ("B03", &b03), ("B04", &b04), ("B07", &b07), ("B13", &b13)] {
-        map.insert(BandKey::new(k), v);
-    }
-    let angles = TileAngles { width: 1, height: 1, sun_zenith: vec![85.0], sat_zenith: vec![10.0], relative_azimuth: vec![45.0], latitude: vec![30.0] };
-    let ctx = CompositeContext { tile_width: 1, tile_height: 1, angles: Some(&angles), nir_wavelength_um: 3.885, sun_earth_distance_au: 1.0, ..Default::default() };
-
-    let tc_err = |mutate: fn(&mut TrueColorSpec)| {
-        let mut tc = tc_base.clone();
-        mutate(&mut tc);
-        let mut r = base_geo.clone();
-        r.kind = CompositeKind::TrueColor(tc);
-        r
-    };
-    let dn_err = |mutate: fn(&mut DayNightSpec)| {
-        let mut dn = base_dn.clone();
-        dn.day = tc_base.clone();
-        mutate(&mut dn);
-        let mut r = base_geo.clone();
-        r.kind = CompositeKind::DayNight(dn);
-        r
-    };
+    let env = TestTileEnv::uniform(1, 1, 85.0).with_angles(TileAngles {
+        width: 1, height: 1, sun_zenith: vec![85.0], sat_zenith: vec![10.0], relative_azimuth: vec![45.0], latitude: vec![30.0],
+    });
+    let bands: &[(&str, &[f32])] = &[("B01", &[20.0]), ("B02", &[25.0]), ("B03", &[30.0]), ("B04", &[35.0]), ("B07", &[280.0]), ("B13", &[285.0])];
+    let tc_err = |f: fn(&mut TrueColorSpec)| { let mut tc = tc_base.clone(); f(&mut tc); let mut r = base_geo.clone(); r.kind = CompositeKind::TrueColor(tc); r };
+    let dn_err = |f: fn(&mut DayNightSpec)| { let mut dn = base_dn.clone(); dn.day = tc_base.clone(); f(&mut dn); let mut r = base_geo.clone(); r.kind = CompositeKind::DayNight(dn); r };
     for (label, recipe) in [
         ("ndvi_min == ndvi_max", tc_err(|tc| if let TrueColorGreenSpec::NdviHybridGreen { ndvi_min, ndvi_max, .. } = &mut tc.green { *ndvi_min = 0.5; *ndvi_max = 0.5; })),
         ("ndvi strength == 0.0", tc_err(|tc| if let TrueColorGreenSpec::NdviHybridGreen { strength, .. } = &mut tc.green { *strength = 0.0; })),
@@ -697,7 +604,7 @@ fn test_degenerate_true_color_and_day_night_specs_return_recipe_error() {
         ("high_bt_max <= min", dn_err(|dn| if let NightLayerSpec::GeoColorNight(g) = &mut dn.night { g.high_bt_min_limits = [210.0, 240.0]; g.high_bt_max = 240.0; })),
         ("high_stretch degenerate", dn_err(|dn| if let NightLayerSpec::GeoColorNight(g) = &mut dn.night { g.high_stretch_min = 250.0; g.high_stretch_max = 250.0; })),
     ] {
-        let err = evaluate_composite_tile_with_context(&recipe, &map, ctx, PixelFormat::Rgba8, &mut CompositeScratch::new(), &mut [0u8; 4]).expect_err(label);
+        let err = env.eval_recipe(&recipe, bands, PixelFormat::Rgba8).expect_err(label);
         assert!(matches!(err, ComposatError::Recipe(_)), "{label}: {err:?}");
     }
 }

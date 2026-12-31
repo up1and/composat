@@ -1,13 +1,10 @@
-mod common;
-
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use common::geotiff::{make_pattern_bytes, write_blocks};
-use common::hsd::write_synth_ir_centered_bz2;
-use common::tiff::decode_u8_tiff;
-use common::util::list_composat_tmp_files;
+use crate::common::hsd::write_synth_ir_centered_bz2;
+use crate::common::tiff::{decode_u8_tiff, make_pattern_bytes, write_blocks};
+use crate::common::util::list_composat_tmp_files;
 use composat::writer::{ImageWriter, PngOptions, PngWriter};
 use composat::{AreaDefinition, OutputFormat, PixelFormat, RenderOptions, Scene, TiffLayout};
 use tempfile::TempDir;
