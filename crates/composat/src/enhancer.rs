@@ -6,7 +6,67 @@ use crate::error::{ComposatError, Result};
 pub const CIRA_MIN_REFLECTANCE: f32 = 0.0223;
 const CIRA_LOG_ROOT: f32 = -1.651_695_1;
 const CIRA_DENOM: f32 = (1.0 - CIRA_LOG_ROOT) * 0.75;
-const CIRA_INV_DENOM: f32 = 1.0 / CIRA_DENOM;
+const CIRA_LOG2_ROOT: f32 = CIRA_LOG_ROOT / std::f32::consts::LOG10_2;
+const CIRA_INV_LOG2_DENOM: f32 = std::f32::consts::LOG10_2 / CIRA_DENOM;
+const CIRA_MAX_X: f32 = 2.2;
+
+const LOG2_C1: f32 = (2.0_f64 / std::f64::consts::LN_2) as f32;
+const LOG2_C3: f32 = (2.0_f64 / (3.0 * std::f64::consts::LN_2)) as f32;
+const LOG2_C5: f32 = (2.0_f64 / (5.0 * std::f64::consts::LN_2)) as f32;
+const LOG2_C7: f32 = (2.0_f64 / (7.0 * std::f64::consts::LN_2)) as f32;
+
+const EXP2_E1: f32 = 6.931_472e-1;
+const EXP2_E2: f32 = 2.402_210_7e-1;
+const EXP2_E3: f32 = 5.550_357e-2;
+const EXP2_E4: f32 = 9.676_032e-3;
+const EXP2_E5: f32 = 1.339_086_3e-3;
+
+/// Fast pure-Rust `log2(x)` for positive normal IEEE-754 `f32` values (max error ~5e-7).
+#[inline(always)]
+fn fast_log2_normal(x: f32) -> f32 {
+    let bits = x.to_bits() as i32;
+    let diff = bits.wrapping_sub(0x3f35_04f3_i32);
+    let e = (diff >> 23) as f32;
+    let m = f32::from_bits(((diff as u32) & 0x007f_ffff) + 0x3f35_04f3);
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let p = ((LOG2_C7 * u2 + LOG2_C5) * u2 + LOG2_C3) * u2 + LOG2_C1;
+    e + u * p
+}
+
+/// Fast pure-Rust `t.powf(ig)` for `t` in `[0, 1]` and finite `ig > 0` (handles subnormals, max error ~2.4e-6).
+#[inline(always)]
+fn fast_powf_unit_branchless(t: f32, ig: f32) -> f32 {
+    let safe_t = t.clamp(f32::from_bits(1), 1.0);
+    let log2_t = fast_log2_normal(safe_t * 16_777_216.0) - 24.0;
+    let y = ig * log2_t;
+    let y_clamped = y.clamp(-126.0, 0.0);
+    let k = (y_clamped - 0.5) as i32;
+    let f = y_clamped - (k as f32);
+    let p = ((((EXP2_E5 * f + EXP2_E4) * f + EXP2_E3) * f + EXP2_E2) * f + EXP2_E1) * f + 1.0;
+    let scale = f32::from_bits(((k + 127) as u32) << 23);
+    let res = (p * scale).min(1.0);
+    if t <= 0.0 || y <= -126.0 {
+        0.0
+    } else if t >= 1.0 {
+        1.0
+    } else {
+        res
+    }
+}
+
+/// Fast pure-Rust CIRA logarithmic stretch for finite `refl_pct` (max error ~1e-7).
+#[inline(always)]
+fn fast_cira_unit_branchless(refl_pct: f32) -> f32 {
+    let x = refl_pct * 0.01;
+    let safe_x = x.clamp(CIRA_MIN_REFLECTANCE, CIRA_MAX_X);
+    let y = (fast_log2_normal(safe_x) - CIRA_LOG2_ROOT) * CIRA_INV_LOG2_DENOM;
+    if x <= CIRA_MIN_REFLECTANCE {
+        0.0
+    } else {
+        y.clamp(0.0, 1.0)
+    }
+}
 
 /// Linear contrast stretch with optional EUMETSAT-style gamma correction.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -38,12 +98,51 @@ impl PreparedStretch {
         Some(Self { min: s.min, inv_span, inv_gamma })
     }
 
+    #[inline(always)]
+    fn apply_linear_branchless(self, v: f32) -> f32 {
+        ((v - self.min) * self.inv_span).clamp(0.0, 1.0)
+    }
+
+    #[inline(always)]
+    fn apply_gamma_branchless(self, v: f32, ig: f32) -> f32 {
+        fast_powf_unit_branchless(((v - self.min) * self.inv_span).clamp(0.0, 1.0), ig)
+    }
+
     #[inline]
     fn apply(self, v: f32) -> f32 {
         if !v.is_finite() { return f32::NAN; }
-        let t = ((v - self.min) * self.inv_span).clamp(0.0, 1.0);
-        match self.inv_gamma { Some(ig) => t.powf(ig), None => t }
+        match self.inv_gamma {
+            Some(ig) => self.apply_gamma_branchless(v, ig),
+            None => self.apply_linear_branchless(v),
+        }
     }
+}
+
+#[inline(always)]
+fn stretch_chunk8(src: &[f32; 8], p: PreparedStretch) -> [f32; 8] {
+    let mut out = [0.0f32; 8];
+    match p.inv_gamma {
+        Some(ig) => {
+            for k in 0..8 {
+                out[k] = p.apply_gamma_branchless(src[k], ig);
+            }
+        }
+        None => {
+            for k in 0..8 {
+                out[k] = p.apply_linear_branchless(src[k]);
+            }
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn cira_chunk8(src: &[f32; 8]) -> [f32; 8] {
+    let mut out = [0.0f32; 8];
+    for k in 0..8 {
+        out[k] = fast_cira_unit_branchless(src[k]);
+    }
+    out
 }
 
 impl ChannelStretch {
@@ -167,6 +266,70 @@ impl FromStr for PixelFormatMode {
 #[inline]
 pub fn quantize_unit_to_u8(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 }
 
+#[inline(always)]
+fn pack_rgb_chunk8_rgba(
+    tr: &[f32; 8],
+    tg: &[f32; 8],
+    tb: &[f32; 8],
+    r_in: &[f32; 8],
+    g_in: &[f32; 8],
+    b_in: &[f32; 8],
+    dst: &mut [u8; 32],
+) {
+    for k in 0..8 {
+        let valid = r_in[k].is_finite() & g_in[k].is_finite() & b_in[k].is_finite();
+        let o = k * 4;
+        if valid {
+            dst[o] = quantize_unit_to_u8(tr[k]);
+            dst[o + 1] = quantize_unit_to_u8(tg[k]);
+            dst[o + 2] = quantize_unit_to_u8(tb[k]);
+            dst[o + 3] = 255;
+        } else {
+            dst[o] = 0;
+            dst[o + 1] = 0;
+            dst[o + 2] = 0;
+            dst[o + 3] = 0;
+        }
+    }
+}
+
+#[inline(always)]
+fn pack_rgb_chunk8_rgb(
+    tr: &[f32; 8],
+    tg: &[f32; 8],
+    tb: &[f32; 8],
+    r_in: &[f32; 8],
+    g_in: &[f32; 8],
+    b_in: &[f32; 8],
+    nodata: u8,
+    dst: &mut [u8; 24],
+) {
+    for k in 0..8 {
+        let valid = r_in[k].is_finite() & g_in[k].is_finite() & b_in[k].is_finite();
+        let o = k * 3;
+        if valid {
+            dst[o] = quantize_unit_to_u8(tr[k]);
+            dst[o + 1] = quantize_unit_to_u8(tg[k]);
+            dst[o + 2] = quantize_unit_to_u8(tb[k]);
+        } else {
+            dst[o] = nodata;
+            dst[o + 1] = nodata;
+            dst[o + 2] = nodata;
+        }
+    }
+}
+
+#[inline]
+fn fill_rgb_invalid(format: PixelFormat, out: &mut [u8]) {
+    match format {
+        PixelFormat::Rgba8 => out.fill(0),
+        PixelFormat::Rgb8 { nodata } => out.fill(nodata),
+        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+            unreachable!("RGB tile encoder called with single-band PixelFormat")
+        }
+    }
+}
+
 #[inline]
 fn pack_rgb_tile<F: Fn(usize) -> Option<[f32; 3]>>(n: usize, format: PixelFormat, out: &mut [u8], pixel_rgb: F) {
     debug_assert_eq!(out.len(), n * format.samples_per_pixel());
@@ -223,6 +386,185 @@ impl ScalarEnhancement {
     pub const fn is_colormap(&self) -> bool { matches!(self, Self::Colormap(_)) }
 }
 
+#[inline]
+fn encode_scalar_chunked8(
+    values: &[f32],
+    format: PixelFormat,
+    out: &mut [u8],
+    f8: impl Fn(&[f32; 8]) -> [f32; 8],
+    f1: impl Fn(f32) -> f32,
+) {
+    let n = values.len();
+    let chunks = n / 8;
+    let base = chunks * 8;
+    match format {
+        PixelFormat::Gray8 { nodata } => {
+            for c in 0..chunks {
+                let i = c * 8;
+                let src: &[f32; 8] = values[i..i + 8].try_into().unwrap();
+                let t = f8(src);
+                for k in 0..8 {
+                    out[i + k] = if src[k].is_finite() { quantize_unit_to_u8(t[k]) } else { nodata };
+                }
+            }
+            for i in base..n {
+                let v = values[i];
+                out[i] = if v.is_finite() { quantize_unit_to_u8(f1(v)) } else { nodata };
+            }
+        }
+        PixelFormat::Rgba8 => {
+            for c in 0..chunks {
+                let i = c * 8;
+                let src: &[f32; 8] = values[i..i + 8].try_into().unwrap();
+                let t = f8(src);
+                let dst: &mut [u8; 32] = (&mut out[i * 4..(i + 8) * 4]).try_into().unwrap();
+                for k in 0..8 {
+                    let o = k * 4;
+                    if src[k].is_finite() {
+                        let q = quantize_unit_to_u8(t[k]);
+                        dst[o..o + 4].copy_from_slice(&[q, q, q, 255]);
+                    } else {
+                        dst[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+            }
+            for i in base..n {
+                let t = f1(values[i]);
+                let o = i * 4;
+                if t.is_finite() {
+                    let q = quantize_unit_to_u8(t);
+                    out[o..o + 4].copy_from_slice(&[q, q, q, 255]);
+                } else {
+                    out[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        PixelFormat::Rgb8 { nodata } => {
+            for c in 0..chunks {
+                let i = c * 8;
+                let src: &[f32; 8] = values[i..i + 8].try_into().unwrap();
+                let t = f8(src);
+                let dst: &mut [u8; 24] = (&mut out[i * 3..(i + 8) * 3]).try_into().unwrap();
+                for k in 0..8 {
+                    let o = k * 3;
+                    if src[k].is_finite() {
+                        let q = quantize_unit_to_u8(t[k]);
+                        dst[o..o + 3].copy_from_slice(&[q, q, q]);
+                    } else {
+                        dst[o..o + 3].copy_from_slice(&[nodata, nodata, nodata]);
+                    }
+                }
+            }
+            for i in base..n {
+                let t = f1(values[i]);
+                let o = i * 3;
+                if t.is_finite() {
+                    let q = quantize_unit_to_u8(t);
+                    out[o..o + 3].copy_from_slice(&[q, q, q]);
+                } else {
+                    out[o..o + 3].copy_from_slice(&[nodata, nodata, nodata]);
+                }
+            }
+        }
+        PixelFormat::Float32 => unreachable!(),
+    }
+}
+
+#[inline]
+fn apply_chunked8_in_place(
+    vals: &mut [f32],
+    f8: impl Fn(&[f32; 8]) -> [f32; 8],
+    f1: impl Fn(f32) -> f32,
+) {
+    let n = vals.len();
+    let chunks = n / 8;
+    let base = chunks * 8;
+    for c in 0..chunks {
+        let i = c * 8;
+        let src: [f32; 8] = vals[i..i + 8].try_into().unwrap();
+        let t = f8(&src);
+        for k in 0..8 {
+            vals[i + k] = if src[k].is_finite() { t[k] } else { f32::NAN };
+        }
+    }
+    for v in &mut vals[base..n] {
+        *v = f1(*v);
+    }
+}
+
+#[inline]
+fn encode_rgb_chunked8(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    format: PixelFormat,
+    out: &mut [u8],
+    fr8: impl Fn(&[f32; 8]) -> [f32; 8],
+    fg8: impl Fn(&[f32; 8]) -> [f32; 8],
+    fb8: impl Fn(&[f32; 8]) -> [f32; 8],
+    fr1: impl Fn(f32) -> f32,
+    fg1: impl Fn(f32) -> f32,
+    fb1: impl Fn(f32) -> f32,
+) {
+    let n = r.len();
+    let chunks = n / 8;
+    let base = chunks * 8;
+    match format {
+        PixelFormat::Rgba8 => {
+            for c in 0..chunks {
+                let i = c * 8;
+                let rs: &[f32; 8] = r[i..i + 8].try_into().unwrap();
+                let gs: &[f32; 8] = g[i..i + 8].try_into().unwrap();
+                let bs: &[f32; 8] = b[i..i + 8].try_into().unwrap();
+                let (tr, tg, tb) = (fr8(rs), fg8(gs), fb8(bs));
+                let dst: &mut [u8; 32] = (&mut out[i * 4..(i + 8) * 4]).try_into().unwrap();
+                pack_rgb_chunk8_rgba(&tr, &tg, &tb, rs, gs, bs, dst);
+            }
+            for i in base..n {
+                let (rv, gv, bv) = (r[i], g[i], b[i]);
+                let o = i * 4;
+                if rv.is_finite() & gv.is_finite() & bv.is_finite() {
+                    out[o..o + 4].copy_from_slice(&[
+                        quantize_unit_to_u8(fr1(rv)),
+                        quantize_unit_to_u8(fg1(gv)),
+                        quantize_unit_to_u8(fb1(bv)),
+                        255,
+                    ]);
+                } else {
+                    out[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        PixelFormat::Rgb8 { nodata } => {
+            for c in 0..chunks {
+                let i = c * 8;
+                let rs: &[f32; 8] = r[i..i + 8].try_into().unwrap();
+                let gs: &[f32; 8] = g[i..i + 8].try_into().unwrap();
+                let bs: &[f32; 8] = b[i..i + 8].try_into().unwrap();
+                let (tr, tg, tb) = (fr8(rs), fg8(gs), fb8(bs));
+                let dst: &mut [u8; 24] = (&mut out[i * 3..(i + 8) * 3]).try_into().unwrap();
+                pack_rgb_chunk8_rgb(&tr, &tg, &tb, rs, gs, bs, nodata, dst);
+            }
+            for i in base..n {
+                let (rv, gv, bv) = (r[i], g[i], b[i]);
+                let o = i * 3;
+                if rv.is_finite() & gv.is_finite() & bv.is_finite() {
+                    out[o..o + 3].copy_from_slice(&[
+                        quantize_unit_to_u8(fr1(rv)),
+                        quantize_unit_to_u8(fg1(gv)),
+                        quantize_unit_to_u8(fb1(bv)),
+                    ]);
+                } else {
+                    out[o..o + 3].copy_from_slice(&[nodata, nodata, nodata]);
+                }
+            }
+        }
+        PixelFormat::Gray8 { .. } | PixelFormat::Float32 => {
+            unreachable!("RGB tile encoder called with single-band PixelFormat")
+        }
+    }
+}
+
 /// Encode a single-band physical tile using a `ScalarEnhancement`.
 pub fn encode_scalar_tile(values: &[f32], enhancement: &ScalarEnhancement, format: PixelFormat, out: &mut [u8]) {
     let n = values.len();
@@ -235,18 +577,31 @@ pub fn encode_scalar_tile(values: &[f32], enhancement: &ScalarEnhancement, forma
     }
     match enhancement {
         ScalarEnhancement::Linear(stretch) => match PreparedStretch::prepare(*stretch) {
-            Some(p) => pack_scalar_tile(n, format, out, |i| p.apply(values[i])),
-            None => pack_scalar_tile(n, format, out, |_| f32::NAN),
+            Some(p) => encode_scalar_chunked8(values, format, out, |s| stretch_chunk8(s, p), |v| p.apply(v)),
+            None => match format {
+                PixelFormat::Gray8 { nodata } | PixelFormat::Rgb8 { nodata } => out.fill(nodata),
+                PixelFormat::Rgba8 => out.fill(0),
+                PixelFormat::Float32 => unreachable!(),
+            },
         },
         ScalarEnhancement::PiecewiseLinear(pw) => match PreparedPiecewise::prepare(pw) {
             Some(p) => pack_scalar_tile(n, format, out, |i| p.apply(values[i])),
-            None => pack_scalar_tile(n, format, out, |_| f32::NAN),
+            None => match format {
+                PixelFormat::Gray8 { nodata } | PixelFormat::Rgb8 { nodata } => out.fill(nodata),
+                PixelFormat::Rgba8 => out.fill(0),
+                PixelFormat::Float32 => unreachable!(),
+            },
         },
-        ScalarEnhancement::Colormap(colormap) => match format {
-            PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => pack_rgb_tile(n, format, out, |i| colormap.map_pixel(values[i])),
-            PixelFormat::Gray8 { .. } => unreachable!("colormap enhancement cannot be encoded as Gray8"),
-            PixelFormat::Float32 => unreachable!(),
-        },
+        ScalarEnhancement::Colormap(colormap) => {
+            let prep = PreparedColormap::prepare(colormap);
+            match format {
+                PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. } => {
+                    pack_rgb_tile(n, format, out, |i| prep.map_pixel(values[i]))
+                }
+                PixelFormat::Gray8 { .. } => unreachable!("colormap enhancement cannot be encoded as Gray8"),
+                PixelFormat::Float32 => unreachable!(),
+            }
+        }
     }
 }
 
@@ -254,9 +609,7 @@ pub fn encode_scalar_tile(values: &[f32], enhancement: &ScalarEnhancement, forma
 #[inline]
 pub fn cira_stretch_pixel(refl_pct: f32) -> f32 {
     if !refl_pct.is_finite() { return f32::NAN; }
-    let x = refl_pct * 0.01;
-    if x <= CIRA_MIN_REFLECTANCE { return 0.0; }
-    ((x.log10() - CIRA_LOG_ROOT) * CIRA_INV_DENOM).clamp(0.0, 1.0)
+    fast_cira_unit_branchless(refl_pct)
 }
 
 /// Piecewise linear contrast stretch preceded by linear normalization `[min_stretch, max_stretch] -> [0, 1]`.
@@ -269,10 +622,83 @@ pub struct PiecewiseLinearStretch {
     pub reference_scale_factor: f32,
 }
 
+enum SmallF32Table<const N: usize> {
+    Inline([f32; N]),
+    Heap(Vec<f32>),
+}
+
+impl<const N: usize> SmallF32Table<N> {
+    #[inline]
+    fn from_fn(len: usize, default: f32, mut f: impl FnMut(usize) -> f32) -> Self {
+        if len <= N {
+            let mut arr = [default; N];
+            for (i, slot) in arr.iter_mut().take(len).enumerate() {
+                *slot = f(i);
+            }
+            Self::Inline(arr)
+        } else {
+            let mut vec = Vec::with_capacity(len);
+            for i in 0..len { vec.push(f(i)); }
+            Self::Heap(vec)
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> f32 {
+        match self {
+            Self::Inline(arr) => arr[i],
+            Self::Heap(vec) => vec[i],
+        }
+    }
+}
+
+const KNOT_BUCKET_COUNT: usize = 256;
+
+/// O(1) bucket-to-knot-index accelerator preserving bit-exact piecewise lookups.
+struct KnotBucketIndex {
+    x_min: f32,
+    inv_span: f32,
+    buckets: [usize; KNOT_BUCKET_COUNT],
+}
+
+impl KnotBucketIndex {
+    fn build(len: usize, x_at: impl Fn(usize) -> f32) -> Option<Self> {
+        if len < 2 {
+            return None;
+        }
+        let x_min = x_at(0);
+        let x_max = x_at(len - 1);
+        let span = x_max - x_min;
+        let inv_span = (KNOT_BUCKET_COUNT as f32) / span;
+        if !x_min.is_finite() || !x_max.is_finite() || !span.is_finite() || span <= 0.0 || !inv_span.is_finite() {
+            return None;
+        }
+        let last = len - 1;
+        let mut buckets = [0usize; KNOT_BUCKET_COUNT];
+        let mut k = 0usize;
+        for (bi, slot) in buckets.iter_mut().enumerate() {
+            let target = x_min + (bi as f32) / inv_span;
+            while k + 1 < last && x_at(k + 1) < target {
+                k += 1;
+            }
+            *slot = k;
+        }
+        Some(Self { x_min, inv_span, buckets })
+    }
+
+    #[inline(always)]
+    fn start_index(&self, x: f32) -> usize {
+        let bi = (((x - self.x_min) * self.inv_span) as isize).clamp(0, (KNOT_BUCKET_COUNT - 1) as isize) as usize;
+        self.buckets[bi]
+    }
+}
+
 struct PreparedPiecewise<'a> {
     pw: &'a PiecewiseLinearStretch,
     inv_span: f32,
     inv_scale: f32,
+    slopes: SmallF32Table<16>,
+    buckets: Option<KnotBucketIndex>,
 }
 
 impl<'a> PreparedPiecewise<'a> {
@@ -286,7 +712,16 @@ impl<'a> PreparedPiecewise<'a> {
         }
         let span = pw.max_stretch - pw.min_stretch;
         let (inv_span, inv_scale) = (1.0 / span, 1.0 / pw.reference_scale_factor);
-        (span.is_finite() && inv_span.is_finite() && inv_scale.is_finite()).then_some(Self { pw, inv_span, inv_scale })
+        if !span.is_finite() || !inv_span.is_finite() || !inv_scale.is_finite() {
+            return None;
+        }
+        let n_seg = pw.xp.len() - 1;
+        let slopes = SmallF32Table::from_fn(n_seg, f32::NAN, |i| {
+            let dx = pw.xp[i + 1] - pw.xp[i];
+            if dx.is_finite() && dx > 0.0 { (pw.fp[i + 1] - pw.fp[i]) / dx } else { f32::NAN }
+        });
+        let buckets = (pw.xp.len() > 8).then(|| KnotBucketIndex::build(pw.xp.len(), |i| pw.xp[i])).flatten();
+        Some(Self { pw, inv_span, inv_scale, slopes, buckets })
     }
 
     #[inline]
@@ -300,11 +735,19 @@ impl<'a> PreparedPiecewise<'a> {
         } else if scaled >= pw.xp[last] {
             pw.fp[last]
         } else {
-            let upper = pw.xp.partition_point(|&k| k < scaled);
-            let (i0, i1) = (upper.saturating_sub(1), upper.min(last));
-            let dx = pw.xp[i1] - pw.xp[i0];
-            if !dx.is_finite() || dx <= 0.0 { return f32::NAN; }
-            pw.fp[i0] + (pw.fp[i1] - pw.fp[i0]) * ((scaled - pw.xp[i0]) / dx)
+            let mut idx = self.buckets.as_ref().map_or(0, |b| b.start_index(scaled));
+            while idx > 0 && scaled <= pw.xp[idx] { idx -= 1; }
+            while idx < last - 1 && scaled > pw.xp[idx + 1] { idx += 1; }
+            let i0 = idx;
+            let i1 = i0 + 1;
+            let slope = self.slopes.get(i0);
+            if slope.is_finite() {
+                pw.fp[i0] + (scaled - pw.xp[i0]) * slope
+            } else {
+                let dx = pw.xp[i1] - pw.xp[i0];
+                if !dx.is_finite() || dx <= 0.0 { return f32::NAN; }
+                pw.fp[i0] + (pw.fp[i1] - pw.fp[i0]) * ((scaled - pw.xp[i0]) / dx)
+            }
         };
         if interp.is_finite() { (interp * self.inv_scale).clamp(0.0, 1.0) } else { f32::NAN }
     }
@@ -406,13 +849,15 @@ pub fn apply_enhancement_in_place(r: &mut [f32], g: &mut [f32], b: &mut [f32], e
         RgbEnhancement::PerChannel { red, green, blue } => {
             for (vals, stretch) in [(r, *red), (g, *green), (b, *blue)] {
                 match PreparedStretch::prepare(stretch) {
-                    Some(p) => for v in vals { *v = p.apply(*v); },
+                    Some(p) => apply_chunked8_in_place(vals, |s| stretch_chunk8(s, p), |v| p.apply(v)),
                     None => vals.fill(f32::NAN),
                 }
             }
         }
         RgbEnhancement::CiraStretch => {
-            for i in 0..n { r[i] = cira_stretch_pixel(r[i]); g[i] = cira_stretch_pixel(g[i]); b[i] = cira_stretch_pixel(b[i]); }
+            for vals in [r, g, b] {
+                apply_chunked8_in_place(vals, cira_chunk8, cira_stretch_pixel);
+            }
         }
         RgbEnhancement::PiecewiseLinear(pw) => match PreparedPiecewise::prepare(pw) {
             Some(p) => for i in 0..n { r[i] = p.apply(r[i]); g[i] = p.apply(g[i]); b[i] = p.apply(b[i]); },
@@ -423,13 +868,9 @@ pub fn apply_enhancement_in_place(r: &mut [f32], g: &mut [f32], b: &mut [f32], e
 
 /// Pack already-normalized `[0.0, 1.0]` RGB planes into RGBA8 or RGB8 bytes, masking `NaN`s.
 pub fn encode_unit_rgb_tile(r: &[f32], g: &[f32], b: &[f32], format: PixelFormat, out: &mut [u8]) {
-    let n = r.len();
-    debug_assert_eq!(g.len(), n);
-    debug_assert_eq!(b.len(), n);
-    pack_rgb_tile(n, format, out, |i| {
-        let (rv, gv, bv) = (r[i], g[i], b[i]);
-        (rv.is_finite() && gv.is_finite() && bv.is_finite()).then_some([rv, gv, bv])
-    });
+    debug_assert_eq!(g.len(), r.len());
+    debug_assert_eq!(b.len(), r.len());
+    encode_rgb_chunked8(r, g, b, format, out, |s| *s, |s| *s, |s| *s, |v| v, |v| v, |v| v);
 }
 
 /// Apply an `RgbEnhancement`, mask `NaN`s, and pack into RGBA8 or RGB8 output bytes.
@@ -437,24 +878,31 @@ pub fn encode_rgb_tile(r: &[f32], g: &[f32], b: &[f32], enhancement: &RgbEnhance
     let n = r.len();
     debug_assert_eq!(g.len(), n);
     debug_assert_eq!(b.len(), n);
-    let mut pack_finite = |f: &dyn Fn(usize) -> [f32; 3]| {
-        pack_rgb_tile(n, format, out, |i| {
-            let [tr, tg, tb] = f(i);
-            (tr.is_finite() && tg.is_finite() && tb.is_finite()).then_some([tr, tg, tb])
-        });
-    };
     match enhancement {
         RgbEnhancement::PerChannel { red, green, blue } => {
             if let (Some(pr), Some(pg), Some(pb)) = (PreparedStretch::prepare(*red), PreparedStretch::prepare(*green), PreparedStretch::prepare(*blue)) {
-                pack_finite(&|i| [pr.apply(r[i]), pg.apply(g[i]), pb.apply(b[i])]);
+                encode_rgb_chunked8(
+                    r, g, b, format, out,
+                    |s| stretch_chunk8(s, pr), |s| stretch_chunk8(s, pg), |s| stretch_chunk8(s, pb),
+                    |v| pr.apply(v), |v| pg.apply(v), |v| pb.apply(v),
+                );
             } else {
-                pack_rgb_tile(n, format, out, |_| None);
+                fill_rgb_invalid(format, out);
             }
         }
-        RgbEnhancement::CiraStretch => pack_finite(&|i| [cira_stretch_pixel(r[i]), cira_stretch_pixel(g[i]), cira_stretch_pixel(b[i])]),
+        RgbEnhancement::CiraStretch => {
+            encode_rgb_chunked8(
+                r, g, b, format, out,
+                cira_chunk8, cira_chunk8, cira_chunk8,
+                fast_cira_unit_branchless, fast_cira_unit_branchless, fast_cira_unit_branchless,
+            );
+        }
         RgbEnhancement::PiecewiseLinear(pw) => match PreparedPiecewise::prepare(pw) {
-            Some(p) => pack_finite(&|i| [p.apply(r[i]), p.apply(g[i]), p.apply(b[i])]),
-            None => pack_rgb_tile(n, format, out, |_| None),
+            Some(p) => pack_rgb_tile(n, format, out, |i| {
+                let (tr, tg, tb) = (p.apply(r[i]), p.apply(g[i]), p.apply(b[i]));
+                (tr.is_finite() & tg.is_finite() & tb.is_finite()).then_some([tr, tg, tb])
+            }),
+            None => fill_rgb_invalid(format, out),
         },
     }
 }
@@ -497,6 +945,60 @@ fn lookup_named_palette(name: &str) -> Result<Vec<[f32; 3]>> {
     Ok(out)
 }
 
+struct PreparedColormap<'a> {
+    stops: &'a [ColorStop],
+    inv_dx: SmallF32Table<32>,
+    buckets: Option<KnotBucketIndex>,
+}
+
+impl<'a> PreparedColormap<'a> {
+    #[inline]
+    fn prepare(cm: &'a Colormap) -> Self {
+        let stops = &cm.stops;
+        let n_seg = stops.len().saturating_sub(1);
+        let inv_dx = SmallF32Table::from_fn(n_seg, 0.0, |i| {
+            let dx = stops[i + 1].value - stops[i].value;
+            if dx > 0.0 {
+                let inv = 1.0 / dx;
+                if inv.is_finite() { inv } else { 0.0 }
+            } else {
+                0.0
+            }
+        });
+        let buckets = KnotBucketIndex::build(stops.len(), |i| stops[i].value);
+        Self { stops, inv_dx, buckets }
+    }
+
+    #[inline]
+    fn map_pixel(&self, v: f32) -> Option<[f32; 3]> {
+        if !v.is_finite() { return None; }
+        let stops = self.stops;
+        let (first, last) = (&stops[0], &stops[stops.len() - 1]);
+        if v <= first.value { return Some(first.rgb); }
+        if v >= last.value { return Some(last.rgb); }
+        let last_idx = stops.len() - 1;
+        let mut i0 = self.buckets.as_ref().map_or(0, |b| b.start_index(v));
+        while i0 > 0 && stops[i0].value > v { i0 -= 1; }
+        while i0 < last_idx - 1 && stops[i0 + 1].value <= v { i0 += 1; }
+        let i1 = i0 + 1;
+        let (s0, s1) = (&stops[i0], &stops[i1]);
+        if v <= s0.value { return Some(s0.rgb); }
+        let dx = s1.value - s0.value;
+        if dx <= 0.0 { return Some(s1.rgb); }
+        let inv_dx = self.inv_dx.get(i0);
+        let t = if inv_dx > 0.0 {
+            ((v - s0.value) * inv_dx).clamp(0.0, 1.0)
+        } else {
+            ((v - s0.value) / dx).clamp(0.0, 1.0)
+        };
+        Some([
+            s0.rgb[0] + (s1.rgb[0] - s0.rgb[0]) * t,
+            s0.rgb[1] + (s1.rgb[1] - s0.rgb[1]) * t,
+            s0.rgb[2] + (s1.rgb[2] - s0.rgb[2]) * t,
+        ])
+    }
+}
+
 /// Piecewise-linear RGB colormap for single-band colorized composites.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Colormap {
@@ -536,17 +1038,7 @@ impl Colormap {
 
     #[inline]
     pub fn map_pixel(&self, v: f32) -> Option<[f32; 3]> {
-        if !v.is_finite() { return None; }
-        let (first, last) = (&self.stops[0], &self.stops[self.stops.len() - 1]);
-        if v <= first.value { return Some(first.rgb); }
-        if v >= last.value { return Some(last.rgb); }
-        let upper = self.stops.partition_point(|s| s.value <= v);
-        let (s0, s1) = (&self.stops[upper.saturating_sub(1)], &self.stops[upper.min(self.stops.len() - 1)]);
-        if v <= s0.value { return Some(s0.rgb); }
-        let dx = s1.value - s0.value;
-        if dx <= 0.0 { return Some(s1.rgb); }
-        let t = ((v - s0.value) / dx).clamp(0.0, 1.0);
-        Some([s0.rgb[0] + (s1.rgb[0] - s0.rgb[0]) * t, s0.rgb[1] + (s1.rgb[1] - s0.rgb[1]) * t, s0.rgb[2] + (s1.rgb[2] - s0.rgb[2]) * t])
+        PreparedColormap::prepare(self).map_pixel(v)
     }
 }
 
@@ -610,6 +1102,201 @@ mod tests {
                 if t.is_finite() { let q = quantize_unit_to_u8(t); dst.copy_from_slice(&[q, q, q, 255]); }
             }
             assert_eq!(scalar_rgba, exp_rgba);
+        }
+    }
+
+    fn ref_stretch_f64(min: f32, max: f32, gamma: f32, v: f32) -> f32 {
+        if !v.is_finite() || !min.is_finite() || !max.is_finite() || !gamma.is_finite() || gamma <= 0.0 {
+            return f32::NAN;
+        }
+        let span = max - min;
+        if !span.is_finite() || !(1.0 / span).is_finite() || !(1.0 / gamma).is_finite() {
+            return f32::NAN;
+        }
+        let t = (((v as f64) - (min as f64)) / (span as f64)).clamp(0.0, 1.0);
+        if (gamma - 1.0).abs() > 1e-6 {
+            t.powf(1.0 / (gamma as f64)).clamp(0.0, 1.0) as f32
+        } else {
+            t as f32
+        }
+    }
+
+    fn ref_cira_f64(refl_pct: f32) -> f32 {
+        if !refl_pct.is_finite() {
+            return f32::NAN;
+        }
+        let x = (refl_pct as f64) * 0.01;
+        let min_r = CIRA_MIN_REFLECTANCE as f64;
+        if x <= min_r {
+            return 0.0;
+        }
+        let lr = min_r.log10();
+        let denom = (1.0 - lr) * 0.75;
+        ((x.log10() - lr) / denom).clamp(0.0, 1.0) as f32
+    }
+
+    #[test]
+    fn fast_math_and_batch_encoders_match_f64_reference() {
+        let gammas = [0.2f32, 0.5, 1.0, 1.5, 2.2, 2.5, 4.0];
+        let specials = [
+            f32::from_bits(1),
+            1e-30,
+            1e-10,
+            0.0,
+            -5.0,
+            2.23,
+            10.0,
+            25.0,
+            50.0,
+            99.999,
+            100.0,
+            150.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+
+        for &gamma in &gammas {
+            for (min, max) in [(0.0f32, 100.0f32), (100.0f32, 0.0f32), (-10.0f32, 90.0f32)] {
+                let s = ChannelStretch::new(min, max, gamma);
+                for &v in &specials {
+                    let got = s.apply_pixel(v);
+                    let exp = ref_stretch_f64(min, max, gamma, v);
+                    assert_eq!(got.is_nan(), exp.is_nan(), "g={gamma} min={min} max={max} v={v}");
+                    if got.is_finite() {
+                        assert!(
+                            (got - exp).abs() < 1e-5,
+                            "g={gamma} min={min} max={max} v={v}: got={got} exp={exp}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 63, 257] {
+            let make_plane = |offset: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| {
+                        let k = i + offset;
+                        if k % 29 == 13 {
+                            f32::NAN
+                        } else if k % 31 == 17 {
+                            f32::INFINITY
+                        } else if k % 37 == 5 {
+                            f32::from_bits(1)
+                        } else {
+                            ((k * 17) % 130) as f32 - 10.0
+                        }
+                    })
+                    .collect()
+            };
+            let rv = make_plane(0);
+            let gv = make_plane(7);
+            let bv = make_plane(19);
+
+            let sr = ChannelStretch::new(0.0, 100.0, 2.5);
+            let sg = ChannelStretch::new(100.0, 0.0, 0.5);
+            let sb = ChannelStretch::new(0.0, 100.0, 1.0);
+            let per_ch = RgbEnhancement::PerChannel { red: sr, green: sg, blue: sb };
+            let cira = RgbEnhancement::CiraStretch;
+            let pw = PiecewiseLinearStretch::crefl_true_color();
+            let pw_rgb = RgbEnhancement::PiecewiseLinear(pw.clone());
+
+            for enh in [&per_ch, &cira, &pw_rgb] {
+                let (mut ri, mut gi, mut bi) = (rv.clone(), gv.clone(), bv.clone());
+                apply_enhancement_in_place(&mut ri, &mut gi, &mut bi, enh);
+                for i in 0..len {
+                    let (er, eg, eb) = match enh {
+                        RgbEnhancement::PerChannel { red, green, blue } => {
+                            (red.apply_pixel(rv[i]), green.apply_pixel(gv[i]), blue.apply_pixel(bv[i]))
+                        }
+                        RgbEnhancement::CiraStretch => {
+                            (cira_stretch_pixel(rv[i]), cira_stretch_pixel(gv[i]), cira_stretch_pixel(bv[i]))
+                        }
+                        RgbEnhancement::PiecewiseLinear(p) => {
+                            (p.apply_pixel(rv[i]), p.apply_pixel(gv[i]), p.apply_pixel(bv[i]))
+                        }
+                    };
+                    assert_eq_f32_bits(ri[i], er);
+                    assert_eq_f32_bits(gi[i], eg);
+                    assert_eq_f32_bits(bi[i], eb);
+
+                    if matches!(enh, RgbEnhancement::CiraStretch) && ri[i].is_finite() {
+                        assert!((ri[i] - ref_cira_f64(rv[i])).abs() < 1e-5);
+                    }
+                }
+
+                for fmt in [PixelFormat::Rgba8, PixelFormat::Rgb8 { nodata: 7 }] {
+                    let mut out = vec![0xA5u8; len * fmt.bytes_per_pixel()];
+                    let mut ref_out = vec![0x5Au8; len * fmt.bytes_per_pixel()];
+                    encode_rgb_tile(&rv, &gv, &bv, enh, fmt, &mut out);
+                    encode_unit_rgb_tile(&ri, &gi, &bi, fmt, &mut ref_out);
+                    assert_eq!(out, ref_out, "len={len} fmt={fmt}");
+
+                    // Verify PerChannel and CiraStretch stay within 1 LSB of exact f64 reference.
+                    if matches!(enh, RgbEnhancement::PerChannel { .. } | RgbEnhancement::CiraStretch) {
+                        let spp = fmt.samples_per_pixel();
+                        for i in 0..len {
+                            let valid = rv[i].is_finite() && gv[i].is_finite() && bv[i].is_finite();
+                            let px = &out[i * spp..(i + 1) * spp];
+                            if valid {
+                                let (fr, fg, fb) = match enh {
+                                    RgbEnhancement::PerChannel { red, green, blue } => (
+                                        ref_stretch_f64(red.min, red.max, red.gamma, rv[i]),
+                                        ref_stretch_f64(green.min, green.max, green.gamma, gv[i]),
+                                        ref_stretch_f64(blue.min, blue.max, blue.gamma, bv[i]),
+                                    ),
+                                    RgbEnhancement::CiraStretch => (
+                                        ref_cira_f64(rv[i]),
+                                        ref_cira_f64(gv[i]),
+                                        ref_cira_f64(bv[i]),
+                                    ),
+                                    _ => unreachable!(),
+                                };
+                                for (c, fv) in [fr, fg, fb].into_iter().enumerate() {
+                                    let exp_u8 = quantize_unit_to_u8(fv);
+                                    assert!(
+                                        (px[c] as i16 - exp_u8 as i16).abs() <= 1,
+                                        "len={len} i={i} c={c}: got={} exp={exp_u8}",
+                                        px[c]
+                                    );
+                                }
+                                if fmt == PixelFormat::Rgba8 {
+                                    assert_eq!(px[3], 255);
+                                }
+                            } else if fmt == PixelFormat::Rgba8 {
+                                assert_eq!(px, &[0, 0, 0, 0]);
+                            } else {
+                                assert_eq!(px, &[7, 7, 7]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scalar Linear (Gray8 / Rgba8 / Rgb8 / Float32) & Colormap batch checks.
+            let cm = Colormap::from_segments(&[
+                ColormapSegmentSpec { palette: "spectral".to_string(), min_value: 0.0, max_value: 50.0 },
+                ColormapSegmentSpec { palette: "greys".to_string(), min_value: 50.0, max_value: 100.0 },
+            ])
+            .unwrap();
+            for fmt in [PixelFormat::Gray8 { nodata: 9 }, PixelFormat::Rgba8, PixelFormat::Rgb8 { nodata: 5 }, PixelFormat::Float32] {
+                let mut out = vec![0u8; len * fmt.bytes_per_pixel()];
+                encode_scalar_tile(&rv, &ScalarEnhancement::Linear(sr), fmt, &mut out);
+                if fmt == (PixelFormat::Gray8 { nodata: 9 }) {
+                    for i in 0..len {
+                        let exp = if rv[i].is_finite() { quantize_unit_to_u8(sr.apply_pixel(rv[i])) } else { 9 };
+                        assert_eq!(out[i], exp);
+                    }
+                }
+                if matches!(fmt, PixelFormat::Rgba8 | PixelFormat::Rgb8 { .. }) {
+                    let mut cm_out = vec![0u8; len * fmt.bytes_per_pixel()];
+                    encode_scalar_tile(&rv, &ScalarEnhancement::Colormap(cm.clone()), fmt, &mut cm_out);
+                    let mut cm_ref = vec![0u8; len * fmt.bytes_per_pixel()];
+                    pack_rgb_tile(len, fmt, &mut cm_ref, |i| cm.map_pixel(rv[i]));
+                    assert_eq!(cm_out, cm_ref);
+                }
+            }
         }
     }
 }

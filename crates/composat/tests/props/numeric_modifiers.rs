@@ -7,7 +7,11 @@ use composat::band::BandKey;
 use composat::compositor::{
     evaluate_composite_tile_with_context, BandTileMap, CompositeContext, CompositeScratch,
 };
-use composat::enhancer::{ChannelStretch, PixelFormat, RgbEnhancement};
+use composat::enhancer::{
+    apply_enhancement_in_place, cira_stretch_pixel, encode_rgb_tile, encode_scalar_tile,
+    quantize_unit_to_u8, ChannelStretch, PixelFormat, RgbEnhancement, ScalarEnhancement,
+    CIRA_MIN_REFLECTANCE,
+};
 use composat::geo::TileAngles;
 use composat::modifier::{
     analytic_rayleigh_optical_depth, cloud_attenuation_weight, high_zenith_reduction,
@@ -391,6 +395,161 @@ proptest! {
             let mut out_raw = [0u8; 4];
             evaluate_composite_tile_with_context(&raw_recipe, &bands, ctx, PixelFormat::Rgba8, &mut scratch, &mut out_raw).unwrap();
             prop_assert!(out[1] >= out_raw[1], "SunZ-corrected hybrid green {} < raw {}", out[1], out_raw[1]);
+        }
+    }
+
+    #[test]
+    fn enhancer_batch_matches_f64_reference_within_sub_lsb(
+        min in -50.0_f32..50.0,
+        span in 0.5_f32..150.0,
+        invert in any::<bool>(),
+        gamma in 0.2_f32..5.0,
+        len in 1usize..65,
+        raw in prop::collection::vec(prop_oneof![
+            -20.0_f32..140.0,
+            Just(f32::from_bits(1)),
+            Just(f32::NAN),
+            Just(f32::INFINITY),
+            Just(f32::NEG_INFINITY),
+        ], 1..65),
+    ) {
+        let n = len.min(raw.len());
+        let (s_min, s_max) = if invert { (min + span, min) } else { (min, min + span) };
+        let s = ChannelStretch::new(s_min, s_max, gamma);
+        let rv = &raw[..n];
+        let mut gv = rv.to_vec();
+        gv.reverse();
+        let bv: Vec<f32> = rv.iter().map(|&v| if v.is_finite() { v * 0.5 + 10.0 } else { v }).collect();
+
+        let ref_stretch = |v: f32| -> f32 {
+            let t = (((v as f64) - (s_min as f64)) / ((s_max - s_min) as f64)).clamp(0.0, 1.0);
+            t.powf(1.0 / (gamma as f64)).clamp(0.0, 1.0) as f32
+        };
+        let ref_cira = |v: f32| -> f32 {
+            let x = (v as f64) * 0.01;
+            let min_r = CIRA_MIN_REFLECTANCE as f64;
+            if x <= min_r { 0.0 } else {
+                let lr = min_r.log10();
+                ((x.log10() - lr) / ((1.0 - lr) * 0.75)).clamp(0.0, 1.0) as f32
+            }
+        };
+
+        let enh = RgbEnhancement::PerChannel { red: s, green: s, blue: s };
+        let (mut ri, mut gi, mut bi) = (rv.to_vec(), gv.clone(), bv.clone());
+        apply_enhancement_in_place(&mut ri, &mut gi, &mut bi, &enh);
+        let mut rgba = vec![0u8; n * 4];
+        encode_rgb_tile(rv, &gv, &bv, &enh, PixelFormat::Rgba8, &mut rgba);
+        let mut gray = vec![0u8; n];
+        encode_scalar_tile(rv, &ScalarEnhancement::Linear(s), PixelFormat::Gray8 { nodata: 7 }, &mut gray);
+
+        for i in 0..n {
+            if rv[i].is_finite() {
+                let er = ref_stretch(rv[i]);
+                prop_assert!((ri[i] - er).abs() < 1e-4, "gamma={gamma} v={} got={} exp={er}", rv[i], ri[i]);
+                let eq = quantize_unit_to_u8(er);
+                prop_assert!((gray[i] as i16 - eq as i16).abs() <= 1);
+            } else {
+                prop_assert!(ri[i].is_nan());
+                prop_assert_eq!(gray[i], 7);
+            }
+            if rv[i].is_finite() && gv[i].is_finite() && bv[i].is_finite() {
+                let eq = quantize_unit_to_u8(ref_stretch(rv[i]));
+                prop_assert!((rgba[i * 4] as i16 - eq as i16).abs() <= 1);
+                prop_assert_eq!(rgba[i * 4 + 3], 255);
+            } else {
+                prop_assert_eq!(&rgba[i * 4..i * 4 + 4], &[0, 0, 0, 0]);
+            }
+        }
+
+        let mut cira_rgba = vec![0u8; n * 4];
+        encode_rgb_tile(rv, &gv, &bv, &RgbEnhancement::CiraStretch, PixelFormat::Rgba8, &mut cira_rgba);
+        for i in 0..n {
+            if rv[i].is_finite() {
+                prop_assert!((cira_stretch_pixel(rv[i]) - ref_cira(rv[i])).abs() < 1e-5);
+            }
+            if rv[i].is_finite() && gv[i].is_finite() && bv[i].is_finite() {
+                let eq = quantize_unit_to_u8(ref_cira(rv[i]));
+                prop_assert!((cira_rgba[i * 4] as i16 - eq as i16).abs() <= 1);
+                prop_assert_eq!(cira_rgba[i * 4 + 3], 255);
+            } else {
+                prop_assert_eq!(&cira_rgba[i * 4..i * 4 + 4], &[0, 0, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn rayleigh_coarse_matches_exact_on_smooth_tiles(
+        w in 4usize..40,
+        h in 4usize..40,
+        base_sunz in 12.0_f32..75.0,
+        base_satz in 12.0_f32..65.0,
+        base_azi in 10.0_f32..165.0,
+        d_sunz in -0.1_f32..0.1,
+        d_satz in -0.1_f32..0.1,
+        d_azi in -0.15_f32..0.15,
+        wl_um in 0.44_f64..0.70,
+        reduce_strength in 0.0_f32..0.8,
+        use_red in any::<bool>(),
+        inject_nan in any::<bool>(),
+    ) {
+        let n = w * h;
+        let mut sun_zenith = Vec::with_capacity(n);
+        let mut sat_zenith = Vec::with_capacity(n);
+        let mut relative_azimuth = Vec::with_capacity(n);
+        let mut src = Vec::with_capacity(n);
+        let mut red = Vec::with_capacity(n);
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32, y as f32);
+                sun_zenith.push((base_sunz + d_sunz * fx + 0.5 * d_sunz * fy).clamp(0.0, 95.0));
+                sat_zenith.push((base_satz + d_satz * fy + 0.5 * d_satz * fx).clamp(0.0, 85.0));
+                relative_azimuth.push((base_azi + d_azi * (fx - fy)).clamp(0.0, 180.0));
+                src.push(15.0 + ((x + y) % 70) as f32);
+                red.push(10.0 + ((x * 3 + y) % 85) as f32);
+            }
+        }
+        if inject_nan {
+            sun_zenith[(h / 2) * w + (w / 2)] = f32::NAN;
+            src[1] = f32::INFINITY;
+        }
+        let angles = TileAngles {
+            width: w,
+            height: h,
+            sun_zenith,
+            sat_zenith,
+            relative_azimuth,
+            latitude: vec![0.0; n],
+        };
+        let source = RayleighSource::Analytic {
+            optical_depth: analytic_rayleigh_optical_depth(wl_um),
+        };
+        let cfg = RayleighConfig {
+            redband_threshold_pct: 20.0,
+            reduce_lim_low_deg: 60.0,
+            reduce_lim_high_deg: 90.0,
+            reduce_strength,
+        };
+        let red_opt = if use_red { Some(red.as_slice()) } else { None };
+        let mut got = vec![0.0f32; n];
+        rayleigh_correct_slice(&src, red_opt, &angles, &source, cfg, &mut got);
+
+        for i in 0..n {
+            let v = src[i];
+            let (sz, vz, az) = (angles.sun_zenith[i], angles.sat_zenith[i], angles.relative_azimuth[i]);
+            let exp = if !v.is_finite() || !sz.is_finite() || !vz.is_finite() || !az.is_finite() {
+                f32::NAN
+            } else {
+                let r = source.reflectance_pct(sz, vz, az);
+                let wc = match red_opt {
+                    Some(rb) => cloud_attenuation_weight(rb[i], cfg.redband_threshold_pct),
+                    None => 1.0,
+                };
+                v - r * wc * high_zenith_reduction(sz, cfg)
+            };
+            prop_assert_eq!(got[i].is_nan(), exp.is_nan(), "NaN mismatch at {}", i);
+            if exp.is_finite() {
+                prop_assert!((got[i] - exp).abs() <= 0.02, "at {i}: got={} exp={exp}", got[i]);
+            }
         }
     }
 }
