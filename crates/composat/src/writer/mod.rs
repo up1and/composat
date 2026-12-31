@@ -148,7 +148,7 @@ impl GeoTiffWriter {
         area: &AreaDefinition,
         options: GeoTiffOptions,
     ) -> Result<Self> {
-        let metadata = build_geotiff_metadata(area);
+        let metadata = build_geotiff_metadata(area)?;
         let encoder = GeoTiffEncoder::create(
             path.as_ref(),
             area.width(),

@@ -208,7 +208,7 @@ impl CogWriter {
         Ok(Self {
             path: path.as_ref().to_path_buf(),
             options,
-            metadata: build_geotiff_metadata(area),
+            metadata: build_geotiff_metadata(area)?,
             overview_dims,
             levels,
             spool: BufWriter::with_capacity(256 * 1024, spool_file),

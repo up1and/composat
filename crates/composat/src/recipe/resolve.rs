@@ -229,7 +229,12 @@ impl RecipeRegistry {
             }
             RawChannelSpec::Tagged(RawTaggedChannel::SyntheticGreen { red: rs, nir, blue: bs, weights, modifiers }) => {
                 let weights = weights.unwrap_or([0.45, 0.10, 0.45]);
-                ensure_recipe!(weights.iter().all(|w| w.is_finite()), gl, "synthetic_green weights must be finite");
+                ensure_recipe!(
+                    weights.iter().all(|w| w.is_finite() && *w >= 0.0)
+                        && weights.iter().sum::<f32>() > 0.0,
+                    gl,
+                    "synthetic_green weights must be finite, non-negative, and not all zero (got {weights:?})"
+                );
                 TrueColorGreenSpec::SyntheticGreen { red: band(rs)?, blue: band(bs)?, nir: band(nir)?, weights, modifiers: mods(modifiers.as_deref()) }
             }
             RawChannelSpec::Tagged(RawTaggedChannel::NirReflectance { .. }) => {
@@ -359,6 +364,13 @@ impl RecipeRegistry {
                 ensure_recipe!(high_lat_limits[0].is_finite() && high_lat_limits[1].is_finite() && high_lat_limits[1] > high_lat_limits[0], nl, "high_lat_limits requires hi > lo");
                 ensure_recipe!(high_gamma.is_finite() && high_gamma > 0.0, nl, "high_gamma must be > 0");
                 ensure_recipe!(high_stretch_min.is_finite() && high_stretch_max.is_finite() && (high_stretch_max - high_stretch_min).abs() != 0.0, nl, "high_stretch_min/max must be finite and distinct");
+                ensure_recipe!(
+                    high_bt_min_limits[0].is_finite()
+                        && high_bt_min_limits[1].is_finite()
+                        && high_bt_min_limits[0] <= high_bt_min_limits[1],
+                    nl,
+                    "high_bt_min_limits must be finite and non-decreasing (got {high_bt_min_limits:?})"
+                );
                 ensure_recipe!(high_bt_max.is_finite() && high_bt_min_limits.iter().all(|v| v.is_finite() && high_bt_max > *v), nl, "high_bt_max must exceed high_bt_min_limits");
                 NightLayerSpec::GeoColorNight(GeoColorNightSpec {
                     low_btd: self.resolve_expr_str(&format!("{nl}.low_btd"), low_btd)?,

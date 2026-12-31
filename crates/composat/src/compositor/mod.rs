@@ -46,6 +46,7 @@ pub struct CompositeContext<'a> {
     pub night_background: Option<&'a NightBackground>,
     pub nir_wavelength_um: f64,
     pub sun_earth_distance_au: f64,
+    pub guide_wavelength_um: Option<f64>,
 }
 
 impl Default for CompositeContext<'_> {
@@ -53,7 +54,7 @@ impl Default for CompositeContext<'_> {
         Self {
             tile_width: 0, tile_height: 0, angles: None, rayleigh: None, enable_sharpen: false,
             target_area: None, tile_origin: (0, 0), night_background: None,
-            nir_wavelength_um: 3.885, sun_earth_distance_au: 1.0,
+            nir_wavelength_um: 3.885, sun_earth_distance_au: 1.0, guide_wavelength_um: None,
         }
     }
 }

@@ -707,7 +707,7 @@ fn test_netcdf_and_geokeys_proj4_ellipsoids_wkt_and_escaping() {
     let crs_tm = nc_tm.variable("crs").unwrap();
     assert_eq!(crs_tm.attribute("grid_mapping_name").unwrap().value.as_string().as_deref(), Some("transverse_mercator"));
     assert!((crs_tm.attribute("inverse_flattening").unwrap().value.as_f64().unwrap() - 298.257_222_101).abs() < 1e-9);
-    assert_eq!(find_geokey(&build_geotiff_metadata(&tmerc), 3075), Some((0, 1, 1)));
+    assert_eq!(find_geokey(&build_geotiff_metadata(&tmerc).unwrap(), 3075), Some((0, 1, 1)));
 
     let geos = custom_area(
         "geos",
@@ -722,7 +722,7 @@ fn test_netcdf_and_geokeys_proj4_ellipsoids_wkt_and_escaping() {
     let gwkt = crs_g.attribute("crs_wkt").unwrap().value.as_string().unwrap();
     assert!(gwkt.contains("SPHEROID[\"Custom_Spheroid\",6371000,0]") && gwkt.contains(r#"+note=\"quoted\""#));
     assert!(crs_g.attribute("inverse_flattening").is_none());
-    let ascii = String::from_utf8(build_geotiff_metadata(&geos).geo_ascii_params.unwrap()).unwrap();
+    let ascii = String::from_utf8(build_geotiff_metadata(&geos).unwrap().geo_ascii_params.unwrap()).unwrap();
     assert!(ascii.contains("SPHEROID[\"Custom_Spheroid\",6371000,0]") && ascii.contains(r#"+note=\"quoted\""#));
 }
 
@@ -737,7 +737,7 @@ fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
         ("upper_merc", "+PROJ=MERC +lon_0=120 +ellps=WGS84", 7, 4326, "mercator", None),
     ] {
         let area = custom_area(name, p4, CrsDescriptor::Proj4 { proj4: p4.to_string(), epsg: None, is_geographic: false }, w, h, ext);
-        let meta = build_geotiff_metadata(&area);
+        let meta = build_geotiff_metadata(&area).unwrap();
         assert_eq!(find_geokey(&meta, 3075), Some((0, 1, ct)), "{name}");
         assert_eq!(find_geokey(&meta, 2048), Some((0, 1, g2048)), "{name}");
         let nc = try_write_single_tile_nc(dir.path(), name, &area, w, h).unwrap();
@@ -752,7 +752,7 @@ fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
         ("wgs72", "+proj=tmerc +lat_0=0 +lon_0=120 +k=0.9996 +ellps=WGS72", "WGS 72", 6_378_135.0),
     ] {
         let area = AreaDefinition::from_proj4(name, proj4, w, h, ext).unwrap();
-        let meta = build_geotiff_metadata(&area);
+        let meta = build_geotiff_metadata(&area).unwrap();
         assert_eq!(find_geokey(&meta, 2048), Some((0, 1, 32767)), "{name}");
         let a_idx = find_geokey(&meta, 2057).unwrap().2 as usize;
         assert!((meta.geo_double_params[a_idx] - expected_a).abs() < 1e-3, "{name}");
@@ -762,7 +762,7 @@ fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
 
     let unknown_proj4 = "+proj=lcc +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=custom_unknown";
     let unknown_area = custom_area("unknown_ellps", unknown_proj4, CrsDescriptor::Proj4 { proj4: unknown_proj4.to_string(), epsg: None, is_geographic: false }, w, h, ext);
-    let meta_unk = build_geotiff_metadata(&unknown_area);
+    let meta_unk = build_geotiff_metadata(&unknown_area).unwrap();
     assert_eq!(find_geokey(&meta_unk, 2048), Some((0, 1, 32767)));
     assert!(find_geokey(&meta_unk, 2057).is_none() && find_geokey(&meta_unk, 2058).is_none() && find_geokey(&meta_unk, 3073).is_some());
     let nc_unk = try_write_single_tile_nc(dir.path(), "unknown_ellps", &unknown_area, w, h).unwrap();
@@ -773,9 +773,7 @@ fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
 
     for (name, bad_proj4) in [("bad_rf", "+proj=eqc +a=6371000 +rf=0.5"), ("bad_f", "+proj=eqc +a=6371000 +f=1.5")] {
         let bad_area = custom_area(name, bad_proj4, CrsDescriptor::Proj4 { proj4: bad_proj4.to_string(), epsg: None, is_geographic: false }, w, h, ext);
-        let meta = build_geotiff_metadata(&bad_area);
-        assert_eq!(find_geokey(&meta, 2048), Some((0, 1, 32767)), "{name}");
-        assert!(find_geokey(&meta, 2057).is_none(), "{name}");
+        assert!(matches!(build_geotiff_metadata(&bad_area), Err(ComposatError::Projection(_))), "{name}");
         assert!(matches!(try_write_single_tile_nc(dir.path(), name, &bad_area, w, h), Err(ComposatError::Projection(_))), "{name}");
     }
 
@@ -785,7 +783,7 @@ fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
         ("geos_wgs84", 6_378_137.0, 6_356_752.314_245_179, true),
     ] {
         let area = custom_area(name, "+proj=geos +lon_0=140.7 +h=35786000", CrsDescriptor::Geostationary { lon_0: 140.7, h: 35_786_000.0, a, b, sweep: 'y' }, w, h, ext);
-        let meta = build_geotiff_metadata(&area);
+        let meta = build_geotiff_metadata(&area).unwrap();
         assert_eq!(find_geokey(&meta, 2048), Some((0, 1, if is_wgs84 { 4326 } else { 32767 })), "{name}");
         assert_eq!(find_geokey(&meta, 2057).is_some(), !is_wgs84, "{name}");
         assert_eq!(find_geokey(&meta, 2058).is_some(), !is_wgs84, "{name}");
@@ -796,7 +794,7 @@ fn test_crs_normalization_case_insensitivity_unknown_ellipsoids_and_geokeys() {
         ("geo_4269", "+proj=longlat +datum=NAD83", Some(4269), 4269, false),
     ] {
         let area = custom_area(name, p4, CrsDescriptor::Proj4 { proj4: p4.to_string(), epsg, is_geographic: true }, w, h, [-10.0, -10.0, 10.0, 10.0]);
-        let meta = build_geotiff_metadata(&area);
+        let meta = build_geotiff_metadata(&area).unwrap();
         assert_eq!(find_geokey(&meta, 1024), Some((0, 1, 2)), "{name}");
         assert_eq!(find_geokey(&meta, 2048), Some((0, 1, g2048)), "{name}");
         assert!(find_geokey(&meta, 2049).is_some() && find_geokey(&meta, 3073).is_none(), "{name}");

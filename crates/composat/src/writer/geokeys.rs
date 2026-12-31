@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::error::{ComposatError, Result};
 use crate::geo::{AreaDefinition, CrsDescriptor};
 use crate::writer::crs_params::{
     geostationary_wkt, Ellipsoid, NormalizedProj4, NormalizedProjKind,
@@ -101,7 +102,7 @@ impl GeoKeyBuilder {
 }
 
 /// Build GeoTIFF georeferencing tags for `area` (`RasterPixelIsArea` top-left origin).
-pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
+pub fn build_geotiff_metadata(area: &AreaDefinition) -> Result<GeoTiffMetadata> {
     let extent = area.extent();
     let pixel_scale = [area.pixel_size_x(), area.pixel_size_y(), 0.0];
     let tiepoint = [0.0, 0.0, 0.0, extent[0], extent[3], 0.0];
@@ -135,6 +136,11 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
         }
         CrsDescriptor::Proj4 { proj4, epsg, is_geographic } => {
             let norm = NormalizedProj4::parse(&proj4, is_geographic);
+            if let Some(err) = norm.ellipsoid_error {
+                return Err(ComposatError::Projection(format!(
+                    "invalid ellipsoid parameters in PROJ4 '{proj4}': {err}"
+                )));
+            }
             if is_geographic || matches!(norm.kind, NormalizedProjKind::Geographic) {
                 kb.set_short(KEY_GT_MODEL_TYPE, MODEL_TYPE_GEOGRAPHIC);
                 kb.set_geographic_cs(epsg, norm.ellipsoid);
@@ -160,11 +166,50 @@ pub fn build_geotiff_metadata(area: &AreaDefinition) -> GeoTiffMetadata {
     }
 
     let (geo_key_directory, geo_double_params, geo_ascii_params) = kb.build();
-    GeoTiffMetadata {
+    Ok(GeoTiffMetadata {
         pixel_scale,
         tiepoint,
         geo_key_directory,
         geo_double_params,
         geo_ascii_params,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::geo::{GeosProjection, Projection, SweepAxis};
+
+    struct BadEllipsoidProj;
+
+    impl Projection for BadEllipsoidProj {
+        fn proj4_string(&self) -> String { "+proj=eqc +a=6378137 +rf=0.5".to_string() }
+        fn crs_descriptor(&self) -> CrsDescriptor {
+            CrsDescriptor::Proj4 {
+                proj4: "+proj=eqc +a=6378137 +rf=0.5".to_string(),
+                epsg: None,
+                is_geographic: false,
+            }
+        }
+        fn forward(&self, lon: f64, lat: f64) -> Option<(f64, f64)> { Some((lon, lat)) }
+        fn inverse(&self, x: f64, y: f64) -> Option<(f64, f64)> { Some((x, y)) }
+        fn as_geos(&self) -> Option<&GeosProjection> { None }
+    }
+
+    #[test]
+    fn build_geotiff_metadata_propagates_ellipsoid_error() {
+        let _ = SweepAxis::Y;
+        let area = AreaDefinition::new(
+            "bad",
+            Arc::new(BadEllipsoidProj),
+            4,
+            4,
+            [0.0, 0.0, 4.0, 4.0],
+        )
+        .unwrap();
+        let err = build_geotiff_metadata(&area).unwrap_err();
+        assert!(matches!(err, ComposatError::Projection(_)), "{err:?}");
     }
 }

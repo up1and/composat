@@ -50,6 +50,9 @@ pub(super) fn apply_ratio_sharpen<const N: usize>(
     let min_low = sharpen.min_low_res_refl;
     let min_ratio = sharpen.min_ratio;
     let max_ratio = sharpen.max_ratio;
+    if !min_ratio.is_finite() || !max_ratio.is_finite() || min_ratio > max_ratio {
+        return;
+    }
     for ly in 0..th {
         let row = ly * tw;
         let lo_row = (ly / 2) * lw;

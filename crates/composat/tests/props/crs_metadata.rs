@@ -58,7 +58,7 @@ proptest! {
         };
         let proj = Proj4Projection::from_proj4(&spec).expect("valid proj4 regardless of case");
         let area = AreaDefinition::new("crs_test", Arc::new(proj), 16, 16, extent).unwrap();
-        let meta = build_geotiff_metadata(&area);
+        let meta = build_geotiff_metadata(&area).unwrap();
         prop_assert!(geo_key_u16(&meta.geo_key_directory, 1024).is_some());
 
         let tmp = tempfile::tempdir().unwrap();
@@ -118,14 +118,14 @@ fn invalid_flattening_and_custom_ellipsoid_geokeys() {
     )
     .unwrap();
     let area = AreaDefinition::from_geos_grid("custom_geos", custom_geos, 20, 20, 0).unwrap();
-    let meta = build_geotiff_metadata(&area);
+    let meta = build_geotiff_metadata(&area).unwrap();
     let gt = geo_key_u16(&meta.geo_key_directory, 2048).expect("GeographicTypeGeoKey");
     assert_eq!(gt.2, 32767, "custom ellipsoid must not masquerade as GCS_WGS84");
 
     // Non-WGS84 geographic PROJ4 uses KEY_GEOG_CITATION (2049), not KEY_PCS_CITATION (3073).
     let grs80 = Proj4Projection::from_proj4("+proj=longlat +ellps=GRS80 +no_defs").unwrap();
     let area_g = AreaDefinition::new("grs80", Arc::new(grs80), 8, 8, [0.0, 0.0, 8.0, 8.0]).unwrap();
-    let meta_g = build_geotiff_metadata(&area_g);
+    let meta_g = build_geotiff_metadata(&area_g).unwrap();
     assert!(geo_key_u16(&meta_g.geo_key_directory, 2049).is_some());
     assert!(geo_key_u16(&meta_g.geo_key_directory, 3073).is_none());
 }

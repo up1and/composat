@@ -3,7 +3,10 @@ use super::{has_mod, require_angles, require_band_plane, BandTileMap, CompositeC
 use crate::band::BandKey;
 use crate::error::{ComposatError, Result};
 use crate::geo::TileAngles;
-use crate::modifier::{rayleigh_correct_slice, sunz_correct_slice, sunz_reduce_in_place};
+use crate::modifier::{
+    analytic_rayleigh_optical_depth, rayleigh_correct_slice, sunz_correct_slice,
+    sunz_reduce_in_place, RayleighSource,
+};
 use crate::recipe::{ModifierKind, TrueColorGreenSpec, TrueColorSpec};
 
 #[inline]
@@ -180,6 +183,17 @@ impl<'a> TrueColorEval<'a> {
 
     fn eval_sharpen(&self, scratch: &mut CompositeScratch) -> Result<()> {
         if !self.ctx.enable_sharpen || !self.spec.sharpen.enabled { return Ok(()); }
+        let s = &self.spec.sharpen;
+        if !s.min_ratio.is_finite()
+            || !s.max_ratio.is_finite()
+            || s.min_ratio < 0.0
+            || s.min_ratio > s.max_ratio
+        {
+            return Err(ComposatError::Recipe(format!(
+                "invalid sharpen ratio bounds [{}, {}] (expected finite 0 <= min_ratio <= max_ratio)",
+                s.min_ratio, s.max_ratio
+            )));
+        }
         let (tw, th, n) = (self.ctx.tile_width, self.ctx.tile_height, self.n);
         if tw == 0 || th == 0 || tw * th != n {
             return Err(ComposatError::Resample(format!("RatioSharpenedRGB tile dims {tw}x{th} do not match pixel count {n}")));
@@ -199,11 +213,25 @@ impl<'a> TrueColorEval<'a> {
             GuideChannel::External => {
                 let raw_guide = require_band_plane(self.bands, guide_band, n)?;
                 let any_sunz = any_channel_has_mod(self.spec, ModifierKind::SunzCorrected);
+                let any_ray = any_channel_has_mod(self.spec, ModifierKind::RayleighCorrected);
                 let any_reduce = any_channel_has_mod(self.spec, ModifierKind::SunzReduced);
-                // Apply Rayleigh only when ctx.rayleigh provides a source for guide_band.
-                let guide_ray = if any_channel_has_mod(self.spec, ModifierKind::RayleighCorrected) {
-                    self.ctx.rayleigh.and_then(|set| set.get(guide_band))
-                } else { None };
+                // Fall back to analytic Rayleigh when RGB is Rayleigh-corrected and the external
+                // guide band has no dedicated LUT, preventing ratio bias at high SZA / over ocean.
+                let fallback_ray;
+                let guide_ray: Option<&RayleighSource> = if any_ray {
+                    match self.ctx.rayleigh.and_then(|set| set.get(guide_band)) {
+                        Some(src) => Some(src),
+                        None => {
+                            let wl = self.ctx.guide_wavelength_um.unwrap_or(0.64);
+                            fallback_ray = RayleighSource::Analytic {
+                                optical_depth: analytic_rayleigh_optical_depth(wl),
+                            };
+                            Some(&fallback_ray)
+                        }
+                    }
+                } else {
+                    None
+                };
                 let guide: &[f32] = if any_sunz || guide_ray.is_some() || any_reduce {
                     let ang = self.angles.expect("validated");
                     if any_sunz {
@@ -254,4 +282,106 @@ pub(super) fn eval_true_color_planes(
     ev.eval_band_solar(&spec.blue.band, &spec.blue.modifiers, &scratch.aux_red_sunz[..n], &mut scratch.tmp[..n], &mut scratch.b[..n])?;
     ev.eval_green(scratch)?;
     ev.eval_sharpen(scratch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modifier::{RayleighBandSet, RayleighConfig, SunZenithConfig, SunZenithReducerConfig};
+    use crate::recipe::{SharpenSpec, TrueColorBandSpec};
+    use crate::enhancer::RgbEnhancement;
+
+    fn make_tc_spec(sharpen: SharpenSpec, mods: Vec<ModifierKind>) -> TrueColorSpec {
+        TrueColorSpec {
+            red: TrueColorBandSpec { band: BandKey::new("B03"), modifiers: mods.clone() },
+            green: TrueColorGreenSpec::Single(TrueColorBandSpec { band: BandKey::new("B02"), modifiers: mods.clone() }),
+            blue: TrueColorBandSpec { band: BandKey::new("B01"), modifiers: mods },
+            atmosphere: "us-standard".to_string(),
+            sunz: SunZenithConfig::default(),
+            sunz_reducer: SunZenithReducerConfig::default(),
+            rayleigh: RayleighConfig::default(),
+            sharpen,
+            enhancement: RgbEnhancement::CiraStretch,
+        }
+    }
+
+    #[test]
+    fn sharpen_rejects_reversed_ratio_bounds_without_panic() {
+        let spec = make_tc_spec(
+            SharpenSpec { enabled: true, high_res_band: BandKey::new("B03"), min_ratio: 2.0, max_ratio: 1.0, min_low_res_refl: 1e-3 },
+            vec![],
+        );
+        let plane = vec![10.0f32; 4];
+        let mut bands = BandTileMap::new();
+        for b in ["B01", "B02", "B03"] { bands.insert(BandKey::new(b), &plane); }
+        let ctx = CompositeContext { tile_width: 2, tile_height: 2, enable_sharpen: true, ..Default::default() };
+        let mut scratch = CompositeScratch::new();
+        let err = eval_true_color_planes(&spec, &bands, ctx, 4, &mut scratch).unwrap_err();
+        assert!(err.to_string().contains("sharpen ratio bounds"), "{err}");
+    }
+
+    #[test]
+    fn external_guide_applies_analytic_rayleigh_fallback_when_lut_missing() {
+        let spec = make_tc_spec(
+            SharpenSpec { enabled: true, high_res_band: BandKey::new("B04"), min_ratio: 0.0, max_ratio: 2.0, min_low_res_refl: 1e-3 },
+            vec![ModifierKind::RayleighCorrected],
+        );
+        let mut guide = vec![20.0f32, 30.0, 20.0, 30.0];
+        let flat = vec![20.0f32; 4];
+        let mut bands = BandTileMap::new();
+        for b in ["B01", "B02", "B03"] { bands.insert(BandKey::new(b), &flat); }
+        bands.insert(BandKey::new("B04"), &guide);
+        let mut ray_set = RayleighBandSet::new();
+        for (b, wl) in [("B01", 0.47), ("B02", 0.51), ("B03", 0.64)] {
+            ray_set.insert(BandKey::new(b), RayleighSource::Analytic { optical_depth: analytic_rayleigh_optical_depth(wl) });
+        }
+        let angles = TileAngles {
+            width: 2,
+            height: 2,
+            sun_zenith: vec![30.0; 4],
+            sat_zenith: vec![20.0; 4],
+            relative_azimuth: vec![90.0; 4],
+            latitude: vec![0.0; 4],
+        };
+        let ctx = CompositeContext {
+            tile_width: 2,
+            tile_height: 2,
+            angles: Some(&angles),
+            rayleigh: Some(&ray_set),
+            enable_sharpen: true,
+            guide_wavelength_um: Some(0.47),
+            ..Default::default()
+        };
+        let mut scratch = CompositeScratch::new();
+        eval_true_color_planes(&spec, &bands, ctx, 4, &mut scratch).unwrap();
+        let with_fallback_r0 = scratch.r[0];
+
+        // Compare against providing B04's exact analytic Rayleigh source explicitly.
+        ray_set.insert(BandKey::new("B04"), RayleighSource::Analytic { optical_depth: analytic_rayleigh_optical_depth(0.47) });
+        let ctx_explicit = CompositeContext {
+            tile_width: 2,
+            tile_height: 2,
+            angles: Some(&angles),
+            rayleigh: Some(&ray_set),
+            enable_sharpen: true,
+            guide_wavelength_um: Some(0.47),
+            ..Default::default()
+        };
+        eval_true_color_planes(&spec, &bands, ctx_explicit, 4, &mut scratch).unwrap();
+        assert!((with_fallback_r0 - scratch.r[0]).abs() < 1e-6);
+
+        // Also ensure apply_ratio_sharpen doesn't panic directly on reversed bounds.
+        let mut target = vec![1.0f32; 4];
+        let mut lo = vec![0.0f32; 1];
+        super::super::sharpen::apply_ratio_sharpen(
+            &guide,
+            &mut lo,
+            [&mut target],
+            2,
+            2,
+            &SharpenSpec { enabled: true, high_res_band: BandKey::new("B04"), min_ratio: 2.0, max_ratio: 1.0, min_low_res_refl: 1e-3 },
+        );
+        guide[0] = 20.0;
+        assert_eq!(target[0], 1.0);
+    }
 }

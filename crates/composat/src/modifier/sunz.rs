@@ -31,33 +31,36 @@ pub fn sunz_correct_pixel(refl_pct: f32, sun_zenith_deg: f32, cfg: SunZenithConf
     {
         return f32::NAN;
     }
-    if sun_zenith_deg <= cfg.correction_limit_deg {
+    let out = if sun_zenith_deg <= cfg.correction_limit_deg {
         let cos_s = sun_zenith_deg.max(0.0).to_radians().cos();
-        return if cos_s > 0.0 {
+        if cos_s > 0.0 {
             refl_pct / cos_s
         } else {
             f32::NAN
-        };
-    }
-    let cos_limit = cfg.correction_limit_deg.max(0.0).to_radians().cos();
-    if cos_limit <= 0.0 {
-        return f32::NAN;
-    }
-    match cfg.max_sza_deg {
-        None => refl_pct / cos_limit,
-        Some(max_sza) => {
-            if !max_sza.is_finite() {
-                f32::NAN
-            } else if sun_zenith_deg >= max_sza || max_sza <= cfg.correction_limit_deg {
-                0.0
-            } else {
-                let grad_factor = (sun_zenith_deg - cfg.correction_limit_deg)
-                    / (max_sza - cfg.correction_limit_deg);
-                let factor = (1.0 - (grad_factor + 1.0).log2()).max(0.0);
-                (refl_pct / cos_limit) * factor
+        }
+    } else {
+        let cos_limit = cfg.correction_limit_deg.max(0.0).to_radians().cos();
+        if cos_limit <= 0.0 {
+            f32::NAN
+        } else {
+            match cfg.max_sza_deg {
+                None => refl_pct / cos_limit,
+                Some(max_sza) => {
+                    if !max_sza.is_finite() {
+                        f32::NAN
+                    } else if sun_zenith_deg >= max_sza || max_sza <= cfg.correction_limit_deg {
+                        0.0
+                    } else {
+                        let grad_factor = (sun_zenith_deg - cfg.correction_limit_deg)
+                            / (max_sza - cfg.correction_limit_deg);
+                        let factor = (1.0 - (grad_factor + 1.0).log2()).max(0.0);
+                        (refl_pct / cos_limit) * factor
+                    }
+                }
             }
         }
-    }
+    };
+    if out.is_finite() { out } else { f32::NAN }
 }
 
 /// Vector-friendly slice application of `sunz_correct_pixel`.

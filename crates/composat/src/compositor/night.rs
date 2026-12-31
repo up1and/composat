@@ -11,8 +11,90 @@ macro_rules! ensure_recipe {
     };
 }
 
+const BG_COARSE_STEP: usize = 16;
+
+struct BgLonLatGrid {
+    tw: usize,
+    th: usize,
+    xs: Vec<usize>,
+    ys: Vec<usize>,
+    nodes: Vec<Option<(f64, f64)>>,
+}
+
+impl BgLonLatGrid {
+    fn build(ctx: CompositeContext<'_>) -> Option<Self> {
+        let _bg = ctx.night_background?;
+        let area = ctx.target_area?;
+        let (tw, th) = (ctx.tile_width, ctx.tile_height);
+        if tw < 4 || th < 4 {
+            return None;
+        }
+        let build_axis = |dim: usize| {
+            let mut v = Vec::with_capacity((dim + BG_COARSE_STEP - 1) / BG_COARSE_STEP + 1);
+            let mut p = 0usize;
+            while p < dim - 1 {
+                v.push(p);
+                p += BG_COARSE_STEP;
+            }
+            v.push(dim - 1);
+            v
+        };
+        let xs = build_axis(tw);
+        let ys = build_axis(th);
+        let mut nodes = Vec::with_capacity(xs.len() * ys.len());
+        for &ly in &ys {
+            let py = (ctx.tile_origin.1 + ly) as f64;
+            for &lx in &xs {
+                let px = (ctx.tile_origin.0 + lx) as f64;
+                nodes.push(area.pixel_to_lonlat(px, py).filter(|(lo, la)| lo.is_finite() && la.is_finite()));
+            }
+        }
+        Some(Self { tw, th, xs, ys, nodes })
+    }
+
+    #[inline]
+    fn sample_rgb(&self, ctx: CompositeContext<'_>, idx: usize, fallback: [f32; 3]) -> [f32; 3] {
+        let (Some(bg), Some(area)) = (ctx.night_background, ctx.target_area) else {
+            return fallback;
+        };
+        let (lx, ly) = (idx % self.tw, idx / self.tw);
+        debug_assert!(ly < self.th);
+        let cx = self.xs.partition_point(|&v| v <= lx).saturating_sub(1).min(self.xs.len() - 2);
+        let cy = self.ys.partition_point(|&v| v <= ly).saturating_sub(1).min(self.ys.len() - 2);
+        let nx = self.xs.len();
+        if let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
+            self.nodes[cy * nx + cx],
+            self.nodes[cy * nx + cx + 1],
+            self.nodes[(cy + 1) * nx + cx],
+            self.nodes[(cy + 1) * nx + cx + 1],
+        ) {
+            let lons = [p00.0, p10.0, p01.0, p11.0];
+            let no_wrap = (lons[0] - lons[1]).abs() < 90.0
+                && (lons[0] - lons[2]).abs() < 90.0
+                && (lons[0] - lons[3]).abs() < 90.0
+                && (lons[1] - lons[2]).abs() < 90.0
+                && (lons[1] - lons[3]).abs() < 90.0
+                && (lons[2] - lons[3]).abs() < 90.0;
+            if no_wrap {
+                let ux = (lx - self.xs[cx]) as f64 / (self.xs[cx + 1] - self.xs[cx]) as f64;
+                let uy = (ly - self.ys[cy]) as f64 / (self.ys[cy + 1] - self.ys[cy]) as f64;
+                let (w00, w10, w01, w11) = ((1.0 - ux) * (1.0 - uy), ux * (1.0 - uy), (1.0 - ux) * uy, ux * uy);
+                let lon = w00 * p00.0 + w10 * p10.0 + w01 * p01.0 + w11 * p11.0;
+                let lat = w00 * p00.1 + w10 * p10.1 + w01 * p01.1 + w11 * p11.1;
+                return bg.sample_lonlat(lon, lat);
+            }
+        }
+        let (px, py) = ((ctx.tile_origin.0 + lx) as f64, (ctx.tile_origin.1 + ly) as f64);
+        area.pixel_to_lonlat(px, py)
+            .map_or(fallback, |(lon, lat)| bg.sample_lonlat(lon, lat))
+    }
+}
+
 #[inline]
-fn sample_background_rgb(ctx: CompositeContext<'_>, idx: usize, fallback: [f32; 3]) -> [f32; 3] {
+fn sample_background_rgb(ctx: CompositeContext<'_>, grid: Option<&BgLonLatGrid>, idx: usize, fallback: [f32; 3]) -> [f32; 3] {
+    if let Some(g) = grid {
+        return g.sample_rgb(ctx, idx, fallback);
+    }
     if let (Some(bg), Some(area)) = (ctx.night_background, ctx.target_area) {
         if ctx.tile_width > 0 {
             let (px, py) = ((ctx.tile_origin.0 + idx % ctx.tile_width) as f64, (ctx.tile_origin.1 + idx / ctx.tile_width) as f64);
@@ -30,6 +112,7 @@ fn eval_night_ir_alpha(spec: &NightIrAlphaSpec, bands: &BandTileMap<'_>, ctx: Co
     eval_channel_expr(&spec.green.expr, bands, &mut scratch.night_g[..n])?;
     eval_channel_expr(&spec.blue.expr, bands, &mut scratch.night_b[..n])?;
     eval_channel_expr(&spec.alpha.expr, bands, &mut scratch.night_aux[..n])?;
+    let bg_grid = BgLonLatGrid::build(ctx);
     for i in 0..n {
         let (rv, gv, bv, av) = (
             spec.red.stretch.apply_pixel(scratch.night_r[i]),
@@ -43,7 +126,7 @@ fn eval_night_ir_alpha(spec: &NightIrAlphaSpec, bands: &BandTileMap<'_>, ctx: Co
             scratch.night_b[i] = f32::NAN;
             continue;
         }
-        let (bg, oma) = (sample_background_rgb(ctx, i, spec.background_rgb), 1.0 - av);
+        let (bg, oma) = (sample_background_rgb(ctx, bg_grid.as_ref(), i, spec.background_rgb), 1.0 - av);
         scratch.night_r[i] = rv * av + bg[0] * oma;
         scratch.night_g[i] = gv * av + bg[1] * oma;
         scratch.night_b[i] = bv * av + bg[2] * oma;
@@ -78,6 +161,7 @@ fn eval_geo_color_night(spec: &GeoColorNightSpec, bands: &BandTileMap<'_>, angle
     ensure_recipe!(spec.high_stretch_min.is_finite() && spec.high_stretch_max.is_finite() && high_stretch_span != 0.0 && high_stretch_inv_span.is_finite(), "geo_color_night high_stretch_min/max must be finite and distinct (got {}, {})", spec.high_stretch_min, spec.high_stretch_max);
 
     let (use_low_gamma, use_high_gamma) = ((spec.low_gamma - 1.0).abs() > 1e-6, (spec.high_gamma - 1.0).abs() > 1e-6);
+    let bg_grid = BgLonLatGrid::build(ctx);
     for i in 0..n {
         let (btd, bt_win, lat) = (scratch.night_aux[i], win[i], angles.latitude[i]);
         if !btd.is_finite() || !bt_win.is_finite() || !lat.is_finite() {
@@ -86,7 +170,7 @@ fn eval_geo_color_night(spec: &GeoColorNightSpec, bands: &BandTileMap<'_>, angle
             scratch.night_b[i] = f32::NAN;
             continue;
         }
-        let bg = sample_background_rgb(ctx, i, spec.background_rgb);
+        let bg = sample_background_rgb(ctx, bg_grid.as_ref(), i, spec.background_rgb);
         let mut a_low = if bt_win < spec.low_min_bt_k { 0.0 } else { ((btd - spec.low_range[0]) * low_inv_span).clamp(0.0, 1.0) };
         if use_low_gamma && a_low > 0.0 { a_low = a_low.powf(spec.low_gamma); }
         let om_low = 1.0 - a_low;

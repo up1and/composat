@@ -355,6 +355,7 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
         night_background: Some(&bg),
         nir_wavelength_um: 3.885,
         sun_earth_distance_au: 1.0,
+        guide_wavelength_um: None,
     };
 
     let mut scratch = CompositeScratch::new();
@@ -547,6 +548,7 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
         night_background: None,
         nir_wavelength_um: 3.9,
         sun_earth_distance_au: 1.0,
+        guide_wavelength_um: None,
     };
     let mut scratch = CompositeScratch::new();
     let mut out = [0u8; 4];
@@ -618,13 +620,26 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
 
     // B1: external guide B02 has Rayleigh source -> B02-10=[4,12,4,12], ratios=[0.5,1.5], R/B=[8,24].
     let out_b1 = eval("ext_rayleigh_applied", 0.0, [16.0; 4], [14.0, 22.0, 14.0, 22.0], [20.0; 4]);
-    // B2: external guide B04 lacks Rayleigh source -> succeeds & applies SunZ, R/B=[16,24].
-    let out_b2 = eval("ext_rayleigh_missing", 60.0, [10.0; 4], [10.0; 4], [0.6, 0.9, 0.6, 0.9]);
-    for (out, expected) in [(out_b1, [8.0f32, 24.0, 8.0, 24.0]), (out_b2, [16.0, 24.0, 16.0, 24.0])] {
-        for (px, exp) in expected.into_iter().enumerate() {
-            let q = quantize_unit_to_u8(exp / 100.0);
-            assert_eq!((out[px * 4], out[px * 4 + 2]), (q, q), "px={px}");
-        }
+    for (px, exp) in [8.0f32, 24.0, 8.0, 24.0].into_iter().enumerate() {
+        let q = quantize_unit_to_u8(exp / 100.0);
+        assert_eq!((out_b1[px * 4], out_b1[px * 4 + 2]), (q, q), "px={px}");
+    }
+    // B2: external guide B04 lacks dedicated LUT -> falls back to analytic Rayleigh (0.64 um default)
+    // alongside SunZ correction.
+    let out_b2 = eval("ext_rayleigh_missing", 60.0, [10.0; 4], [10.0; 4], [6.0, 9.0, 6.0, 9.0]);
+    let analytic = RayleighSource::Analytic {
+        optical_depth: composat::modifier::analytic_rayleigh_optical_depth(0.64),
+    };
+    let ray_r = analytic.reflectance_pct(60.0, 0.0, 0.0);
+    let g_lo_hi = [12.0 - ray_r, 18.0 - ray_r];
+    let mean_g = 0.5 * (g_lo_hi[0] + g_lo_hi[1]);
+    let exp_b2 = [
+        20.0 * (g_lo_hi[0] / mean_g).clamp(0.0, 1.5),
+        20.0 * (g_lo_hi[1] / mean_g).clamp(0.0, 1.5),
+    ];
+    for (px, exp) in [exp_b2[0], exp_b2[1], exp_b2[0], exp_b2[1]].into_iter().enumerate() {
+        let q = quantize_unit_to_u8(exp / 100.0);
+        assert_eq!((out_b2[px * 4], out_b2[px * 4 + 2]), (q, q), "b2 px={px}");
     }
 }
 

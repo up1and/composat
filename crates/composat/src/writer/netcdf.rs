@@ -375,10 +375,10 @@ fn build_hdf5_netcdf4(
     let y_coords: Vec<f64> = (0..height).map(|row| area.pixel_to_xy(0.0, row as f64).1).collect();
     let x_coords: Vec<f64> = (0..width).map(|col| area.pixel_to_xy(col as f64, 0.0).0).collect();
 
-    let mut builder = Hdf5Builder::new()
-        .attribute(AttributeBuilder::fixed_string("Conventions", "CF-1.8"))
-        .attribute(AttributeBuilder::fixed_string("creator", "composat"));
+    let mut builder = Hdf5Builder::new();
     for (k, v) in [
+        ("Conventions", Some("CF-1.8")),
+        ("creator", Some("composat")),
         ("platform", metadata.platform.as_deref()),
         ("sensor", metadata.sensor.as_deref()),
         ("observation_time", metadata.observation_time.as_deref()),

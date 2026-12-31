@@ -354,6 +354,12 @@ impl CompositeRecipe {
 
     pub fn sharpen_enabled(&self) -> bool { self.true_color().is_some_and(|s| s.sharpen.enabled) }
 
+    pub(crate) fn sharpen_high_res_band(&self) -> Option<&BandKey> {
+        self.true_color()
+            .filter(|s| s.sharpen.enabled)
+            .map(|s| &s.sharpen.high_res_band)
+    }
+
     /// Resolve the default native output resolution in meters using metadata from `dataset`.
     pub fn default_native_resolution_m_for(&self, dataset: &dyn SatelliteDataset) -> u32 {
         self.native_resolution_m.unwrap_or_else(|| {

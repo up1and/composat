@@ -96,6 +96,16 @@ pub(super) struct RawSharpenSpec {
     pub(super) min_low_res_refl: Option<f32>,
 }
 
+impl RawSharpenSpec {
+    pub(super) fn apply_patch(&mut self, patch: Self) {
+        if patch.enabled.is_some() { self.enabled = patch.enabled; }
+        if patch.high_res_band.is_some() { self.high_res_band = patch.high_res_band; }
+        if patch.max_ratio.is_some() { self.max_ratio = patch.max_ratio; }
+        if patch.min_ratio.is_some() { self.min_ratio = patch.min_ratio; }
+        if patch.min_low_res_refl.is_some() { self.min_low_res_refl = patch.min_low_res_refl; }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum RawNightLayerSpec {
@@ -183,8 +193,22 @@ macro_rules! define_raw_composite_spec {
         #[serde(deny_unknown_fields)]
         pub(super) struct RawCompositeSpec { $( $(#[$meta])* pub(super) $field: Option<$ty>, )* }
         impl RawCompositeSpec {
-            pub(super) fn apply_patch(&mut self, patch: Self) {
+            pub(super) fn apply_patch(&mut self, mut patch: Self) {
+                let patch_has_day = patch.day.is_some();
+                let patch_has_inline = patch.has_inline_tc();
+                if patch_has_day && !patch_has_inline {
+                    self.clear_inline_tc();
+                } else if patch_has_inline && !patch_has_day {
+                    self.day = None;
+                }
+                let patch_sharpen = patch.sharpen.take();
                 $( if patch.$field.is_some() { self.$field = patch.$field; } )*
+                if let Some(ps) = patch_sharpen {
+                    match &mut self.sharpen {
+                        Some(existing) => existing.apply_patch(ps),
+                        None => self.sharpen = Some(ps),
+                    }
+                }
             }
         }
     };
@@ -222,5 +246,97 @@ impl RawCompositeSpec {
             || self.sunz_correction_limit.is_some() || self.sunz_max_sza.is_some()
             || self.sunz_reduce_limit.is_some() || self.sunz_reduce_max_sza.is_some()
             || self.sunz_reduce_strength.is_some()
+    }
+
+    pub(super) fn clear_inline_tc(&mut self) {
+        self.red = None;
+        self.green = None;
+        self.blue = None;
+        self.modifiers = None;
+        self.atmosphere = None;
+        self.sharpen = None;
+        self.enhancement = None;
+        self.sunz_correction_limit = None;
+        self.sunz_max_sza = None;
+        self.sunz_reduce_limit = None;
+        self.sunz_reduce_max_sza = None;
+        self.sunz_reduce_strength = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RecipeRegistry;
+    use crate::band::SensorKind;
+
+    #[test]
+    fn apply_patch_switches_day_night_mode_and_merges_sharpen_fields() {
+        let mut reg = RecipeRegistry::builtin_for(SensorKind::Ahi).unwrap();
+        // Switch day_night from `day = "true_color"` to inline true_color.
+        reg.load_toml_str(
+            r#"
+[composites.true_color_with_night_ir]
+red = { band = "B03", modifiers = ["sunz_corrected"] }
+green = { band = "B02", modifiers = ["sunz_corrected"] }
+blue = { band = "B01", modifiers = ["sunz_corrected"] }
+sharpen = { enabled = true, high_res_band = "B03", max_ratio = 2.0 }
+"#,
+        )
+        .unwrap();
+        // Partial sharpen patch must preserve high_res_band and max_ratio.
+        reg.load_toml_str(
+            r#"
+[composites.true_color_with_night_ir]
+sharpen = { enabled = false }
+"#,
+        )
+        .unwrap();
+        let comp = reg.get("true_color_with_night_ir").unwrap();
+        if let super::super::CompositeKind::DayNight(dn) = &comp.kind {
+            assert!(!dn.day.sharpen.enabled);
+            assert_eq!(dn.day.sharpen.high_res_band.as_str(), "B03");
+            assert_eq!(dn.day.sharpen.max_ratio, 2.0);
+        } else {
+            panic!("expected DayNight composite");
+        }
+
+        // Switch back from inline true_color to `day = "true_color"`.
+        reg.load_toml_str(
+            r#"
+[composites.true_color_with_night_ir]
+day = "true_color"
+"#,
+        )
+        .unwrap();
+        assert!(reg.get("true_color_with_night_ir").is_ok());
+
+        // Reject SyntheticGreen negative/all-zero weights.
+        for bad_weights in ["[-0.1, 0.5, 0.6]", "[0.0, 0.0, 0.0]"] {
+            let err = reg.load_toml_str(&format!(
+                r#"
+[composites.bad_syn]
+type = "true_color"
+red = {{ band = "B03" }}
+green = {{ kind = "synthetic_green", red = "B03", nir = "B04", blue = "B01", weights = {bad_weights} }}
+blue = {{ band = "B01" }}
+"#
+            ));
+            assert!(err.is_err(), "expected error for weights {bad_weights}");
+        }
+
+        // Reject GeoColorNight reversed high_bt_min_limits.
+        let err = reg.load_toml_str(
+            r#"
+[composites.bad_geo_night]
+type = "day_night"
+day = "true_color"
+[composites.bad_geo_night.night]
+kind = "geo_color_night"
+low_btd = "B13 - B07"
+window_band = "B13"
+high_bt_min_limits = [235.0, 210.0]
+"#,
+        );
+        assert!(err.is_err(), "expected error for reversed high_bt_min_limits");
     }
 }

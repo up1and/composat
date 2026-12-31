@@ -127,6 +127,7 @@ struct TileEvalEnv<'a> {
     night_background: Option<&'a NightBackground>,
     nir_wavelength_um: f64,
     sun_earth_distance_au: f64,
+    guide_wavelength_um: Option<f64>,
     format: PixelFormat,
 }
 
@@ -170,6 +171,7 @@ impl TileEvalEnv<'_> {
             night_background: self.night_background,
             nir_wavelength_um: self.nir_wavelength_um,
             sun_earth_distance_au: self.sun_earth_distance_au,
+            guide_wavelength_um: self.guide_wavelength_um,
         };
 
         evaluate_composite_tile_with_context(
@@ -222,6 +224,9 @@ impl TileScheduler {
             .nir_reflectance_band()
             .and_then(|nir| dataset.band_meta(nir).ok().map(|m| m.central_wavelength_um))
             .unwrap_or(3.885);
+        let guide_wavelength_um = recipe
+            .sharpen_high_res_band()
+            .and_then(|b| dataset.band_meta(b).ok().map(|m| m.central_wavelength_um));
 
         // Resolve solar/satellite geometry once if needed by modifiers.
         let obs_mjd = dataset.obs_time_midpoint_mjd();
@@ -268,6 +273,7 @@ impl TileScheduler {
             night_background: options.night_background.as_deref(),
             nir_wavelength_um,
             sun_earth_distance_au,
+            guide_wavelength_um,
             format: options.format,
         };
 
