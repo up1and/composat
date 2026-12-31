@@ -285,6 +285,73 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn tile_coord_map_coarse_matches_exact_within_subpixel_tolerance(
+        sweep_x in any::<bool>(),
+        use_3857 in any::<bool>(),
+        lon_center in 50.0_f64..230.0,
+        lat_center in -75.0_f64..75.0,
+        lon_span in 10.0_f64..70.0,
+        lat_span in 10.0_f64..50.0,
+        w in 17usize..85,
+        h in 17usize..85,
+        use_nearest in any::<bool>(),
+    ) {
+        let sweep = if sweep_x { SweepAxis::X } else { SweepAxis::Y };
+        let src = himawari_geos(2048, 2048, sweep);
+        let crs = if use_3857 { "EPSG:3857" } else { "EPSG:4326" };
+        let max_lat = if use_3857 { 82.0 } else { 88.0 };
+        let lat_min = (lat_center - 0.5 * lat_span).max(-max_lat);
+        let lat_max = (lat_center + 0.5 * lat_span).min(max_lat);
+        prop_assume!(lat_max > lat_min + 2.0);
+        let lon_min = (lon_center - 0.5 * lon_span).max(-180.0);
+        let lon_max = (lon_center + 0.5 * lon_span).min(360.0);
+        prop_assume!(lon_max > lon_min + 2.0 && lon_max - lon_min < 350.0);
+
+        let dst = AreaDefinition::from_lonlat_bbox("dst_prop", crs, [lon_min, lat_min, lon_max, lat_max], w, h).unwrap();
+        let method = if use_nearest { ResampleMethod::Nearest } else { ResampleMethod::Bilinear };
+        let tile = TileRect::new(0, 0, w, h);
+        let map = TileCoordMap::compute(&src, &dst, tile, method).unwrap();
+
+        let (src_w, src_h) = (src.width(), src.height());
+        let (max_c, max_l) = ((src_w - 1) as f64, (src_h - 1) as f64);
+        let (edge_max_c, edge_max_l) = (src_w as f64 - 0.5, src_h as f64 - 0.5);
+        for ly in 0..h {
+            let py = ly as f64;
+            for lx in 0..w {
+                let exact = dst
+                    .pixel_to_lonlat(lx as f64, py)
+                    .and_then(|(lon, lat)| src.lonlat_to_pixel(lon, lat))
+                    .filter(|&(sc, sl)| {
+                        sc.is_finite()
+                            && sl.is_finite()
+                            && sc >= -0.5
+                            && sc <= edge_max_c
+                            && sl >= -0.5
+                            && sl <= edge_max_l
+                    })
+                    .map(|(sc, sl)| (sc.clamp(0.0, max_c), sl.clamp(0.0, max_l)));
+                let got = map.src_pixel_at(lx, ly);
+                match (got, exact) {
+                    (Some((gc, gl)), Some((ec, el))) => {
+                        let err = (gc - ec).abs().max((gl - el).abs());
+                        prop_assert!(
+                            err < 0.01,
+                            "crs={crs} sweep={sweep:?} method={method:?} bbox=[{lon_min},{lat_min},{lon_max},{lat_max}] ({lx},{ly}): got=({gc},{gl}) exact=({ec},{el}) err={err}"
+                        );
+                    }
+                    (None, None) => {}
+                    (g, e) => {
+                        prop_assert!(
+                            false,
+                            "crs={crs} sweep={sweep:?} method={method:?} bbox=[{lon_min},{lat_min},{lon_max},{lat_max}] ({lx},{ly}) validity mismatch: got={g:?} exact={e:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

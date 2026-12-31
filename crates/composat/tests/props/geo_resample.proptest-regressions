@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 717e261c878e6a9f950c04e787ecfdd8848abf64481344d7dc9cf1d66391a98f # shrinks to sweep_x = false, use_3857 = false, lon_center = 204.31855641962713, lat_center = 0.0, lon_span = 30.938968013454424, lat_span = 10.0, w = 73, h = 50, use_nearest = false
+cc faa2aceb7a75be79ccca817c7683853179ce4683378431eb7e751fc206a7b818 # shrinks to sweep_x = false, use_3857 = false, lon_center = 122.24445988350266, lat_center = 7.994024935766444, lon_span = 43.22202642801494, lat_span = 10.0, w = 58, h = 38, use_nearest = false
+cc 4f543aa79345a2a11663a9a25de10c51934200f96338302f5a99ce757b83e837 # shrinks to sweep_x = false, use_3857 = false, lon_center = 125.68323723596701, lat_center = 0.0, lon_span = 61.729209682562825, lat_span = 10.0, w = 45, h = 27, use_nearest = false

@@ -101,6 +101,341 @@ fn coord_footprint(c: f64, l: f64, w: usize, h: usize, method: ResampleMethod) -
     }
 }
 
+/// Coarse-grid stride (pixels) used for the initial inverse-projection lattice.
+const COARSE_STEP_LARGE: usize = 16;
+/// Cell span threshold (pixels) at or below which `refine_cell` falls back to exact projection.
+const MIN_SUBDIV_SPAN: usize = 2;
+/// Maximum allowed approximation error in source pixels (tighter than `< 0.01 px`).
+const COARSE_ERR_TOL: f64 = 0.004;
+
+#[derive(Copy, Clone, Debug)]
+enum CoarseNode {
+    /// `dst_area.pixel_to_lonlat` returned `None`.
+    DstNone,
+    /// `dst_area` produced `(lon, lat)`, but `src_area.lonlat_to_pixel` returned `None` or non-finite.
+    SrcNone,
+    /// Both projections returned finite source coordinates (may lie outside `src_area`).
+    Projected { col: f64, line: f64 },
+}
+
+impl CoarseNode {
+    #[inline]
+    fn interior(self, max_c: f64, max_l: f64) -> Option<(f64, f64)> {
+        match self {
+            Self::Projected { col, line }
+                if col >= 0.0 && col <= max_c && line >= 0.0 && line <= max_l =>
+            {
+                Some((col, line))
+            }
+            _ => None,
+        }
+    }
+}
+
+struct GridCtx<'a> {
+    src_area: &'a AreaDefinition,
+    dst_area: &'a AreaDefinition,
+    tile: TileRect,
+    src_w: usize,
+    src_h: usize,
+    max_c: f64,
+    max_l: f64,
+    edge_max_c: f64,
+    edge_max_l: f64,
+}
+
+impl<'a> GridCtx<'a> {
+    #[inline]
+    fn new(src_area: &'a AreaDefinition, dst_area: &'a AreaDefinition, tile: TileRect) -> Self {
+        let (src_w, src_h) = (src_area.width(), src_area.height());
+        Self {
+            src_area,
+            dst_area,
+            tile,
+            src_w,
+            src_h,
+            max_c: (src_w - 1) as f64,
+            max_l: (src_h - 1) as f64,
+            edge_max_c: (src_w as f64) - 0.5,
+            edge_max_l: (src_h as f64) - 0.5,
+        }
+    }
+
+    #[inline]
+    fn sample(&self, lx: usize, ly: usize) -> CoarseNode {
+        let Some((lon, lat)) =
+            self.dst_area.pixel_to_lonlat((self.tile.x + lx) as f64, (self.tile.y + ly) as f64)
+        else {
+            return CoarseNode::DstNone;
+        };
+        let Some((sc, sl)) = self.src_area.lonlat_to_pixel(lon, lat) else {
+            return CoarseNode::SrcNone;
+        };
+        if !sc.is_finite() || !sl.is_finite() {
+            return CoarseNode::SrcNone;
+        }
+        CoarseNode::Projected { col: sc, line: sl }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BilinearCell {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    x_end: usize,
+    y_end: usize,
+    c00: f64,
+    c10: f64,
+    c01: f64,
+    c11: f64,
+    l00: f64,
+    l10: f64,
+    l01: f64,
+    l11: f64,
+}
+
+#[inline]
+fn fill_coarse_axis(dim: usize, step: usize, out: &mut Vec<usize>) {
+    out.clear();
+    let step = step.max(1);
+    let mut pos = 0usize;
+    while pos < dim - 1 {
+        out.push(pos);
+        pos += step;
+    }
+    out.push(dim - 1);
+}
+
+/// Exact fast-skip when all 4 corners lie off the Earth disk in the same GEOS quadrant.
+#[inline]
+fn all_corners_off_geos_disk(
+    ctx: &GridCtx<'_>,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    corners: [CoarseNode; 4],
+) -> bool {
+    if !corners.iter().all(|n| matches!(n, CoarseNode::DstNone)) {
+        return false;
+    }
+    let Some(dg) = ctx.dst_area.projection().as_geos() else {
+        return false;
+    };
+    let (xa, ya) = dg.pixel_to_scan_rad((ctx.tile.x + x0) as f64, (ctx.tile.y + y0) as f64);
+    let (xb, yb) = dg.pixel_to_scan_rad((ctx.tile.x + x1) as f64, (ctx.tile.y + y1) as f64);
+    xa * xb > 0.0 && ya * yb > 0.0
+}
+
+struct MapAccum {
+    min_sx: usize,
+    min_sy: usize,
+    max_sx: usize,
+    max_sy: usize,
+    valid_count: usize,
+}
+
+impl MapAccum {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            min_sx: usize::MAX,
+            min_sy: usize::MAX,
+            max_sx: 0,
+            max_sy: 0,
+            valid_count: 0,
+        }
+    }
+
+    #[inline]
+    fn update_bounds(
+        &mut self,
+        c_min: f64,
+        l_min: f64,
+        c_max: f64,
+        l_max: f64,
+        src_w: usize,
+        src_h: usize,
+    ) {
+        let (ix0, iy0, _, _) =
+            coord_footprint(c_min, l_min, src_w, src_h, ResampleMethod::Bilinear);
+        let (_, _, ix1, iy1) =
+            coord_footprint(c_max, l_max, src_w, src_h, ResampleMethod::Bilinear);
+        self.min_sx = self.min_sx.min(ix0);
+        self.min_sy = self.min_sy.min(iy0);
+        self.max_sx = self.max_sx.max(ix1);
+        self.max_sy = self.max_sy.max(iy1);
+    }
+
+    #[inline]
+    fn add_bilinear_cell(
+        &mut self,
+        cell: BilinearCell,
+        src_w: usize,
+        src_h: usize,
+        cells: &mut Vec<BilinearCell>,
+    ) {
+        let c_min = cell.c00.min(cell.c10).min(cell.c01).min(cell.c11);
+        let c_max = cell.c00.max(cell.c10).max(cell.c01).max(cell.c11);
+        let l_min = cell.l00.min(cell.l10).min(cell.l01).min(cell.l11);
+        let l_max = cell.l00.max(cell.l10).max(cell.l01).max(cell.l11);
+        self.update_bounds(c_min, l_min, c_max, l_max, src_w, src_h);
+        self.valid_count += (cell.x_end - cell.x0) * (cell.y_end - cell.y0);
+        cells.push(cell);
+    }
+
+    fn eval_exact_rect(
+        &mut self,
+        ctx: &GridCtx<'_>,
+        x0: usize,
+        y0: usize,
+        x_end: usize,
+        y_end: usize,
+        exact_pixels: &mut Vec<(usize, f64, f64)>,
+    ) {
+        for ly in y0..y_end {
+            let py = (ctx.tile.y + ly) as f64;
+            let row_off = ly * ctx.tile.width;
+            for lx in x0..x_end {
+                let Some((lon, lat)) = ctx.dst_area.pixel_to_lonlat((ctx.tile.x + lx) as f64, py) else {
+                    continue;
+                };
+                let Some((sc, sl)) = ctx.src_area.lonlat_to_pixel(lon, lat) else {
+                    continue;
+                };
+                if !sc.is_finite()
+                    || !sl.is_finite()
+                    || sc < -0.5
+                    || sc > ctx.edge_max_c
+                    || sl < -0.5
+                    || sl > ctx.edge_max_l
+                {
+                    continue;
+                }
+                let (cc, cl) = (sc.clamp(0.0, ctx.max_c), sl.clamp(0.0, ctx.max_l));
+                exact_pixels.push((row_off + lx, cc, cl));
+                let (ix0, iy0, ix1, iy1) =
+                    coord_footprint(cc, cl, ctx.src_w, ctx.src_h, ResampleMethod::Bilinear);
+                self.min_sx = self.min_sx.min(ix0);
+                self.min_sy = self.min_sy.min(iy0);
+                self.max_sx = self.max_sx.max(ix1);
+                self.max_sy = self.max_sy.max(iy1);
+                self.valid_count += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_cell(
+    ctx: &GridCtx<'_>,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    x_end: usize,
+    y_end: usize,
+    corners: [CoarseNode; 4],
+    accum: &mut MapAccum,
+    cells: &mut Vec<BilinearCell>,
+    exact_pixels: &mut Vec<(usize, f64, f64)>,
+) {
+    let [n00, n10, n01, n11] = corners;
+    if all_corners_off_geos_disk(ctx, x0, y0, x1, y1, corners) {
+        return;
+    }
+    if x1 - x0 <= MIN_SUBDIV_SPAN || y1 - y0 <= MIN_SUBDIV_SPAN {
+        accum.eval_exact_rect(ctx, x0, y0, x_end, y_end, exact_pixels);
+        return;
+    }
+
+    let xm = x0 + (x1 - x0) / 2;
+    let ym = y0 + (y1 - y0) / 2;
+    let m_top = ctx.sample(xm, y0);
+    let m_bot = ctx.sample(xm, y1);
+    let m_left = ctx.sample(x0, ym);
+    let m_right = ctx.sample(x1, ym);
+    let m_center = ctx.sample(xm, ym);
+
+    if let (
+        Some(p00), Some(p10), Some(p01), Some(p11),
+        Some(pt), Some(pb), Some(pl), Some(pr), Some(pc),
+    ) = (
+        n00.interior(ctx.max_c, ctx.max_l),
+        n10.interior(ctx.max_c, ctx.max_l),
+        n01.interior(ctx.max_c, ctx.max_l),
+        n11.interior(ctx.max_c, ctx.max_l),
+        m_top.interior(ctx.max_c, ctx.max_l),
+        m_bot.interior(ctx.max_c, ctx.max_l),
+        m_left.interior(ctx.max_c, ctx.max_l),
+        m_right.interior(ctx.max_c, ctx.max_l),
+        m_center.interior(ctx.max_c, ctx.max_l),
+    ) {
+        let ux = (xm - x0) as f64 / (x1 - x0) as f64;
+        let uy = (ym - y0) as f64 / (y1 - y0) as f64;
+        let err_lerp = |m: (f64, f64), a: (f64, f64), b: (f64, f64), t: f64| -> (f64, f64) {
+            ((m.0 - (a.0 + t * (b.0 - a.0))).abs(), (m.1 - (a.1 + t * (b.1 - a.1))).abs())
+        };
+        let e_top = err_lerp(pt, p00, p10, ux);
+        let e_bot = err_lerp(pb, p01, p11, ux);
+        let e_left = err_lerp(pl, p00, p01, uy);
+        let e_right = err_lerp(pr, p10, p11, uy);
+        let e_mid_h = err_lerp(pc, pl, pr, ux);
+        let e_mid_v = err_lerp(pc, pt, pb, uy);
+        let bilerp_c = (1.0 - ux) * (1.0 - uy) * p00.0 + ux * (1.0 - uy) * p10.0
+            + (1.0 - ux) * uy * p01.0 + ux * uy * p11.0;
+        let bilerp_l = (1.0 - ux) * (1.0 - uy) * p00.1 + ux * (1.0 - uy) * p10.1
+            + (1.0 - ux) * uy * p01.1 + ux * uy * p11.1;
+        let e_center = ((pc.0 - bilerp_c).abs(), (pc.1 - bilerp_l).abs());
+
+        let ex_c = e_top.0.max(e_bot.0).max(e_mid_h.0);
+        let ey_c = e_left.0.max(e_right.0).max(e_mid_v.0);
+        let ex_l = e_top.1.max(e_bot.1).max(e_mid_h.1);
+        let ey_l = e_left.1.max(e_right.1).max(e_mid_v.1);
+
+        let max_src_span = (p10.0 - p00.0)
+            .abs()
+            .max((p11.0 - p01.0).abs())
+            .max((p01.0 - p00.0).abs())
+            .max((p11.0 - p10.0).abs())
+            .max((p10.1 - p00.1).abs())
+            .max((p11.1 - p01.1).abs())
+            .max((p01.1 - p00.1).abs())
+            .max((p11.1 - p10.1).abs());
+        let min_src_dim = ctx.src_w.min(ctx.src_h) as f64;
+        let cubic_safe = 0.02 * max_src_span * max_src_span * max_src_span
+            <= COARSE_ERR_TOL * min_src_dim * min_src_dim;
+        let child_tol = 2.0 * COARSE_ERR_TOL;
+        if cubic_safe
+            && ex_c + ey_c <= child_tol
+            && ex_l + ey_l <= child_tol
+            && e_center.0 <= child_tol
+            && e_center.1 <= child_tol
+        {
+            for cell in [
+                BilinearCell { x0, y0, x1: xm, y1: ym, x_end: xm, y_end: ym, c00: p00.0, c10: pt.0, c01: pl.0, c11: pc.0, l00: p00.1, l10: pt.1, l01: pl.1, l11: pc.1 },
+                BilinearCell { x0: xm, y0, x1, y1: ym, x_end, y_end: ym, c00: pt.0, c10: p10.0, c01: pc.0, c11: pr.0, l00: pt.1, l10: p10.1, l01: pc.1, l11: pr.1 },
+                BilinearCell { x0, y0: ym, x1: xm, y1, x_end: xm, y_end, c00: pl.0, c10: pc.0, c01: p01.0, c11: pb.0, l00: pl.1, l10: pc.1, l01: p01.1, l11: pb.1 },
+                BilinearCell { x0: xm, y0: ym, x1, y1, x_end, y_end, c00: pc.0, c10: pr.0, c01: pb.0, c11: p11.0, l00: pc.1, l10: pr.1, l01: pb.1, l11: p11.1 },
+            ] {
+                accum.add_bilinear_cell(cell, ctx.src_w, ctx.src_h, cells);
+            }
+            return;
+        }
+    }
+
+    for (qx0, qy0, qx1, qy1, qxe, qye, q_corners) in [
+        (x0, y0, xm, ym, xm, ym, [n00, m_top, m_left, m_center]),
+        (xm, y0, x1, ym, x_end, ym, [m_top, n10, m_center, m_right]),
+        (x0, ym, xm, y1, xm, y_end, [m_left, m_center, n01, m_bot]),
+        (xm, ym, x1, y1, x_end, y_end, [m_center, m_right, m_bot, n11]),
+    ] {
+        refine_cell(ctx, qx0, qy0, qx1, qy1, qxe, qye, q_corners, accum, cells, exact_pixels);
+    }
+}
+
 /// Reusable inverse-projection coordinate lookup table for a destination tile.
 #[derive(Clone, Debug)]
 pub struct TileCoordMap {
@@ -150,56 +485,130 @@ impl TileCoordMap {
             self.local_lines.clear();
             return Ok(());
         }
-        let (src_w, src_h) = (src_area.width(), src_area.height());
-        let (max_c, max_l) = ((src_w - 1) as f64, (src_h - 1) as f64);
-        let (edge_max_c, edge_max_l) = ((src_w as f64) - 0.5, (src_h as f64) - 0.5);
+        let _ = method;
+        if src_area.width() == 0 || src_area.height() == 0 {
+            self.local_cols.clear();
+            self.local_cols.resize(n, f32::NAN);
+            self.local_lines.clear();
+            self.local_lines.resize(n, f32::NAN);
+            return Ok(());
+        }
+        let ctx = GridCtx::new(src_area, dst_area, tile);
 
-        scratch.coord_abs_cols.clear();
-        scratch.coord_abs_cols.resize(n, f64::NAN);
-        scratch.coord_abs_lines.clear();
-        scratch.coord_abs_lines.resize(n, f64::NAN);
+        scratch.bilinear_cells.clear();
+        scratch.exact_pixels.clear();
+        let mut accum = MapAccum::new();
 
-        let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (usize::MAX, usize::MAX, 0usize, 0usize);
-        let mut valid_count = 0usize;
-        for ly in 0..tile.height {
-            let py = (tile.y + ly) as f64;
-            let row_off = ly * tile.width;
-            for lx in 0..tile.width {
-                let Some((lon, lat)) = dst_area.pixel_to_lonlat((tile.x + lx) as f64, py) else { continue; };
-                let Some((sc, sl)) = src_area.lonlat_to_pixel(lon, lat) else { continue; };
-                if !sc.is_finite() || !sl.is_finite() || sc < -0.5 || sc > edge_max_c || sl < -0.5 || sl > edge_max_l {
-                    continue;
+        if tile.width <= MIN_SUBDIV_SPAN || tile.height <= MIN_SUBDIV_SPAN {
+            accum.eval_exact_rect(&ctx, 0, 0, tile.width, tile.height, &mut scratch.exact_pixels);
+        } else {
+            fill_coarse_axis(tile.width, COARSE_STEP_LARGE, &mut scratch.coarse_xs);
+            fill_coarse_axis(tile.height, COARSE_STEP_LARGE, &mut scratch.coarse_ys);
+            let nx = scratch.coarse_xs.len();
+            let ny = scratch.coarse_ys.len();
+            scratch.coarse_nodes.clear();
+            scratch.coarse_nodes.reserve(nx * ny);
+            for &ly in &scratch.coarse_ys {
+                for &lx in &scratch.coarse_xs {
+                    scratch.coarse_nodes.push(ctx.sample(lx, ly));
                 }
-                let (cc, cl) = (sc.clamp(0.0, max_c), sl.clamp(0.0, max_l));
-                let idx = row_off + lx;
-                scratch.coord_abs_cols[idx] = cc;
-                scratch.coord_abs_lines[idx] = cl;
-                let (ix0, iy0, ix1, iy1) = coord_footprint(cc, cl, src_w, src_h, method);
-                min_sx = min_sx.min(ix0);
-                min_sy = min_sy.min(iy0);
-                max_sx = max_sx.max(ix1);
-                max_sy = max_sy.max(iy1);
-                valid_count += 1;
+            }
+
+            let xs = &scratch.coarse_xs;
+            let ys = &scratch.coarse_ys;
+            let nodes = &scratch.coarse_nodes;
+            for cy in 0..(ny - 1) {
+                let y0 = ys[cy];
+                let y1 = ys[cy + 1];
+                let y_end = if cy + 1 == ny - 1 { y1 + 1 } else { y1 };
+                for cx in 0..(nx - 1) {
+                    let x0 = xs[cx];
+                    let x1 = xs[cx + 1];
+                    let x_end = if cx + 1 == nx - 1 { x1 + 1 } else { x1 };
+                    let corners = [
+                        nodes[cy * nx + cx],
+                        nodes[cy * nx + (cx + 1)],
+                        nodes[(cy + 1) * nx + cx],
+                        nodes[(cy + 1) * nx + (cx + 1)],
+                    ];
+                    refine_cell(
+                        &ctx,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        x_end,
+                        y_end,
+                        corners,
+                        &mut accum,
+                        &mut scratch.bilinear_cells,
+                        &mut scratch.exact_pixels,
+                    );
+                }
             }
         }
 
-        self.local_cols.clear();
-        self.local_cols.resize(n, f32::NAN);
-        self.local_lines.clear();
-        self.local_lines.resize(n, f32::NAN);
-        if valid_count == 0 { return Ok(()); }
+        if accum.valid_count == 0 {
+            self.local_cols.clear();
+            self.local_cols.resize(n, f32::NAN);
+            self.local_lines.clear();
+            self.local_lines.resize(n, f32::NAN);
+            return Ok(());
+        }
 
-        let bounds = TileRect::new(min_sx, min_sy, max_sx - min_sx + 1, max_sy - min_sy + 1);
+        let bounds = TileRect::new(
+            accum.min_sx,
+            accum.min_sy,
+            accum.max_sx - accum.min_sx + 1,
+            accum.max_sy - accum.min_sy + 1,
+        );
         let (ox, oy) = (bounds.x as f64, bounds.y as f64);
-        for i in 0..n {
-            let c = scratch.coord_abs_cols[i];
-            if !c.is_nan() {
-                self.local_cols[i] = (c - ox) as f32;
-                self.local_lines[i] = (scratch.coord_abs_lines[i] - oy) as f32;
+        let (max_lx, max_ly) = ((bounds.width - 1) as f32, (bounds.height - 1) as f32);
+        let w = tile.width;
+
+        if accum.valid_count == n {
+            self.local_cols.resize(n, f32::NAN);
+            self.local_lines.resize(n, f32::NAN);
+        } else {
+            self.local_cols.clear();
+            self.local_cols.resize(n, f32::NAN);
+            self.local_lines.clear();
+            self.local_lines.resize(n, f32::NAN);
+        }
+
+        for cell in &scratch.bilinear_cells {
+            let (c00, c10, c01, c11) = (cell.c00 - ox, cell.c10 - ox, cell.c01 - ox, cell.c11 - ox);
+            let (l00, l10, l01, l11) = (cell.l00 - oy, cell.l10 - oy, cell.l01 - oy, cell.l11 - oy);
+            let dx_inv = 1.0 / (cell.x1 - cell.x0) as f64;
+            let dy_inv = 1.0 / (cell.y1 - cell.y0) as f64;
+            let span_x = cell.x_end - cell.x0;
+            for ly in cell.y0..cell.y_end {
+                let wy = (ly - cell.y0) as f64 * dy_inv;
+                let c_left = c00 + wy * (c01 - c00);
+                let c_right = c10 + wy * (c11 - c10);
+                let dc = (c_right - c_left) * dx_inv;
+                let l_left = l00 + wy * (l01 - l00);
+                let l_right = l10 + wy * (l11 - l10);
+                let dl = (l_right - l_left) * dx_inv;
+                let row_start = ly * w + cell.x0;
+                let row_end = ly * w + cell.x_end;
+                let row_c = &mut self.local_cols[row_start..row_end];
+                let row_l = &mut self.local_lines[row_start..row_end];
+                for k in 0..span_x {
+                    let kf = k as f64;
+                    row_c[k] = ((c_left + kf * dc) as f32).clamp(0.0, max_lx);
+                    row_l[k] = ((l_left + kf * dl) as f32).clamp(0.0, max_ly);
+                }
             }
         }
+
+        for &(idx, cc, cl) in &scratch.exact_pixels {
+            self.local_cols[idx] = ((cc - ox) as f32).clamp(0.0, max_lx);
+            self.local_lines[idx] = ((cl - oy) as f32).clamp(0.0, max_ly);
+        }
+
         self.src_bounds = Some(bounds);
-        self.valid_count = valid_count;
+        self.valid_count = accum.valid_count;
         Ok(())
     }
 
@@ -208,6 +617,21 @@ impl TileCoordMap {
 
     #[inline]
     pub fn src_bounds(&self) -> Option<TileRect> { self.src_bounds }
+
+    /// Return the mapped source `(col, line)` for destination tile pixel `(lx, ly)`, or `None` if outside coverage.
+    #[inline]
+    pub fn src_pixel_at(&self, lx: usize, ly: usize) -> Option<(f64, f64)> {
+        let bounds = self.src_bounds?;
+        if lx >= self.tile.width || ly >= self.tile.height {
+            return None;
+        }
+        let idx = ly * self.tile.width + lx;
+        let lc = self.local_cols[idx];
+        if lc.is_nan() {
+            return None;
+        }
+        Some((bounds.x as f64 + lc as f64, bounds.y as f64 + self.local_lines[idx] as f64))
+    }
 }
 
 /// Reusable worker scratch buffer to eliminate per-tile heap allocations.
@@ -216,8 +640,11 @@ pub struct ResampleScratch {
     raw_u16: Vec<u16>,
     cal_f32: Vec<f32>,
     blocked_coords: Vec<(usize, usize)>,
-    coord_abs_cols: Vec<f64>,
-    coord_abs_lines: Vec<f64>,
+    coarse_xs: Vec<usize>,
+    coarse_ys: Vec<usize>,
+    coarse_nodes: Vec<CoarseNode>,
+    bilinear_cells: Vec<BilinearCell>,
+    exact_pixels: Vec<(usize, f64, f64)>,
 }
 
 impl ResampleScratch {
@@ -573,13 +1000,13 @@ fn validate_tile_in_area(tile: TileRect, area: &AreaDefinition) -> Result<()> {
     Ok(())
 }
 
-/// NaN-safe bilinear interpolation from four pre-calibrated corner samples (exact in `f64`).
+/// NaN-safe bilinear interpolation from four pre-calibrated corner samples in `f32`.
 #[inline]
 fn interpolate_bilinear_f32(v00: f32, v10: f32, v01: f32, v11: f32, wx: f64, wy: f64) -> f32 {
-    let (v00, v10, v01, v11) = (v00 as f64, v10 as f64, v01 as f64, v11 as f64);
+    let (wx, wy) = (wx as f32, wy as f32);
     let (w00, w10, w01, w11) = ((1.0 - wx) * (1.0 - wy), wx * (1.0 - wy), (1.0 - wx) * wy, wx * wy);
     if !v00.is_nan() && !v10.is_nan() && !v01.is_nan() && !v11.is_nan() {
-        return (w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11) as f32;
+        return w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
     }
     let nearest = match (wx >= 0.5, wy >= 0.5) {
         (false, false) => v00,
@@ -588,11 +1015,11 @@ fn interpolate_bilinear_f32(v00: f32, v10: f32, v01: f32, v11: f32, wx: f64, wy:
         (true, true) => v11,
     };
     if nearest.is_nan() { return f32::NAN; }
-    let (mut w_sum, mut v_sum) = (0.0, 0.0);
+    let (mut w_sum, mut v_sum) = (0.0f32, 0.0f32);
     for (w, v) in [(w00, v00), (w10, v10), (w01, v01), (w11, v11)] {
         if !v.is_nan() && w > 0.0 { w_sum += w; v_sum += w * v; }
     }
-    if w_sum > 0.0 { (v_sum / w_sum) as f32 } else { f32::NAN }
+    if w_sum > 0.0 { v_sum / w_sum } else { f32::NAN }
 }
 
 /// NaN-safe bilinear sample over a local `(bw x bh)` window fetched through `fetch(idx)`.
@@ -781,12 +1208,21 @@ mod tests {
     #[test]
     fn tile_coord_map_compute_into_matches_compute_and_reuses_buffers() {
         let src_area = AreaDefinition::from_lonlat_bbox("src", "EPSG:4326", [100.0, 0.0, 120.0, 20.0], 64, 64).unwrap();
-        let dst_valid = AreaDefinition::from_lonlat_bbox("dst_in", "EPSG:4326", [102.0, 2.0, 118.0, 18.0], 16, 12).unwrap();
-        let dst_off = AreaDefinition::from_lonlat_bbox("dst_off", "EPSG:4326", [-50.0, -40.0, -30.0, -20.0], 16, 12).unwrap();
-        let tile = TileRect::new(0, 0, 16, 12);
+        let dst_valid = AreaDefinition::from_lonlat_bbox("dst_in", "EPSG:4326", [102.0, 2.0, 118.0, 18.0], 48, 36).unwrap();
+        let dst_off = AreaDefinition::from_lonlat_bbox("dst_off", "EPSG:4326", [-50.0, -40.0, -30.0, -20.0], 48, 36).unwrap();
+        let tile = TileRect::new(0, 0, 48, 36);
         let (mut map, mut scratch) = (TileCoordMap::empty(), ResampleScratch::new());
         map.compute_into_with_scratch(&src_area, &dst_valid, tile, ResampleMethod::Bilinear, &mut scratch).unwrap();
-        let saved = (map.local_cols.as_ptr(), map.local_lines.as_ptr(), scratch.coord_abs_cols.as_ptr(), scratch.coord_abs_lines.as_ptr(), map.local_cols.capacity(), map.local_lines.capacity(), scratch.coord_abs_cols.capacity(), scratch.coord_abs_lines.capacity());
+        let saved = (
+            map.local_cols.as_ptr(),
+            map.local_lines.as_ptr(),
+            scratch.coarse_nodes.as_ptr(),
+            scratch.bilinear_cells.as_ptr(),
+            map.local_cols.capacity(),
+            map.local_lines.capacity(),
+            scratch.coarse_nodes.capacity(),
+            scratch.bilinear_cells.capacity(),
+        );
         let ref_valid = TileCoordMap::compute(&src_area, &dst_valid, tile, ResampleMethod::Bilinear).unwrap();
         assert_eq!((map.src_bounds, map.valid_count), (ref_valid.src_bounds, ref_valid.valid_count));
         assert_f32_bit_exact(&map.local_cols, &ref_valid.local_cols, "cols");
@@ -794,6 +1230,162 @@ mod tests {
         map.compute_into_with_scratch(&src_area, &dst_off, tile, ResampleMethod::Bilinear, &mut scratch).unwrap();
         assert_eq!((map.src_bounds, map.valid_count), (None, 0));
         assert!(map.local_cols.iter().all(|v| v.is_nan()) && map.local_lines.iter().all(|v| v.is_nan()));
-        assert_eq!((map.local_cols.as_ptr(), map.local_lines.as_ptr(), scratch.coord_abs_cols.as_ptr(), scratch.coord_abs_lines.as_ptr(), map.local_cols.capacity(), map.local_lines.capacity(), scratch.coord_abs_cols.capacity(), scratch.coord_abs_lines.capacity()), saved);
+        assert_eq!(
+            (
+                map.local_cols.as_ptr(),
+                map.local_lines.as_ptr(),
+                scratch.coarse_nodes.as_ptr(),
+                scratch.bilinear_cells.as_ptr(),
+                map.local_cols.capacity(),
+                map.local_lines.capacity(),
+                scratch.coarse_nodes.capacity(),
+                scratch.bilinear_cells.capacity(),
+            ),
+            saved
+        );
+    }
+
+    #[test]
+    fn tile_coord_map_coarse_matches_exact_across_projections_and_limb() {
+        use crate::geo::{GeosProjection, SweepAxis};
+
+        let dim = 5500usize;
+        let step = 0.307_428_08 / (dim as f64);
+        let half = 0.5 * 0.307_428_08;
+        let geos = GeosProjection::from_fixed_grid(
+            140.7,
+            42_164.0,
+            6_378.137,
+            6_356.7523,
+            -half + 0.5 * step,
+            half - 0.5 * step,
+            step,
+            step,
+            SweepAxis::Y,
+        )
+        .unwrap();
+        let src_area = AreaDefinition::from_geos_grid("himawari_2km", geos, dim, dim, 0).unwrap();
+
+        let east_asia_4326 =
+            AreaDefinition::from_lonlat_bbox("ea_4326", "EPSG:4326", [75.0, 0.0, 160.0, 55.0], 2048, 1536)
+                .unwrap();
+        let east_asia_3857 =
+            AreaDefinition::from_lonlat_bbox("ea_3857", "EPSG:3857", [75.0, 0.0, 160.0, 55.0], 2048, 1536)
+                .unwrap();
+        let china_lcc = AreaDefinition::from_proj4(
+            "china_lcc",
+            "+proj=lcc +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=WGS84",
+            512,
+            512,
+            [-2_500_000.0, -1_500_000.0, 2_500_000.0, 2_500_000.0],
+        )
+        .unwrap();
+        let china_lcc_hi = AreaDefinition::from_proj4(
+            "china_lcc_hi",
+            "+proj=lcc +lat_1=25 +lat_2=47 +lat_0=35 +lon_0=105 +ellps=WGS84",
+            2048,
+            1536,
+            [-2_500_000.0, -1_500_000.0, 2_500_000.0, 2_500_000.0],
+        )
+        .unwrap();
+        let antimeridian_4326 =
+            AreaDefinition::from_lonlat_bbox("am_4326", "EPSG:4326", [160.0, -30.0, -160.0, 30.0], 137, 91)
+                .unwrap();
+        let global_4326 =
+            AreaDefinition::from_lonlat_bbox("global_4326", "EPSG:4326", [-180.0, -85.0, 180.0, 85.0], 256, 128)
+                .unwrap();
+        let north_polar = AreaDefinition::from_proj4(
+            "north_polar",
+            "+proj=stere +lat_0=90 +lon_0=140.7 +ellps=WGS84",
+            128,
+            128,
+            [-5_000_000.0, -5_000_000.0, 5_000_000.0, 5_000_000.0],
+        )
+        .unwrap();
+
+        let cases: &[(&str, &AreaDefinition, TileRect, bool)] = &[
+            ("ea_4326_interior", &east_asia_4326, TileRect::new(512, 512, 512, 512), true),
+            ("ea_4326_limb", &east_asia_4326, TileRect::new(0, 0, 512, 512), false),
+            ("ea_4326_strip_v", &east_asia_4326, TileRect::new(600, 600, 3, 64), false),
+            ("ea_4326_strip_h", &east_asia_4326, TileRect::new(600, 600, 64, 3), false),
+            ("ea_3857_interior", &east_asia_3857, TileRect::new(512, 512, 512, 512), true),
+            ("china_lcc_interior", &china_lcc_hi, TileRect::new(512, 512, 512, 512), true),
+            ("china_lcc_coarse_limb", &china_lcc, TileRect::new(0, 0, 512, 512), false),
+            ("antimeridian_4326", &antimeridian_4326, TileRect::new(0, 0, 137, 91), false),
+            ("global_4326", &global_4326, TileRect::new(0, 0, 256, 128), false),
+            ("north_polar", &north_polar, TileRect::new(0, 0, 128, 128), false),
+        ];
+
+        let (src_w, src_h) = (src_area.width(), src_area.height());
+        let (max_c, max_l) = ((src_w - 1) as f64, (src_h - 1) as f64);
+        let (edge_max_c, edge_max_l) = (src_w as f64 - 0.5, src_h as f64 - 0.5);
+        let mut map = TileCoordMap::empty();
+        let mut scratch = ResampleScratch::new();
+
+        for method in [ResampleMethod::Bilinear, ResampleMethod::Nearest] {
+            for &(name, dst_area, tile, expect_pure_coarse) in cases {
+                map.compute_into_with_scratch(&src_area, dst_area, tile, method, &mut scratch).unwrap();
+                if expect_pure_coarse {
+                    assert!(
+                        scratch.exact_pixels.is_empty(),
+                        "{name} ({method:?}): expected pure coarse path, got {} exact pixels",
+                        scratch.exact_pixels.len()
+                    );
+                    assert!(!scratch.bilinear_cells.is_empty(), "{name} ({method:?}): expected bilinear cells");
+                }
+                if let Some(b) = map.src_bounds() {
+                    let (max_lx, max_ly) = ((b.width - 1) as f32, (b.height - 1) as f32);
+                    for i in 0..tile.pixel_count() {
+                        let lc = map.local_cols[i];
+                        let ll = map.local_lines[i];
+                        if !lc.is_nan() {
+                            assert!((0.0..=max_lx).contains(&lc), "{name}: lc={lc} out of [0, {max_lx}]");
+                            assert!((0.0..=max_ly).contains(&ll), "{name}: ll={ll} out of [0, {max_ly}]");
+                        }
+                    }
+                }
+                let mut max_err = 0.0f64;
+                for ly in 0..tile.height {
+                    let py = (tile.y + ly) as f64;
+                    for lx in 0..tile.width {
+                        let exact = dst_area
+                            .pixel_to_lonlat((tile.x + lx) as f64, py)
+                            .and_then(|(lon, lat)| src_area.lonlat_to_pixel(lon, lat))
+                            .filter(|&(sc, sl)| {
+                                sc.is_finite()
+                                    && sl.is_finite()
+                                    && sc >= -0.5
+                                    && sc <= edge_max_c
+                                    && sl >= -0.5
+                                    && sl <= edge_max_l
+                            })
+                            .map(|(sc, sl)| (sc.clamp(0.0, max_c), sl.clamp(0.0, max_l)));
+                        let got = map.src_pixel_at(lx, ly);
+                        match (got, exact) {
+                            (Some((gc, gl)), Some((ec, el))) => {
+                                let err = (gc - ec).abs().max((gl - el).abs());
+                                if err > max_err {
+                                    max_err = err;
+                                }
+                                assert!(
+                                    err < 0.01,
+                                    "{name} ({method:?}) at ({lx},{ly}): got=({gc},{gl}) exact=({ec},{el}) err={err}"
+                                );
+                            }
+                            (None, None) => {}
+                            (g, e) => panic!("{name} ({method:?}) validity mismatch at ({lx},{ly}): got={g:?} exact={e:?}"),
+                        }
+                    }
+                }
+                let _ = max_err;
+            }
+        }
+
+        // Also test an out-of-disk tile produces empty bounds matching exact oracle.
+        let off_area =
+            AreaDefinition::from_lonlat_bbox("off", "EPSG:4326", [-60.0, -30.0, -10.0, 20.0], 128, 128)
+                .unwrap();
+        map.compute_into_with_scratch(&src_area, &off_area, TileRect::new(0, 0, 128, 128), ResampleMethod::Bilinear, &mut scratch).unwrap();
+        assert!(map.src_bounds().is_none());
     }
 }
