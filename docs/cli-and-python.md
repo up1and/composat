@@ -19,9 +19,13 @@
 # Single composite (native GEOS)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ -c dust -o output/dust.tif
 
-# Batch render with shared BandStore
+# Batch render (fused pass sharing BandStore, coordinate maps, and angles)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c airmass,dust,ash,night_microphysics --out-dir output/
+
+# Persistent mmap cache for fast hot re-renders across runs
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c airmass,dust --cache-dir ./band-cache --out-dir output/
 
 # Reproject to EPSG:4326 and export Cloud Optimized GeoTIFF
 composat render -i data/goes/GOES19_2026d100_0400/ \
@@ -43,20 +47,21 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c B13 --format float32 --proj EPSG:4326 --bbox 100,15,145,48 --resolution 2000 -o output/b13.nc
 ```
 
-Key flags: `--output-format <geotiff|png|webp|netcdf>`, `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <auto|rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--streaming`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--cache-dir`, `--recipe`, `--threads`.
+Key flags: `--output-format <geotiff|png|webp|netcdf>`, `--proj`, `--bbox` / `--extent`, `--size`, `--resolution`, `--method <nearest|bilinear>`, `--format <auto|rgba8|rgb8|gray8|float32>`, `--nodata`, `--compression <deflate|zstd|lzw|none>`, `--layout <tiled|stripped>`, `--cog`, `--tile-size`, `--lut-dir`, `--rayleigh <lut-required|lut-or-analytic|analytic-only>`, `--night-background`, `--enhancement`, `--no-sharpen`, `--memory-limit`, `--spill-dir`, `--cache-dir`, `--recipe`, `--threads`.
 
 ---
 
 ## Rust Library (`composat`)
 
-The crate root re-exports the stable high-level API: `Scene`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `OutputFormat`, `PixelFormat`, `PixelFormatMode`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
+The crate root re-exports the stable high-level API: `Scene`, `PreparedBatch`, `BatchRenderJob`, `RenderOptions`, `RenderReport`, `RenderTimings`, `AreaDefinition`, `RecipeRegistry`, `segments_for_bbox`, `BandStoreMode`, `StoreStats`, `OutputFormat`, `PixelFormat`, `PixelFormatMode`, `Compression`, `TiffLayout`, `BigTiffMode`, `ResampleMethod`, `CalibMode`, `RayleighMode`, and `ComposatError`.
 
 ```rust
 use composat::{AreaDefinition, RayleighMode, RenderOptions, Scene};
 
 fn main() -> composat::Result<()> {
     let scene = Scene::open("data/hsd/HS_H09_20261225_0220_FLDK")?
-        .with_lut_dir("./luts");
+        .with_lut_dir("./luts")
+        .with_cache_dir("./band-cache");
 
     let area = AreaDefinition::from_lonlat_bbox_resolution(
         "east_asia",
@@ -78,11 +83,13 @@ fn main() -> composat::Result<()> {
 }
 ```
 
+Use `Scene::with_cache_dir` (and optional `Scene::with_max_cache_bytes`) for hardened persistent `mmap` band caching across runs, and `Scene::render_batch(&[BatchRenderJob])` (or `prepare_batch` / `render_prepared_batch`) for fused multi-composite passes. `StoreStats` tracks `segments_decompressed`, `chunks_decompressed`, `bytes_spilled`, `bytes_in_memory`, `block_cache_bytes`, `lru_hits`, `lru_misses`, `persistent_cache_hits`, and `persistent_cache_writes`.
+
 ---
 
 ## Python API (`composat-py`)
 
-Install with `pip install .` or `maturin develop --release` (Python >= 3.9). Heavy I/O and rendering in `Scene.open` and `Scene.render` release the Python GIL.
+Install with `pip install .` or `maturin develop --release` (Python >= 3.9). Heavy I/O and rendering in `composat.required_bands`, `Scene.open`, `Scene.render`, and `Scene.render_batch` release the Python GIL.
 
 ### Top-Level Functions
 
@@ -106,9 +113,10 @@ scene = Scene.open(
     lut_dir="./luts",          # optional
     recipes=None,              # optional custom TOML/YAML path
     night_background=None,     # optional geographic RGB8/RGBA8 TIFF
-    store_mode="auto",         # auto | streaming | spill | memory | chunk_cached
+    store_mode="auto",         # auto | spill | memory | chunk_cached
     memory_mb=None,            # optional cache budget in MiB
-    cache_dir=None,            # optional spill directory
+    spill_dir=None,            # optional temporary spill dir
+    cache_dir=None,            # optional persistent mmap cache dir
 )
 
 report = scene.render(
@@ -135,6 +143,6 @@ print(report.to_dict())
 ```
 
 - `Scene` properties: `.sensor`, `.platform`, `.available_bands`, `.composites`, `.enhancements`
-- `Scene` methods: `.native_resolution(composite) -> int`, `.clear_cache()`, `.store_stats() -> StoreStats`
-- `RenderReport` / `StoreStats`: expose `output_format`, `pixel_format`, timing, dimensions, file size, BigTIFF/COG overview counts, and cache hit/miss metrics (plus `.to_dict()`).
+- `Scene` methods: `.native_resolution(composite) -> int`, `.render_batch(jobs, ...) -> list[RenderReport]`, `.clear_cache()`, `.store_stats() -> StoreStats`
+- `RenderReport` / `StoreStats`: expose `output_format`, `pixel_format`, timing, dimensions, file size, BigTIFF/COG overview counts, and cache/IO metrics (`segments_decompressed`, `chunks_decompressed`, `bytes_spilled`, `bytes_in_memory`, `block_cache_bytes`, `lru_hits`, `lru_misses`, `persistent_cache_hits`, `persistent_cache_writes`, plus `.to_dict()`).
 - Errors raise `composat.ComposatError` (subclass of `RuntimeError`).

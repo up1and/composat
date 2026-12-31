@@ -8,14 +8,14 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
   - **Himawari-8/9 AHI**: Native `.DAT` and multi-member `.DAT.bz2` HSD decoding and calibration.
   - **GOES-16/17/18/19 ABI**: NetCDF-4/HDF5 L1b reader via `hdf5-reader` (`sweep=x` fixed-grid GEOS).
   - **Meteosat-12 FCI**: Multi-chunk NetCDF-4/HDF5 L1c reader via `hdf5-reader` (row-sorted chunk assembly, automatic South-to-North flip, dual-gain `ir_38`, FDHSI/HRFI coexistence).
-- **Adaptive low-overhead I/O**: Streaming / spill-backed `BandStore` for HSD (~`275 MB` peak RAM on 500 m AHI full disk) and chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4 so concurrent tiles decompress each chunk once.
-- **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, and atomic output in GeoTIFF / BigTIFF / COG (`deflate` / `zstd` / `lzw` / `none`), streaming PNG, lossless WebP, and CF-1.8 NetCDF-4 (`deflate`+`shuffle` / `none`; buffered in memory before write, no streaming disk output).
+- **Adaptive low-overhead I/O**: Bounded in-memory/spill-backed `BandStore` for HSD, chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4, and an optional hardened persistent `mmap` cache (`--cache-dir`) with full streaming CRC32, `sync_all` + atomic rename publication, 4 KiB source header digest, and zero-copy reads/writes for hot re-renders across runs.
+- **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, fused batch rendering, and atomic output in GeoTIFF / BigTIFF / COG (`deflate` / `zstd` / `lzw` / `none`), streaming PNG, lossless WebP, and CF-1.8 NetCDF-4 (`deflate`+`shuffle` / `none`; buffered in memory before write, no streaming disk output).
 - **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (real green on AHI/FCI, 3-band synthetic green on ABI), with SunZ, Rayleigh correction, sharpening, and CIRA stretch.
 - **Extensible recipe engine**: Add or override composite recipes via external TOML or YAML files.
 
 ## Documentation
 
-- [Architecture & Pipeline](docs/architecture.md) — Crate layout, tiled/streaming execution, memory modes, projections, and GeoTIFF/COG/PNG/WebP/NetCDF-4 writers.
+- [Architecture & Pipeline](docs/architecture.md) — Crate layout, tiled execution, memory/cache modes, projections, and GeoTIFF/COG/PNG/WebP/NetCDF-4 writers.
 - [Sensors, Calibration & Rayleigh LUTs](docs/sensors-and-luts.md) — Supported sensors (AHI, ABI, FCI), band alias table, calibration modes, and `.rlut` setup.
 - [Recipes & Enhancements](docs/recipes.md) — Built-in composites, custom TOML/YAML recipe syntax, modifiers, and enhancement presets.
 - [CLI, Rust & Python Reference](docs/cli-and-python.md) — Command-line subcommands, Rust crate facade, and Python (`composat-py`) API.
@@ -105,10 +105,14 @@ composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ -c dust -o output/dust.ti
 composat render -i data/goes/GOES19_2026d100_0400/ -c true_color --rayleigh lut-or-analytic -o output/goes_tc.tif
 composat render -i data/meteosat/<fci_product_dir>/ -c true_color --rayleigh lut-or-analytic -o output/fci_tc.tif
 
-# Batch rendering (shared BandStore reuses cached/spilled bands)
+# Batch rendering (fused pass shares BandStore, coordinate maps, and angles)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
   -c airmass,dust,ash,night_microphysics,convection \
   --out-dir output/
+
+# Persistent mmap cache for fast hot re-renders across runs
+composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
+  -c airmass,dust --cache-dir ./band-cache --out-dir output/
 
 # Reproject and crop to a regional extent (e.g. East Asia in EPSG:4326)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
@@ -173,13 +177,14 @@ Use `--format gray8` / `--format float32` for explicit single-band output, `--fo
 | `--enhancement` | Override visual enhancement preset (`preset` or `comp=preset,...`) | recipe default |
 | `--cog` | Write Cloud Optimized GeoTIFF (2×2 overviews + IFDs-before-data layout; requires tiled layout) | `false` |
 | `--memory-limit` | `MemoryBounded` cache budget (e.g. `512`, `512M`, `1G`) | auto |
-| `--cache-dir` | Directory for temporary spill files | system temp dir |
+| `--spill-dir` | Directory for temporary spill files (removed on exit) | system temp dir |
+| `--cache-dir` | Persistent `mmap` cache directory for reusing decoded bands across runs | - |
 | `--recipe` | External TOML / YAML recipe override file | - |
 | `--threads` | Worker threads (`0` = auto) | `0` |
 
 ### Verification Subcommands
 
-- `composat verify-read -i <dir> -b <band> [--mode auto|streaming|spill|memory|chunk-cached] [--strip-rows 256] [--memory-limit-mb 512] [--repeat]`: Verify single-band reading, calibration stats, cache reuse, and throughput.
+- `composat verify-read -i <dir> -b <band> [--mode auto|spill|memory|chunk-cached] [--strip-rows 256] [--memory-limit-mb 512] [--spill-dir <dir>] [--cache-dir <dir>] [--repeat]`: Verify single-band reading, calibration stats, cache reuse, and throughput.
 - `composat verify-geo -i <dir> [-b <band>] [--proj ...] [--extent ...] [--bbox ...] [--size ...] [--method bilinear]`: Verify GEOS round-trip accuracy, viewing angles, and tiled resampling.
 
 ## Built-in Composites
