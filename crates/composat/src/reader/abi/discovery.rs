@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hdf5_reader::Hdf5File;
+use rayon::prelude::*;
 
 use crate::band::{BandKey, BandMeta, ByteOrder, SensorKind};
 use crate::error::{ComposatError, Result};
@@ -180,10 +181,14 @@ impl AbiDataset {
         if paths.is_empty() {
             return Err(ComposatError::Store("no GOES ABI L1b NetCDF-4 (.nc) files found".to_string()));
         }
+        let parsed = if paths.len() <= 1 {
+            paths.iter().map(parse_abi_band_file).collect::<Result<Vec<_>>>()?
+        } else {
+            paths.par_iter().map(parse_abi_band_file).collect::<Result<Vec<_>>>()?
+        };
         let mut bands: BTreeMap<BandKey, AbiBandFile> = BTreeMap::new();
         let (mut mjd_sum, mut mjd_count) = (0.0f64, 0usize);
-        for path in paths {
-            let bf = parse_abi_band_file(path)?;
+        for bf in parsed {
             let key = bf.meta.key.clone();
             if let Some(existing) = bands.get(&key) {
                 return Err(ComposatError::Store(format!("duplicate ABI band {key} found in '{}' and '{}'", existing.path.display(), bf.path.display())));

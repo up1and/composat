@@ -185,19 +185,37 @@ pub fn is_bzip2_file(path: &Path) -> Result<bool> {
     Ok(n == 2 && magic == *b"BZ")
 }
 
+/// Read and parse only the header blocks of a `.DAT` or `.DAT.bz2` HSD file in a single file open,
+/// returning `(is_bzip2, header)`. For `.DAT.bz2`, only the compressed prefix covering Blocks #1..#11 is decoded.
+pub(crate) fn read_hsd_header_with_bzip2_flag(path: &Path) -> Result<(bool, HsdHeader)> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 2];
+    let mut n = 0usize;
+    while n < magic.len() {
+        let read = file.read(&mut magic[n..])?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
+    let is_bz2 = n == 2 && magic == *b"BZ";
+    let combined = std::io::Cursor::new(magic).take(n as u64).chain(file);
+    let buf_cap = if is_bz2 { 64 * 1024 } else { 8 * 1024 };
+    let reader = BufReader::with_capacity(buf_cap, combined);
+    let header = if is_bz2 {
+        let mut decoder = MultiBzDecoder::new(reader);
+        parse_hsd_header(&mut decoder, path)?
+    } else {
+        let mut buf_reader = reader;
+        parse_hsd_header(&mut buf_reader, path)?
+    };
+    Ok((is_bz2, header))
+}
+
 /// Read and parse only the header blocks of a `.DAT` or `.DAT.bz2` HSD file.
 /// For `.DAT.bz2`, only the compressed prefix covering Blocks #1..#11 is decoded.
 pub fn read_hsd_header_from_path(path: &Path) -> Result<HsdHeader> {
-    let is_bz2 = is_bzip2_file(path)?;
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    if is_bz2 {
-        let mut decoder = MultiBzDecoder::new(reader);
-        parse_hsd_header(&mut decoder, path)
-    } else {
-        let mut buf_reader = reader;
-        parse_hsd_header(&mut buf_reader, path)
-    }
+    read_hsd_header_with_bzip2_flag(path).map(|(_, hdr)| hdr)
 }
 
 /// Parse HSD header blocks #1..#7 from `reader` and advance precisely to Block #12.
@@ -250,10 +268,7 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     };
 
     // --- Block #2: Data Information (50 bytes) ---
-    let mut b2 = [0u8; BLOCK2_LEN];
-    read_exact_checked(reader, &mut b2, path, "Block #2")?;
-    bytes_read += BLOCK2_LEN;
-    check_block_header(&b2, 2, BLOCK2_LEN, bo, path)?;
+    let b2: [u8; BLOCK2_LEN] = read_checked_block(reader, 2, bo, path, &mut bytes_read)?;
 
     let data = DataInfo {
         bits_per_pixel: bo.read_u16(&b2[3..5]),
@@ -282,10 +297,7 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     }
 
     // --- Block #3: Projection Information (127 bytes) ---
-    let mut b3 = [0u8; BLOCK3_LEN];
-    read_exact_checked(reader, &mut b3, path, "Block #3")?;
-    bytes_read += BLOCK3_LEN;
-    check_block_header(&b3, 3, BLOCK3_LEN, bo, path)?;
+    let b3: [u8; BLOCK3_LEN] = read_checked_block(reader, 3, bo, path, &mut bytes_read)?;
 
     let proj = ProjectionInfo {
         sub_lon: bo.read_f64(&b3[3..11]),
@@ -305,10 +317,7 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     };
 
     // --- Block #4: Navigation Information (139 bytes) ---
-    let mut b4 = [0u8; BLOCK4_LEN];
-    read_exact_checked(reader, &mut b4, path, "Block #4")?;
-    bytes_read += BLOCK4_LEN;
-    check_block_header(&b4, 4, BLOCK4_LEN, bo, path)?;
+    let b4: [u8; BLOCK4_LEN] = read_checked_block(reader, 4, bo, path, &mut bytes_read)?;
 
     let nav = NavigationInfo {
         nav_time_mjd: bo.read_f64(&b4[3..11]),
@@ -330,10 +339,7 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     };
 
     // --- Block #5: Calibration Information (147 bytes) ---
-    let mut b5 = [0u8; BLOCK5_LEN];
-    read_exact_checked(reader, &mut b5, path, "Block #5")?;
-    bytes_read += BLOCK5_LEN;
-    check_block_header(&b5, 5, BLOCK5_LEN, bo, path)?;
+    let b5: [u8; BLOCK5_LEN] = read_checked_block(reader, 5, bo, path, &mut bytes_read)?;
 
     let band_number = bo.read_u16(&b5[3..5]);
     if !(1..=16).contains(&band_number) {
@@ -397,10 +403,7 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
     bytes_read += b6_len;
 
     // --- Block #7: Segment Information (47 bytes) ---
-    let mut b7 = [0u8; BLOCK7_LEN];
-    read_exact_checked(reader, &mut b7, path, "Block #7")?;
-    bytes_read += BLOCK7_LEN;
-    check_block_header(&b7, 7, BLOCK7_LEN, bo, path)?;
+    let b7: [u8; BLOCK7_LEN] = read_checked_block(reader, 7, bo, path, &mut bytes_read)?;
 
     let segment = SegmentInfo {
         total_segments: b7[3],
@@ -454,6 +457,20 @@ pub fn parse_hsd_header<R: Read>(reader: &mut R, path: &Path) -> Result<HsdHeade
         calib,
         segment,
     })
+}
+
+fn read_checked_block<const N: usize, R: Read>(
+    reader: &mut R,
+    expected_num: u8,
+    bo: ByteOrder,
+    path: &Path,
+    bytes_read: &mut usize,
+) -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    read_exact_checked(reader, &mut buf, path, &format!("Block #{expected_num}"))?;
+    *bytes_read += N;
+    check_block_header(&buf, expected_num, N, bo, path)?;
+    Ok(buf)
 }
 
 fn read_exact_checked<R: Read>(

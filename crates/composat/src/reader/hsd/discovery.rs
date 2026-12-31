@@ -3,10 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::band::{BandKey, BandMeta, PhysicalQuantity, SensorKind};
 use crate::error::{Result, ComposatError};
 use crate::geo::{AreaDefinition, GeosProjection, SatellitePosition, SweepAxis};
-use crate::reader::hsd::header::{is_bzip2_file, read_hsd_header_from_path, HsdHeader};
+use crate::reader::hsd::header::{read_hsd_header_with_bzip2_flag, HsdHeader};
 use crate::reader::hsd::source::HsdBandSource;
 use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 use crate::store::BandStoreContext;
@@ -250,20 +252,29 @@ impl HsdDataset {
 
     /// Build a dataset from an explicit list of HSD file paths.
     pub fn from_paths(paths: &[PathBuf]) -> Result<Self> {
-        let mut grouped: BTreeMap<BandKey, Vec<HsdSegmentFile>> = BTreeMap::new();
-
-        for path in paths {
-            let is_bzip2 = is_bzip2_file(path)?;
-            let header = read_hsd_header_from_path(path)?;
+        let parse_one = |path: &PathBuf| -> Result<(BandKey, HsdSegmentFile)> {
+            let (is_bzip2, header) = read_hsd_header_with_bzip2_flag(path)?;
             let band = header.band_key().ok_or_else(|| ComposatError::InvalidHsdHeader {
                 path: path.clone(),
                 message: format!("unsupported band number {}", header.calib.band_number),
             })?;
-            grouped.entry(band).or_default().push(HsdSegmentFile {
-                path: path.clone(),
-                is_bzip2,
-                header,
-            });
+            Ok((band, HsdSegmentFile { path: path.clone(), is_bzip2, header }))
+        };
+        let parsed = if paths.len() <= 1 {
+            paths.iter().map(parse_one).collect::<Result<Vec<_>>>()?
+        } else {
+            paths.par_iter().map(parse_one).collect::<Result<Vec<_>>>()?
+        };
+
+        let mut grouped: BTreeMap<BandKey, Vec<HsdSegmentFile>> = BTreeMap::new();
+        let mut min_start = f64::INFINITY;
+        let mut max_end = f64::NEG_INFINITY;
+        for (band, seg) in parsed {
+            let s = seg.header.basic.observation_start_time_mjd;
+            let e = seg.header.basic.observation_end_time_mjd;
+            if s.is_finite() && s > 0.0 { min_start = min_start.min(s); }
+            if e.is_finite() && e > 0.0 { max_end = max_end.max(e); }
+            grouped.entry(band).or_default().push(seg);
         }
 
         let mut bands = BTreeMap::new();
@@ -295,12 +306,12 @@ impl HsdDataset {
 
         let (platform, obs_time_midpoint_mjd, satellite_position) =
             if let Some(hdr) = bands.values().next().map(|b| b.first_header()) {
-                let start = hdr.basic.observation_start_time_mjd;
-                let end = hdr.basic.observation_end_time_mjd;
-                let midpoint = if end > start {
-                    0.5 * (start + end)
+                let midpoint = if min_start.is_finite() && max_end.is_finite() && max_end >= min_start {
+                    0.5 * (min_start + max_end)
+                } else if hdr.basic.observation_end_time_mjd > hdr.basic.observation_start_time_mjd {
+                    0.5 * (hdr.basic.observation_start_time_mjd + hdr.basic.observation_end_time_mjd)
                 } else {
-                    start
+                    hdr.basic.observation_start_time_mjd
                 };
                 let sat = SatellitePosition {
                     lon_deg: hdr.proj.sub_lon,

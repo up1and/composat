@@ -107,6 +107,34 @@ pub(crate) fn validate_read_rect(
     Ok(expected_len > 0)
 }
 
+/// Evaluate a brightness temperature in Kelvin from radiance using a Planck ratio,
+/// guarding against non-finite/non-positive radiance, ratio, or logarithm inputs.
+#[inline]
+pub(crate) fn planck_bt_from_radiance(
+    radiance: f64,
+    numerator: f64,
+    add_one_offset: bool,
+    map_temp: impl FnOnce(f64) -> f64,
+) -> f32 {
+    if !radiance.is_finite() || radiance <= 0.0 {
+        return f32::NAN;
+    }
+    let ratio = if add_one_offset {
+        1.0 + numerator / radiance
+    } else {
+        numerator / radiance + 1.0
+    };
+    if !ratio.is_finite() || ratio <= 1.0 {
+        return f32::NAN;
+    }
+    let denom = ratio.ln();
+    if !denom.is_finite() || denom <= 0.0 {
+        return f32::NAN;
+    }
+    let bt = map_temp(denom) as f32;
+    if bt.is_finite() && bt > 0.0 { bt } else { f32::NAN }
+}
+
 /// Compute 1-based full-disk segment/chunk numbers for `sensor` overlapping
 /// a geographic bounding box `[lon_min, lat_min, lon_max, lat_max]` (WGS84 degrees).
 ///

@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hdf5_reader::{Attribute as H5Attribute, Dataset as H5Dataset, Hdf5File as H5File};
+use rayon::prelude::*;
 
 use crate::band::{BandKey, BandMeta, ByteOrder, SensorKind};
 use crate::error::{ComposatError, Result};
@@ -68,6 +69,7 @@ struct ChannelPlacement {
     flip_y: bool,
 }
 
+#[derive(Clone)]
 struct ChannelDatasetAttrs {
     byte_order: ByteOrder,
     signed_raw: bool,
@@ -81,6 +83,31 @@ struct ChannelDatasetAttrs {
     valid_cold_range: Option<(i64, i64)>,
 }
 
+struct ScannedFciChannel {
+    ch_name: String,
+    dataset_path: String,
+    full_width: usize,
+    full_height: usize,
+    placement: ChannelPlacement,
+    ds_attrs: ChannelDatasetAttrs,
+    chunk: FciBandChunk,
+    calib: Option<FciCalibParams>,
+}
+
+struct ScannedFciFile {
+    path: PathBuf,
+    platform: String,
+    product_id: String,
+    min_time_sec: f64,
+    max_time_sec: f64,
+    min_fallback_mjd: f64,
+    max_fallback_mjd: f64,
+    esd_au_sum: f64,
+    esd_count: usize,
+    proj: Hdf5GeosProjAttrs,
+    channels: Vec<ScannedFciChannel>,
+}
+
 struct PendingBand {
     ch_name: String,
     product_id: String,
@@ -90,7 +117,7 @@ struct PendingBand {
     placement: ChannelPlacement,
     proj: Hdf5GeosProjAttrs,
     ds_attrs: ChannelDatasetAttrs,
-    calib: FciCalibParams,
+    calib: Option<FciCalibParams>,
     chunks: Vec<FciBandChunk>,
 }
 
@@ -327,18 +354,16 @@ fn record_file_esd(file: &H5File, path: &Path, totals: &mut DatasetScan) {
     }
 }
 
-fn scan_channel(
+fn scan_channel_standalone(
     file: &H5File,
     path: &Path,
     ch_name: &str,
-    file_product_id: &str,
-    proj: &Hdf5GeosProjAttrs,
-    pending: &mut BTreeMap<(String, usize, usize), PendingBand>,
-) -> Result<()> {
+    seen_calib: &Mutex<HashSet<(String, usize, usize)>>,
+) -> Result<Option<ScannedFciChannel>> {
     let rad_path = format!("data/{ch_name}/measured/effective_radiance");
     let rad_ds = match file.dataset(&rad_path) {
         Ok(ds) => ds,
-        Err(e) if is_h5_not_found(&e) => return Ok(()),
+        Err(e) if is_h5_not_found(&e) => return Ok(None),
         Err(e) => return Err(h5_err(path, e)),
     };
     let shape = rad_ds.shape();
@@ -346,7 +371,7 @@ fn scan_channel(
         return Err(h5_err(path, format!("expected 2D {rad_path}, got shape {shape:?}")));
     }
     let (chunk_h, chunk_w) = (shape[0] as usize, shape[1] as usize);
-    if chunk_h == 0 || chunk_w == 0 { return Ok(()); }
+    if chunk_h == 0 || chunk_w == 0 { return Ok(None); }
 
     let start_row_1 = read_pos_row(file, path, &format!("data/{ch_name}/measured/start_position_row"))?;
     let end_row_1 = read_pos_row(file, path, &format!("data/{ch_name}/measured/end_position_row"))?;
@@ -378,48 +403,106 @@ fn scan_channel(
     let chunk = FciBandChunk { path: path.to_path_buf(), row_start_0, row_end_0, height: chunk_h, width: chunk_w, chunk_shape: chunk_shape_2d(&rad_ds) };
     let ds_attrs = read_channel_dataset_attrs(path, &rad_ds, &rad_path)?;
     let bucket_key = (ch_name.to_string(), full_width, full_height);
-
-    if let Some(existing) = pending.get_mut(&bucket_key) {
-        validate_chunk_consistency(existing, path, ch_name, file_product_id, proj, &placement, &ds_attrs)?;
-        existing.chunks.push(chunk);
-        return Ok(());
-    }
-    let calib = read_channel_calibration(file, path, ch_name, &ds_attrs)?;
-    pending.insert(bucket_key, PendingBand {
+    let read_calib = seen_calib.lock().unwrap_or_else(|e| e.into_inner()).insert(bucket_key);
+    let calib = if read_calib {
+        Some(read_channel_calibration(file, path, ch_name, &ds_attrs)?)
+    } else {
+        None
+    };
+    Ok(Some(ScannedFciChannel {
         ch_name: ch_name.to_string(),
-        product_id: file_product_id.to_string(),
         dataset_path: rad_path,
-        full_width, full_height, placement, proj: *proj, ds_attrs, calib,
-        chunks: vec![chunk],
-    });
-    Ok(())
+        full_width,
+        full_height,
+        placement,
+        ds_attrs,
+        chunk,
+        calib,
+    }))
 }
 
-fn scan_file(path: &Path, totals: &mut DatasetScan, pending: &mut BTreeMap<(String, usize, usize), PendingBand>) -> Result<()> {
+fn scan_file_standalone(
+    path: &Path,
+    seen_calib: &Mutex<HashSet<(String, usize, usize)>>,
+) -> Result<ScannedFciFile> {
     let file = open_hdf5_streaming(path)?;
     let root_attrs = file.root_group().map_err(|e| h5_err(path, e))?.attributes().map_err(|e| h5_err(path, e))?;
-    let file_platform = map_platform_name(attr_string(&root_attrs, "platform").as_deref());
-    match &totals.platform {
-        Some(existing) if existing != &file_platform => {
-            return Err(h5_err(path, format!("inconsistent FCI chunk platform: expected '{existing}', got '{file_platform}'")));
-        }
-        None => totals.platform = Some(file_platform),
-        _ => {}
-    }
-    let file_product_id = attr_string(&root_attrs, "product_id").unwrap_or_else(|| "FCI-1C-RRAD".to_string()).trim().to_string();
-    match &totals.product_id {
-        Some(existing) if product_family(existing) != product_family(&file_product_id) => {
-            return Err(h5_err(path, format!("inconsistent FCI chunk product_id: expected compatible with '{existing}', got '{file_product_id}'")));
-        }
-        None => totals.product_id = Some(file_product_id.clone()),
-        _ => {}
-    }
-    record_file_time(&file, path, &root_attrs, totals);
-    record_file_esd(&file, path, totals);
+    let platform = map_platform_name(attr_string(&root_attrs, "platform").as_deref());
+    let product_id = attr_string(&root_attrs, "product_id").unwrap_or_else(|| "FCI-1C-RRAD".to_string()).trim().to_string();
+    let mut local = DatasetScan::new();
+    record_file_time(&file, path, &root_attrs, &mut local);
+    record_file_esd(&file, path, &mut local);
     let proj = parse_cf_geos_projection(&file, path, "data/mtg_geos_projection", SweepAxis::Y)?;
     let (ch_names, _) = file.group("data").map_err(|e| h5_err(path, e))?.member_names().map_err(|e| h5_err(path, e))?;
+    let mut channels = Vec::new();
     for ch_name in ch_names {
-        scan_channel(&file, path, &ch_name, &file_product_id, &proj, pending)?;
+        if let Some(ch) = scan_channel_standalone(&file, path, &ch_name, seen_calib)? {
+            channels.push(ch);
+        }
+    }
+    Ok(ScannedFciFile {
+        path: path.to_path_buf(),
+        platform,
+        product_id,
+        min_time_sec: local.min_time_sec,
+        max_time_sec: local.max_time_sec,
+        min_fallback_mjd: local.min_fallback_mjd,
+        max_fallback_mjd: local.max_fallback_mjd,
+        esd_au_sum: local.esd_au_sum,
+        esd_count: local.esd_count,
+        proj,
+        channels,
+    })
+}
+
+fn merge_scanned_file(
+    sf: ScannedFciFile,
+    totals: &mut DatasetScan,
+    pending: &mut BTreeMap<(String, usize, usize), PendingBand>,
+) -> Result<()> {
+    match &totals.platform {
+        Some(existing) if existing != &sf.platform => {
+            return Err(h5_err(&sf.path, format!("inconsistent FCI chunk platform: expected '{existing}', got '{}'", sf.platform)));
+        }
+        None => totals.platform = Some(sf.platform),
+        _ => {}
+    }
+    match &totals.product_id {
+        Some(existing) if product_family(existing) != product_family(&sf.product_id) => {
+            return Err(h5_err(&sf.path, format!("inconsistent FCI chunk product_id: expected compatible with '{existing}', got '{}'", sf.product_id)));
+        }
+        None => totals.product_id = Some(sf.product_id.clone()),
+        _ => {}
+    }
+    totals.min_time_sec = totals.min_time_sec.min(sf.min_time_sec);
+    totals.max_time_sec = totals.max_time_sec.max(sf.max_time_sec);
+    totals.min_fallback_mjd = totals.min_fallback_mjd.min(sf.min_fallback_mjd);
+    totals.max_fallback_mjd = totals.max_fallback_mjd.max(sf.max_fallback_mjd);
+    totals.esd_au_sum += sf.esd_au_sum;
+    totals.esd_count += sf.esd_count;
+
+    for ch in sf.channels {
+        let bucket_key = (ch.ch_name.clone(), ch.full_width, ch.full_height);
+        if let Some(existing) = pending.get_mut(&bucket_key) {
+            validate_chunk_consistency(existing, &sf.path, &ch.ch_name, &sf.product_id, &sf.proj, &ch.placement, &ch.ds_attrs)?;
+            if existing.calib.is_none() {
+                existing.calib = ch.calib;
+            }
+            existing.chunks.push(ch.chunk);
+        } else {
+            pending.insert(bucket_key, PendingBand {
+                ch_name: ch.ch_name,
+                product_id: sf.product_id.clone(),
+                dataset_path: ch.dataset_path,
+                full_width: ch.full_width,
+                full_height: ch.full_height,
+                placement: ch.placement,
+                proj: sf.proj,
+                ds_attrs: ch.ds_attrs,
+                calib: ch.calib,
+                chunks: vec![ch.chunk],
+            });
+        }
     }
     Ok(())
 }
@@ -456,15 +539,16 @@ fn assemble_bands(pending: BTreeMap<(String, usize, usize), PendingBand>, esd_au
                 else { format!("{ch_name}_{}px", pb.full_width) };
             let band_key = BandKey::new(key_str);
             let is_complete_coverage = validate_and_sort_chunks(&mut pb, &band_key)?;
+            let mut calib = pb.calib.ok_or_else(|| ComposatError::Store(format!("missing calibration parameters for FCI band {band_key}")))?;
             let meta = build_geos_band_meta(
                 "fci", band_key.clone(), &pb.proj,
                 pb.placement.x0_rad, pb.placement.y0_rad, pb.placement.dx_rad, pb.placement.dy_rad,
-                pb.full_width, pb.full_height, pb.calib.central_wavelength_um, pb.calib.is_vnir,
+                pb.full_width, pb.full_height, calib.central_wavelength_um, calib.is_vnir,
             )?;
-            pb.calib.band = band_key.clone();
-            pb.calib.earth_sun_distance_au = esd_au;
+            calib.band = band_key.clone();
+            calib.earth_sun_distance_au = esd_au;
             bands.insert(band_key, FciBandEntry {
-                meta, dataset_path: pb.dataset_path, calib: pb.calib,
+                meta, dataset_path: pb.dataset_path, calib,
                 byte_order: pb.ds_attrs.byte_order, fill_value_u16: pb.ds_attrs.fill_value_u16,
                 flip_y: pb.placement.flip_y, is_complete_coverage, chunks: pb.chunks,
             });
@@ -493,9 +577,23 @@ impl FciDataset {
         if paths.is_empty() {
             return Err(ComposatError::Store("no Meteosat FCI L1c NetCDF-4 (.nc) BODY chunk files found".to_string()));
         }
+        let seen_calib = Mutex::new(HashSet::new());
+        let scanned = if paths.len() <= 1 {
+            paths
+                .iter()
+                .map(|p| scan_file_standalone(p, &seen_calib))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            paths
+                .par_iter()
+                .map(|p| scan_file_standalone(p, &seen_calib))
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut pending = BTreeMap::new();
         let mut totals = DatasetScan::new();
-        for path in paths { scan_file(path, &mut totals, &mut pending)?; }
+        for sf in scanned {
+            merge_scanned_file(sf, &mut totals, &mut pending)?;
+        }
         if pending.is_empty() {
             return Err(ComposatError::Store("no FCI spectral channels with measured/effective_radiance found".to_string()));
         }

@@ -213,19 +213,9 @@ impl FciCalibParams {
                         f32::NAN
                     }
                 } else {
-                    if !rad_wn.is_finite() || rad_wn <= 0.0 {
-                        return f32::NAN;
-                    }
-                    let ratio = 1.0 + c1_vc3 / rad_wn;
-                    if !ratio.is_finite() || ratio <= 0.0 {
-                        return f32::NAN;
-                    }
-                    let bt = (c2_vc / ratio.ln() - b) / a;
-                    if bt.is_finite() && bt > 0.0 {
-                        bt as f32
-                    } else {
-                        f32::NAN
-                    }
+                    crate::reader::planck_bt_from_radiance(rad_wn, c1_vc3, true, |denom| {
+                        (c2_vc / denom - b) / a
+                    })
                 }
             },
         ))

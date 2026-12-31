@@ -252,26 +252,10 @@ impl Calibrator {
                 c2,
                 c1_over_wl5_um,
                 c2_over_wl,
-            } => {
-                if !rad.is_finite() || rad <= 0.0 {
-                    return f32::NAN;
-                }
-                let ratio = 1.0 + c1_over_wl5_um / rad;
-                if !ratio.is_finite() || ratio <= 1.0 {
-                    return f32::NAN;
-                }
-                let denom = ratio.ln();
-                if !denom.is_finite() || denom <= 0.0 {
-                    return f32::NAN;
-                }
+            } => crate::reader::planck_bt_from_radiance(rad, c1_over_wl5_um, true, |denom| {
                 let te = c2_over_wl / denom;
-                let bt = (c0 + c1 * te + c2 * te * te) as f32;
-                if bt.is_finite() && bt > 0.0 {
-                    bt
-                } else {
-                    f32::NAN
-                }
-            }
+                c0 + c1 * te + c2 * te * te
+            }),
         }
     }
 

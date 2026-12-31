@@ -194,15 +194,9 @@ impl AbiCalibParams {
                     let v = (rad * kappa0 * 100.0) as f32;
                     if v.is_finite() { v } else { f32::NAN }
                 } else {
-                    if !rad.is_finite() || rad <= 0.0 {
-                        return f32::NAN;
-                    }
-                    let ratio = fk1 / rad + 1.0;
-                    if !ratio.is_finite() || ratio <= 0.0 {
-                        return f32::NAN;
-                    }
-                    let v = ((fk2 / ratio.ln() - bc1) / bc2) as f32;
-                    if v.is_finite() && v > 0.0 { v } else { f32::NAN }
+                    crate::reader::planck_bt_from_radiance(rad, fk1, false, |denom| {
+                        (fk2 / denom - bc1) / bc2
+                    })
                 }
             },
         ))

@@ -525,3 +525,32 @@ fn test_hsd_calibration_validates_constants_and_guards_outputs() {
     let actual_bt = normal_cal.calibrate_pixel_exact(2000) as f64;
     assert!((actual_bt - expected_bt).abs() < 1e-4, "expected BT {expected_bt}, got {actual_bt}");
 }
+
+#[test]
+fn test_hsd_eager_parallel_discovery_and_duplicate_paths() {
+    let b01 = BandKey::new("B01");
+    let b13 = BandKey::new("B13");
+    let v_seg = vnir_seg(4, 2, vec![100; 8], 0.1, 0.0, 0.002, 0.1, 0.0);
+    let i_seg = ir_seg(4, 2, vec![2000; 8]);
+
+    // 1. Eager validation: corrupt B13 fails immediately at from_dir.
+    let bad_dir = TempDir::new().unwrap();
+    let b01_path = write_hsd_file(bad_dir.path(), "B01_S0101.DAT.bz2", &v_seg, true);
+    std::fs::write(bad_dir.path().join("B13_S0101.DAT.bz2"), b"not valid bz2").unwrap();
+    assert!(HsdDataset::from_dir(bad_dir.path()).is_err());
+
+    // 2. Non-standard filenames without Bxx token work identically via parallel header scan.
+    let nonstd_dir = TempDir::new().unwrap();
+    write_hsd_file(nonstd_dir.path(), "alpha.DAT", &v_seg, false);
+    write_hsd_file(nonstd_dir.path(), "beta.DAT.bz2", &i_seg, true);
+    let ds = HsdDataset::from_dir(nonstd_dir.path()).unwrap();
+    assert_eq!(ds.available_bands(), vec![b01.clone(), b13.clone()]);
+    assert_eq!(ds.bands().len(), 2);
+
+    // 3. Duplicate identical paths are rejected eagerly at from_paths.
+    let err = HsdDataset::from_paths(&[b01_path.clone(), b01_path]).unwrap_err();
+    assert!(
+        matches!(err, ComposatError::InvalidHsdHeader { ref message, .. } if message.contains("duplicate")),
+        "expected duplicate segment error, got: {err:?}"
+    );
+}
