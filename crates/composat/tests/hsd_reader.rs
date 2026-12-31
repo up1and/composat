@@ -554,3 +554,63 @@ fn test_hsd_eager_parallel_discovery_and_duplicate_paths() {
         "expected duplicate segment error, got: {err:?}"
     );
 }
+
+#[test]
+fn test_hsd_ring_eviction_and_concurrent_prefetch_parity() {
+    let dir = TempDir::new().unwrap();
+    let (width, lines_per_seg, total_segs) = (16usize, 4usize, 6u8);
+    let total_height = lines_per_seg * (total_segs as usize);
+    let mut expected = Vec::with_capacity(width * total_height);
+
+    for seg in 1..=total_segs {
+        let first_line = ((seg as usize - 1) * lines_per_seg + 1) as u16;
+        let mut seg_pixels = Vec::with_capacity(width * lines_per_seg);
+        for ly in 0..lines_per_seg {
+            let gy = (first_line as usize - 1) + ly;
+            for x in 0..width {
+                let val = (1000 + gy * 41 + x * 3) as u16;
+                seg_pixels.push(val);
+                expected.push(val);
+            }
+        }
+        let seg_spec = HsdSegment {
+            total_segments: total_segs,
+            segment_seq_no: seg,
+            first_line_no: first_line,
+            ..ir_seg(width as u16, lines_per_seg as u16, seg_pixels)
+        };
+        write_hsd_file(dir.path(), &format!("B13_S{:02}06.DAT.bz2", seg), &seg_spec, true);
+    }
+
+    let ds = Arc::new(HsdDataset::from_dir(dir.path()).unwrap());
+    let b13 = BandKey::new("B13");
+    // lru_budget_bytes = 400 -> ring_budget = 300 (fits 2 of 6 segments at 128 bytes/seg).
+    let store = BandStore::new(
+        ds,
+        BandStoreMode::SpillBacked { cache_dir: None, lru_budget_bytes: 400 },
+    );
+
+    let read_all_strips = |strip_rows: usize| {
+        let mut out = vec![0u16; width * total_height];
+        let mut y = 0usize;
+        while y < total_height {
+            let rows = (total_height - y).min(strip_rows);
+            store.read_row_range(&b13, y, rows, &mut out[y * width..(y + rows) * width]).unwrap();
+            y += rows;
+        }
+        out
+    };
+
+    let pass1 = read_all_strips(2);
+    assert_eq!(pass1, expected);
+    let st1 = store.stats();
+    assert_eq!(st1.segments_decompressed, 6);
+    assert!(st1.bytes_in_memory <= 300, "bytes_in_memory={} exceeded 300", st1.bytes_in_memory);
+    assert!(st1.bytes_spilled > 0, "expected ring eviction to spill oldest segments");
+
+    let pass2 = read_all_strips(2);
+    assert_eq!(pass2, expected);
+    let st2 = store.stats();
+    assert_eq!(st2.segments_decompressed, 6);
+    assert!(st2.lru_hits > 0, "expected RAM hits on second pass");
+}

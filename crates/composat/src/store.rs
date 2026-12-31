@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -299,12 +299,97 @@ impl SharedBlockCache {
     }
 }
 
+type RingEvictFn = Box<dyn Fn() -> Result<()> + Send>;
+
+/// Store-wide FIFO bounded segment ring buffer that evicts oldest in-memory segments to spill files
+/// when reserving a new segment would exceed its byte budget.
+pub(crate) struct SegmentRing {
+    budget_bytes: usize,
+    max_budget_bytes: usize,
+    entries: Mutex<VecDeque<RingEvictFn>>,
+}
+
+impl SegmentRing {
+    pub(crate) fn new(budget_bytes: usize) -> Self {
+        Self::with_borrow_budget(budget_bytes, budget_bytes)
+    }
+
+    pub(crate) fn with_borrow_budget(budget_bytes: usize, max_budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            max_budget_bytes: max_budget_bytes.max(budget_bytes),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn budget_bytes(&self) -> usize { self.budget_bytes }
+
+    pub(crate) fn try_reserve<'a>(
+        &self,
+        stats: &'a AtomicStoreStats,
+        bytes: usize,
+    ) -> Result<Option<MemoryReservation<'a>>> {
+        if self.budget_bytes == 0 || bytes > self.max_budget_bytes {
+            return Ok(None);
+        }
+        // Allow a single large segment (e.g. 96.8 MB 500 m HSD) to borrow unused block-cache
+        // headroom up to `max_budget_bytes` instead of always bypassing to spill.
+        let limit = self.budget_bytes.max(bytes.min(self.max_budget_bytes));
+        loop {
+            let evict = {
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(res) = stats.try_reserve_memory(bytes, limit) {
+                    return Ok(Some(res));
+                }
+                guard.pop_front()
+            };
+            let Some(evict) = evict else {
+                // All budget bytes are currently held by concurrent in-flight decompressions.
+                return Ok(None);
+            };
+            if let Err(err) = evict() {
+                // Retain the entry on eviction failure (e.g. disk full) so quota is never leaked.
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push_front(evict);
+                return Err(err);
+            }
+        }
+    }
+
+    pub(crate) fn commit_and_push(&self, reservation: MemoryReservation<'_>, evict: RingEvictFn) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_back(evict);
+        reservation.commit();
+    }
+}
+
+/// Split the `lru_budget_bytes` budget between the bounded `SegmentRing` and `SharedBlockCache`
+/// for `Auto`/`SpillBacked` sequential-segment datasets.
+pub(crate) fn segment_ring_and_cache_budgets(
+    backing: &TieredBacking,
+    pattern: BandAccessPattern,
+) -> (usize, usize) {
+    if pattern == BandAccessPattern::SequentialSegments
+        && backing.in_memory_budget_bytes == 0
+        && backing.lru_budget_bytes > 0
+    {
+        let block_cache = backing.lru_budget_bytes / 4;
+        let ring = backing.lru_budget_bytes.saturating_sub(block_cache);
+        (ring, block_cache)
+    } else {
+        (0, backing.lru_budget_bytes)
+    }
+}
+
 /// Per-band storage context injected into `SatelliteDataset::open_band`.
 #[derive(Clone)]
 pub struct BandStoreContext {
     backing: TieredBacking,
     band_slot: u32,
     cache: Arc<SharedBlockCache>,
+    segment_ring: Arc<SegmentRing>,
     stats: Arc<AtomicStoreStats>,
 }
 
@@ -315,7 +400,12 @@ impl BandStoreContext {
         cache: Arc<SharedBlockCache>,
         stats: Arc<AtomicStoreStats>,
     ) -> Self {
-        Self { backing, band_slot, cache, stats }
+        Self { backing, band_slot, cache, segment_ring: Arc::new(SegmentRing::new(0)), stats }
+    }
+
+    pub(crate) fn with_segment_ring(mut self, ring: Arc<SegmentRing>) -> Self {
+        self.segment_ring = ring;
+        self
     }
 
     #[inline]
@@ -326,6 +416,9 @@ impl BandStoreContext {
 
     #[inline]
     pub fn cache(&self) -> &Arc<SharedBlockCache> { &self.cache }
+
+    #[inline]
+    pub(crate) fn segment_ring(&self) -> &Arc<SegmentRing> { &self.segment_ring }
 
     #[inline]
     pub fn stats(&self) -> &Arc<AtomicStoreStats> { &self.stats }
@@ -356,6 +449,7 @@ pub struct BandStore {
     backing: TieredBacking,
     bands: HashMap<BandKey, BandSlot>,
     cache: Arc<SharedBlockCache>,
+    segment_ring: Arc<SegmentRing>,
     stats: Arc<AtomicStoreStats>,
 }
 
@@ -368,8 +462,10 @@ impl BandStore {
             .map(|(idx, band)| (band, BandSlot { slot: idx as u32, source: OnceLock::new(), init_lock: Mutex::new(()) }))
             .collect();
         let backing = mode.resolve_backing(dataset.access_pattern());
-        let cache = Arc::new(SharedBlockCache::new(backing.lru_budget_bytes));
-        Self { dataset, mode, backing, bands, cache, stats: Arc::new(AtomicStoreStats::default()) }
+        let (ring_budget, cache_budget) = segment_ring_and_cache_budgets(&backing, dataset.access_pattern());
+        let cache = Arc::new(SharedBlockCache::new(cache_budget));
+        let segment_ring = Arc::new(SegmentRing::with_borrow_budget(ring_budget, backing.lru_budget_bytes));
+        Self { dataset, mode, backing, bands, cache, segment_ring, stats: Arc::new(AtomicStoreStats::default()) }
     }
 
     #[inline]
@@ -394,7 +490,8 @@ impl BandStore {
         if let Some(src) = entry.source.get() {
             return Ok(Arc::clone(src));
         }
-        let ctx = BandStoreContext::new(self.backing.clone(), entry.slot, Arc::clone(&self.cache), Arc::clone(&self.stats));
+        let ctx = BandStoreContext::new(self.backing.clone(), entry.slot, Arc::clone(&self.cache), Arc::clone(&self.stats))
+            .with_segment_ring(Arc::clone(&self.segment_ring));
         let src = self.dataset.open_band(band, &ctx)?;
         let _ = entry.source.set(Arc::clone(&src));
         Ok(src)
@@ -588,5 +685,75 @@ mod tests {
         assert!(store.open_band(&BandKey::new("B04")).is_ok());
         assert_eq!(ds.open_calls.lock().unwrap().get(&BandKey::new("B04")), Some(&2));
         assert!(matches!(store.open_band(&BandKey::new("B99")), Err(ComposatError::BandNotFound(_))));
+    }
+
+    #[test]
+    fn segment_ring_evicts_fifo_and_never_exceeds_budget() {
+        let ring = SegmentRing::new(300);
+        let stats = Arc::new(AtomicStoreStats::default());
+        let evicted = Arc::new(Mutex::new(Vec::new()));
+
+        assert_eq!(ring.budget_bytes(), 300);
+        assert!(ring.try_reserve(&stats, 301).unwrap().is_none());
+
+        for id in 0..5usize {
+            let res = ring.try_reserve(&stats, 100).unwrap().expect("should reserve within budget");
+            assert!(stats.snapshot().bytes_in_memory as usize <= 300);
+            let (ev, st) = (Arc::clone(&evicted), Arc::clone(&stats));
+            ring.commit_and_push(res, Box::new(move || {
+                ev.lock().unwrap().push(id);
+                st.release_memory(100);
+                Ok(())
+            }));
+        }
+        assert_eq!(stats.snapshot().bytes_in_memory, 300);
+        assert_eq!(*evicted.lock().unwrap(), vec![0, 1]);
+
+        // Empty queue with full budget returns Ok(None) rather than blocking.
+        let busy_ring = SegmentRing::new(100);
+        let busy_stats = AtomicStoreStats::default();
+        let held = busy_stats.try_reserve_memory(100, 100).expect("hold budget");
+        assert!(busy_ring.try_reserve(&busy_stats, 50).unwrap().is_none());
+        drop(held);
+        assert!(busy_ring.try_reserve(&busy_stats, 50).unwrap().is_some());
+    }
+
+    #[test]
+    fn segment_ring_retains_entry_on_evict_error_and_borrows_headroom_for_500m() {
+        use std::sync::atomic::AtomicBool;
+        let ring = SegmentRing::new(100);
+        let stats = Arc::new(AtomicStoreStats::default());
+        let fail = Arc::new(AtomicBool::new(true));
+
+        let r1 = ring.try_reserve(&stats, 100).unwrap().unwrap();
+        let (f_c, s_c) = (Arc::clone(&fail), Arc::clone(&stats));
+        ring.commit_and_push(r1, Box::new(move || {
+            if f_c.load(Ordering::SeqCst) {
+                return Err(ComposatError::Store("disk full".to_string()));
+            }
+            s_c.release_memory(100);
+            Ok(())
+        }));
+
+        assert!(ring.try_reserve(&stats, 100).is_err());
+        assert_eq!(stats.snapshot().bytes_in_memory, 100);
+        // Entry was retained; clearing the fault lets the retry evict and reserve.
+        fail.store(false, Ordering::SeqCst);
+        let r2 = ring.try_reserve(&stats, 100).unwrap().expect("retry must evict retained entry");
+        r2.commit();
+        assert_eq!(stats.snapshot().bytes_in_memory, 100);
+
+        // 128 MiB budget: 75% ring is 96 MiB, but 96.8 MB 500 m HSD segment must still fit via borrow.
+        let backing = TieredBacking {
+            in_memory_budget_bytes: 0,
+            lru_budget_bytes: 128 * 1024 * 1024,
+            spill_dir: None,
+        };
+        let (ring_b, _cache_b) = segment_ring_and_cache_budgets(&backing, BandAccessPattern::SequentialSegments);
+        let hsd_ring = SegmentRing::with_borrow_budget(ring_b, backing.lru_budget_bytes);
+        let hsd_stats = AtomicStoreStats::default();
+        let seg_500m = 22_000 * 2_200 * 2; // 96.8 MB
+        let res = hsd_ring.try_reserve(&hsd_stats, seg_500m).unwrap();
+        assert!(res.is_some(), "500 m segment ({seg_500m} B) must fit under 128 MiB budget");
     }
 }
