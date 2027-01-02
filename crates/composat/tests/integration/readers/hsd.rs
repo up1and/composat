@@ -171,7 +171,7 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     );
     let mut full = vec![0u16; expected.len()];
     spill_store
-        .read_row_range(&b13, 0, total_height, &mut full)
+        .read_rect(&b13, 0, 0, width, total_height, &mut full)
         .unwrap();
     assert_eq!(full, expected);
     assert_eq!(spill_store.stats().segments_decompressed, 3);
@@ -197,7 +197,7 @@ fn test_multisegment_modes_parity_and_single_decompression() {
     );
     let mut mem_full = vec![0u16; expected.len()];
     mem_store
-        .read_row_range(&b13, 0, total_height, &mut mem_full)
+        .read_rect(&b13, 0, 0, width, total_height, &mut mem_full)
         .unwrap();
     assert_eq!(mem_full, expected);
     let st = mem_store.stats();
@@ -241,7 +241,7 @@ fn test_multimember_bzip2_stream() {
         },
     );
     let mut full = vec![0u16; pixels.len()];
-    spill_store.read_row_range(&b13, 0, 6, &mut full).unwrap();
+    spill_store.read_rect(&b13, 0, 0, 10, 6, &mut full).unwrap();
     assert_eq!(full, pixels);
 }
 
@@ -307,7 +307,7 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     );
     let mut got_spill = vec![0u16; expected_s02_s03.len()];
     spill_store
-        .read_row_range(&b13, 0, 8, &mut got_spill)
+        .read_rect(&b13, 0, 0, width, 8, &mut got_spill)
         .unwrap();
     assert_eq!(got_spill, expected_s02_s03);
 
@@ -329,7 +329,7 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
         },
     );
     let mut full_gap = vec![0u16; width * 12];
-    gap_spill.read_row_range(&b13, 0, 12, &mut full_gap).unwrap();
+    gap_spill.read_rect(&b13, 0, 0, width, 12, &mut full_gap).unwrap();
     assert_eq!(&full_gap[0..4 * width], &full_pixels[4 * width..8 * width]);
     assert!(full_gap[4 * width..8 * width].iter().all(|&v| v == fill));
     assert_eq!(
@@ -422,13 +422,13 @@ fn test_memory_bounded_failed_decompression_releases_budget() {
 
     let store = BandStore::new(ds, BandStoreMode::MemoryBounded { max_memory_bytes: (seg_bytes * 4).div_ceil(3), spill_dir: None });
     let mut buf = vec![0u16; width * lines_per_seg];
-    assert!(store.read_row_range(&b13, 0, lines_per_seg, &mut buf).is_err());
-    assert!(store.read_row_range(&b13, 0, lines_per_seg, &mut buf).is_err());
+    assert!(store.read_rect(&b13, 0, 0, width, lines_per_seg, &mut buf).is_err());
+    assert!(store.read_rect(&b13, 0, 0, width, lines_per_seg, &mut buf).is_err());
 
     let st_after_failures = store.stats();
     assert_eq!((st_after_failures.bytes_in_memory, st_after_failures.bytes_spilled, st_after_failures.segments_decompressed), (0, 0, 0));
 
-    store.read_row_range(&b13, lines_per_seg, lines_per_seg, &mut buf).unwrap();
+    store.read_rect(&b13, 0, lines_per_seg, width, lines_per_seg, &mut buf).unwrap();
     assert_eq!(buf, seg2_expected);
     let st_after_ok = store.stats();
     assert_eq!((st_after_ok.bytes_in_memory, st_after_ok.bytes_spilled, st_after_ok.segments_decompressed), (seg_bytes as u64, 0, 1));
@@ -503,7 +503,7 @@ fn test_hsd_ring_eviction_and_concurrent_prefetch_parity() {
         let mut y = 0usize;
         while y < total_height {
             let rows = (total_height - y).min(strip_rows);
-            store.read_row_range(&b13, y, rows, &mut out[y * width..(y + rows) * width]).unwrap();
+            store.read_rect(&b13, 0, y, width, rows, &mut out[y * width..(y + rows) * width]).unwrap();
             y += rows;
         }
         out

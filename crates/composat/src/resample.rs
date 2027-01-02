@@ -662,7 +662,7 @@ struct CoordMapCacheKey {
     tile: TileRect,
 }
 
-fn area_fingerprint(area: &AreaDefinition) -> u128 {
+pub(crate) fn area_fingerprint(area: &AreaDefinition) -> u128 {
     use crate::geo::CrsDescriptor;
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
@@ -790,12 +790,6 @@ impl TileCoordMapCache {
         self.misses.store(0, Ordering::Relaxed);
     }
 
-    /// Compute a collision-resistant 128-bit grid fingerprint for `area` without retaining clones.
-    #[inline]
-    pub fn intern_area(&self, area: &AreaDefinition) -> u128 {
-        area_fingerprint(area)
-    }
-
     /// Look up or compute the `TileCoordMap` for precomputed `(src_fp, dst_fp, tile)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_or_compute_with_ids(
@@ -848,8 +842,8 @@ impl TileCoordMapCache {
             let mut scratch = ResampleScratch::new();
             return self.get_or_compute_with_ids(0, 0, src_area, dst_area, tile, method, &mut scratch);
         }
-        let src_id = self.intern_area(src_area);
-        let dst_id = self.intern_area(dst_area);
+        let src_id = area_fingerprint(src_area);
+        let dst_id = area_fingerprint(dst_area);
         let mut scratch = ResampleScratch::new();
         self.get_or_compute_with_ids(src_id, dst_id, src_area, dst_area, tile, method, &mut scratch)
     }

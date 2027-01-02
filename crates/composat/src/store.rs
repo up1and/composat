@@ -999,12 +999,6 @@ impl BandStore {
         self.open_band_inner(band, Some(target_res_m))
     }
 
-    /// Read a contiguous horizontal row window `[start_row, start_row + row_count)` into `dst`.
-    pub fn read_row_range(&self, band: &BandKey, start_row: usize, row_count: usize, dst: &mut [u16]) -> Result<()> {
-        let width = self.dataset.band_meta(band)?.area.width();
-        self.read_rect(band, 0, start_row, width, row_count, dst)
-    }
-
     /// Read an arbitrary rectangular window `[x..x+w, y..y+h]` into `dst` (row-major, North-up).
     pub fn read_rect(&self, band: &BandKey, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
         let src = self.open_band(band)?;

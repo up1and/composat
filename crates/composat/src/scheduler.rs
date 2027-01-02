@@ -20,8 +20,8 @@ use crate::geo::{
 use crate::modifier::{RayleighBandSet, RayleighMode};
 use crate::recipe::CompositeRecipe;
 use crate::resample::{
-    BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy, TileCoordMap,
-    TileCoordMapCache, TileRect,
+    area_fingerprint, BandResampler, ResampleMethod, ResampleScratch, ResampleStrategy,
+    TileCoordMap, TileCoordMapCache, TileRect,
 };
 use crate::store::BandStore;
 use crate::writer::cog::downsample_tile_2x2;
@@ -471,11 +471,11 @@ impl TileScheduler {
             .coord_map_cache
             .as_deref()
             .filter(|c| c.is_enabled());
-        let (dst_grid_id, src_grid_ids) = if let Some(cache) = coord_cache {
-            let dst_id = cache.intern_area(target_area);
+        let (dst_grid_id, src_grid_ids) = if coord_cache.is_some() {
+            let dst_id = area_fingerprint(target_area);
             let src_ids = inv_group_areas
                 .iter()
-                .map(|a| cache.intern_area(a))
+                .map(area_fingerprint)
                 .collect::<Vec<_>>();
             (dst_id, src_ids)
         } else {

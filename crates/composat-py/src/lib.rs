@@ -182,20 +182,6 @@ impl AreaDefinition {
     }
 }
 
-fn store_stats_to_dict<'py>(py: Python<'py>, stats: CoreStoreStats) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("segments_decompressed", stats.segments_decompressed)?;
-    d.set_item("bytes_spilled", stats.bytes_spilled)?;
-    d.set_item("bytes_in_memory", stats.bytes_in_memory)?;
-    d.set_item("block_cache_bytes", stats.block_cache_bytes)?;
-    d.set_item("chunks_decompressed", stats.chunks_decompressed)?;
-    d.set_item("lru_hits", stats.lru_hits)?;
-    d.set_item("lru_misses", stats.lru_misses)?;
-    d.set_item("persistent_cache_hits", stats.persistent_cache_hits)?;
-    d.set_item("persistent_cache_writes", stats.persistent_cache_writes)?;
-    Ok(d)
-}
-
 py_readonly_wrapper! {
     /// Snapshot of cumulative BandStore I/O and cache statistics.
     struct StoreStats(CoreStoreStats);
@@ -257,7 +243,7 @@ py_readonly_wrapper! {
         elapsed_seconds: f64 => |r| r.timings.total.as_secs_f64(),
     }
     extra_dict {
-        "store_stats" => |py, r| store_stats_to_dict(py, r.store_stats),
+        "store_stats" => |py, r| StoreStats::from(r.store_stats).to_dict(py),
     }
     extra_methods {
         #[getter]
