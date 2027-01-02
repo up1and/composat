@@ -51,6 +51,41 @@ pub(crate) fn parse_ymd_hms_to_mjd(s: &str) -> Option<f64> {
     Some(UNIX_EPOCH_MJD + (days_since_unix as f64) + frac)
 }
 
+/// Parse an ISO-like date (`YYYY-MM-DD`) and time (`HH:MM:SS` or `HH:MM:SS.fff`) pair into
+/// Modified Julian Date plus a normalized whole-second `YYYYMMDDHHMMSS` grouping key.
+pub(crate) fn parse_iso_date_time_to_mjd(date_str: &str, time_str: &str) -> Option<(f64, String)> {
+    let mut dp = date_str.trim().split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days_since_unix = days_from_civil(year, month, day);
+    if civil_from_days(days_since_unix) != (year, month, day) {
+        return None;
+    }
+
+    let mut tp = time_str.trim().split(':');
+    let hour: u32 = tp.next()?.parse().ok()?;
+    let min: u32 = tp.next()?.parse().ok()?;
+    let sec: f64 = tp.next()?.parse().ok()?;
+    if tp.next().is_some()
+        || hour >= 24
+        || min >= 60
+        || !sec.is_finite()
+        || !(0.0..60.0).contains(&sec)
+    {
+        return None;
+    }
+
+    let frac = (hour as f64 * 3600.0 + min as f64 * 60.0 + sec) / 86_400.0;
+    let mjd = UNIX_EPOCH_MJD + (days_since_unix as f64) + frac;
+    let sec_int = sec.floor() as u32;
+    let key = format!("{year:04}{month:02}{day:02}{hour:02}{min:02}{sec_int:02}");
+    Some((mjd, key))
+}
+
 /// Convert Modified Julian Date (MJD, epoch 1858-11-17 00:00:00 UTC) to ISO-8601 UTC string.
 pub fn mjd_to_utc_string(mjd: f64) -> String {
     if !mjd.is_finite() {
@@ -98,6 +133,28 @@ mod tests {
 
         for bad_mjd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20, -1e20] {
             assert_eq!(mjd_to_utc_string(bad_mjd), "invalid");
+        }
+
+        let (mjd_a, key_a) = parse_iso_date_time_to_mjd("2026-12-31", "01:00:02.100").unwrap();
+        let (mjd_b, key_b) = parse_iso_date_time_to_mjd("2026-12-31", "01:00:02.950").unwrap();
+        assert_eq!(key_a, "20261231010002");
+        assert_eq!(key_b, "20261231010002");
+        assert!(mjd_b > mjd_a);
+        assert!(parse_iso_date_time_to_mjd("2024-02-29", "23:59:59.5").is_some());
+
+        for (d, t) in [
+            ("2026-02-30", "01:00:00"),
+            ("2026-04-31", "01:00:00"),
+            ("2025-02-29", "01:00:00"),
+            ("2026-12-31", "01.5:00:00"),
+            ("2026-12-31", "01:02.5:00"),
+            ("2026-12-31", "24:00:00"),
+            ("2026-12-31", "00:60:00"),
+            ("2026-12-31", "00:00:60"),
+            ("2026-12-31", "00:00:NaN"),
+            ("2026-12-31", "00:00:-1"),
+        ] {
+            assert_eq!(parse_iso_date_time_to_mjd(d, t), None, "should reject ({d}, {t})");
         }
     }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -355,7 +356,7 @@ fn build_2d_slice_info(path: &Path, var_name: &str, y: usize, x: usize, h: usize
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_h5_u16_with(
+pub(crate) fn read_h5_u16_with(
     dataset: &H5Dataset,
     path: &Path,
     var_name: &str,
@@ -426,7 +427,38 @@ fn chunk_fits_cache(cache: &SharedBlockCache, dataset_height: usize, dataset_wid
     (ch.min(dataset_height).saturating_mul(cw.min(dataset_width)).saturating_mul(2) <= cache.budget_bytes()).then_some((ch, cw))
 }
 
-fn checked_chunk_block_idx(cy: usize, num_cx: usize, cx: usize) -> Result<u32> {
+/// Decode an entire 2D `u16` dataset into a host-endian `Vec<u16>` in a single pass,
+/// reinterpreting `RawU16` in-place when layout permits to avoid doubling peak memory.
+pub(crate) fn read_h5_full_u16(
+    dataset: &H5Dataset,
+    path: &Path,
+    var_name: &str,
+    expected_len: usize,
+) -> Result<Vec<u16>> {
+    let arr = dataset.read_array::<RawU16>().map_err(|e| h5_err(path, e))?;
+    if arr.len() != expected_len {
+        return Err(h5_err(
+            path,
+            format!("{var_name} read_array returned {} elements, expected {expected_len}", arr.len()),
+        ));
+    }
+    if arr.is_standard_layout() {
+        let (raw_vec, offset) = arr.into_raw_vec_and_offset();
+        let off = offset.unwrap_or(0);
+        if off == 0 && raw_vec.len() == expected_len {
+            let mut raw_vec = std::mem::ManuallyDrop::new(raw_vec);
+            // SAFETY: `RawU16` is `#[repr(transparent)]` over `u16`, so layout/alignment/size match.
+            let out = unsafe {
+                Vec::from_raw_parts(raw_vec.as_mut_ptr().cast::<u16>(), raw_vec.len(), raw_vec.capacity())
+            };
+            return Ok(out);
+        }
+        return Ok(raw_vec[off..off + expected_len].iter().map(|s| s.0).collect());
+    }
+    Ok(arr.iter().map(|s| s.0).collect())
+}
+
+pub(crate) fn checked_chunk_block_idx(cy: usize, num_cx: usize, cx: usize) -> Result<u32> {
     let linear = cy.checked_mul(num_cx).and_then(|v| v.checked_add(cx))
         .ok_or_else(|| ComposatError::Store(format!("HDF5 chunk index overflow: cy={cy}, num_cx={num_cx}, cx={cx}")))?;
     u32::try_from(linear).map_err(|_| ComposatError::Store(format!("HDF5 chunk index {linear} exceeds u32::MAX")))
@@ -448,7 +480,7 @@ pub(crate) struct Hdf5Part {
 }
 
 enum Hdf5DatasetHandle {
-    Direct { dataset: H5Dataset, name: &'static str },
+    Direct { dataset: H5Dataset, name: Cow<'static, str> },
     Pooled { pool: Arc<Hdf5FilePool>, dataset_path: String },
 }
 
@@ -486,7 +518,7 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
         calib: C,
         path: PathBuf,
         dataset: H5Dataset,
-        var_name: &'static str,
+        var_name: impl Into<Cow<'static, str>>,
         chunk_shape: Option<(usize, usize)>,
         ctx: &BandStoreContext,
     ) -> Self {
@@ -498,7 +530,7 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
         Self {
             meta,
             calib,
-            handle: Hdf5DatasetHandle::Direct { dataset, name: var_name },
+            handle: Hdf5DatasetHandle::Direct { dataset, name: var_name.into() },
             parts: vec![part],
             flip_y: false,
             is_complete_coverage: true,
@@ -550,7 +582,7 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
 
     fn cache_tag(&self) -> &str {
         match &self.handle {
-            Hdf5DatasetHandle::Direct { name, .. } => name,
+            Hdf5DatasetHandle::Direct { name, .. } => name.as_ref(),
             Hdf5DatasetHandle::Pooled { dataset_path, .. } => dataset_path.as_str(),
         }
     }

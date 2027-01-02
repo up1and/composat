@@ -1,4 +1,5 @@
 pub mod abi;
+pub mod agri;
 pub mod fci;
 pub(crate) mod hdf5_util;
 pub mod hsd;
