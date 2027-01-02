@@ -353,6 +353,7 @@ fn test_day_night_true_color_ir_and_geo_color_evaluation() {
         angles: Some(&angles),
         rayleigh: Some(&ray),
         enable_sharpen: false,
+        sharpen_ratio: 2,
         target_area: Some(&area),
         tile_origin: (0, 0),
         night_background: Some(&bg),

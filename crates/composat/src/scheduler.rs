@@ -180,6 +180,7 @@ struct TileEvalEnv<'a> {
     target_area: &'a AreaDefinition,
     rayleigh: Option<Arc<RayleighBandSet>>,
     enable_sharpen: bool,
+    sharpen_ratio: usize,
     night_background: Option<&'a NightBackground>,
     nir_wavelength_um: f64,
     sun_earth_distance_au: f64,
@@ -208,6 +209,7 @@ impl<'a> TileEvalEnv<'a> {
             angles: if self.requires_angles { angles_opt } else { None },
             rayleigh: self.rayleigh.as_deref(),
             enable_sharpen: self.enable_sharpen,
+            sharpen_ratio: self.sharpen_ratio,
             target_area: Some(self.target_area),
             tile_origin: (rect.x, rect.y),
             night_background: self.night_background,
@@ -347,9 +349,29 @@ impl TileScheduler {
             let is_analytic = rayleigh_set
                 .as_deref()
                 .is_some_and(RayleighBandSet::used_analytic_fallback);
-            let enable_sharpen = target.allow_sharpen
-                && target.recipe.sharpen_enabled()
-                && target_px_m <= 750.0;
+            let (enable_sharpen, sharpen_ratio) = if target.allow_sharpen && target.recipe.sharpen_enabled() {
+                let guide_res = target
+                    .recipe
+                    .sharpen_high_res_band()
+                    .and_then(|b| dataset.band_meta_for_resolution(b, target_res_m).ok())
+                    .map(|m| m.nominal_resolution_m);
+                let max_rgb_res = target
+                    .recipe
+                    .sharpen_rgb_bands()
+                    .iter()
+                    .filter_map(|b| dataset.band_meta_for_resolution(b, target_res_m).ok())
+                    .map(|m| m.nominal_resolution_m)
+                    .max();
+                match (guide_res, max_rgb_res) {
+                    (Some(g), Some(m)) if g > 0 && g < m && target_px_m <= (g as f64) * 1.5 => {
+                        let ratio = ((m as f64) / (g as f64)).round().max(2.0) as usize;
+                        (true, ratio)
+                    }
+                    _ => (false, 1),
+                }
+            } else {
+                (false, 1)
+            };
 
             used_analytic.push(is_analytic);
             sharpened.push(enable_sharpen);
@@ -361,6 +383,7 @@ impl TileScheduler {
                 target_area,
                 rayleigh: rayleigh_set,
                 enable_sharpen,
+                sharpen_ratio,
                 night_background: options.night_background.as_deref(),
                 nir_wavelength_um,
                 sun_earth_distance_au,
@@ -1429,5 +1452,158 @@ mod tests {
         let fine_vals = fine_px.lock().unwrap();
         assert_eq!(fine_vals.len(), 256);
         assert!(fine_vals.iter().all(|&v| v == 100.0));
+    }
+
+    #[test]
+    fn scheduler_gates_sharpening_by_resolution_and_computes_dynamic_ratio() {
+        use std::sync::Mutex;
+        use crate::enhancer::RgbEnhancement;
+        use crate::geo::{GeosProjection, SweepAxis};
+        use crate::modifier::{RayleighConfig, SunZenithConfig, SunZenithReducerConfig};
+        use crate::recipe::{SharpenSpec, TrueColorBandSpec, TrueColorGreenSpec, TrueColorSpec};
+
+        let make_geos_area = |name: &str, dim: usize, dx_rad: f64| {
+            let half = (dim as f64 - 1.0) * 0.5;
+            let geos = GeosProjection::from_fixed_grid(
+                105.0,
+                42_164.0,
+                6_378.137,
+                6_356.752_3,
+                -half * dx_rad,
+                half * dx_rad,
+                dx_rad,
+                dx_rad,
+                SweepAxis::Y,
+            )
+            .unwrap();
+            AreaDefinition::from_geos_grid(name, geos, dim, dim, 0).unwrap()
+        };
+
+        struct GridSource {
+            meta: BandMeta,
+            pixels: Vec<u16>,
+        }
+        impl BandSource for GridSource {
+            fn meta(&self) -> &BandMeta { &self.meta }
+            fn read_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
+                let sw = self.meta.area.width();
+                for r in 0..h {
+                    let s = (y + r) * sw + x;
+                    dst[r * w..(r + 1) * w].copy_from_slice(&self.pixels[s..s + w]);
+                }
+                Ok(())
+            }
+            fn build_calibrator(&self, _mode: CalibMode, _target: CalibrationTarget) -> Result<CalibrationLut> {
+                Ok(CalibrationLut::from_fn(self.meta.key.clone(), self.meta.quantity, |c| c as f32))
+            }
+        }
+
+        struct MapDs {
+            bands: Vec<(BandMeta, Vec<u16>)>,
+        }
+        impl SatelliteDataset for MapDs {
+            fn sensor(&self) -> SensorKind { SensorKind::Agri }
+            fn platform(&self) -> &str { "FY-4B" }
+            fn obs_time_midpoint_mjd(&self) -> f64 { 60_000.0 }
+            fn satellite_position(&self) -> SatellitePosition {
+                SatellitePosition { lon_deg: 105.0, lat_deg: 0.0, r_s_km: 42_164.0, r_eq_km: 6_378.137, r_pol_km: 6_356.752_3 }
+            }
+            fn available_bands(&self) -> Vec<BandKey> { self.bands.iter().map(|(m, _)| m.key.clone()).collect() }
+            fn band_meta(&self, band: &BandKey) -> Result<&BandMeta> {
+                self.bands.iter().find(|(m, _)| &m.key == band).map(|(m, _)| m).ok_or_else(|| ComposatError::BandNotFound(band.clone()))
+            }
+            fn open_band(&self, band: &BandKey, _ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+                let (m, p) = self.bands.iter().find(|(m, _)| &m.key == band).ok_or_else(|| ComposatError::BandNotFound(band.clone()))?;
+                Ok(Arc::new(GridSource { meta: m.clone(), pixels: p.clone() }))
+            }
+        }
+
+        struct CaptureRgb(Arc<Mutex<Vec<u8>>>);
+        impl ImageWriter for CaptureRgb {
+            fn write_tile(&mut self, _tx: usize, _ty: usize, _w: usize, _h: usize, data: &[u8]) -> Result<()> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> Result<()> { Ok(()) }
+        }
+
+        let area_500 = make_geos_area("a500", 4, 14e-6);
+        let area_1000 = make_geos_area("a1000", 2, 28e-6);
+        let area_2000 = make_geos_area("a2000", 1, 56e-6);
+        let make_meta = |k: &str, res_m: u32, area: &AreaDefinition| BandMeta {
+            key: BandKey::new(k),
+            area: area.clone(),
+            central_wavelength_um: 0.65,
+            nominal_resolution_m: res_m,
+            quantity: PhysicalQuantity::ReflectancePercent,
+        };
+
+        let mut c02_px = vec![10u16; 16];
+        c02_px[0] = 50; // spike at (0,0)
+        let recipe = CompositeRecipe {
+            name: "tc_mock".to_string(),
+            description: "tc mock".to_string(),
+            native_resolution_m: None,
+            calibration: CalibrationTarget::Physical,
+            kind: CompositeKind::TrueColor(TrueColorSpec {
+                red: TrueColorBandSpec { band: BandKey::new("C02"), modifiers: Vec::new() },
+                green: TrueColorGreenSpec::Single(TrueColorBandSpec { band: BandKey::new("C01"), modifiers: Vec::new() }),
+                blue: TrueColorBandSpec { band: BandKey::new("C01"), modifiers: Vec::new() },
+                atmosphere: "us-standard".to_string(),
+                sunz: SunZenithConfig::default(),
+                sunz_reducer: SunZenithReducerConfig::default(),
+                rayleigh: RayleighConfig::default(),
+                sharpen: SharpenSpec { enabled: true, high_res_band: BandKey::new("C02"), min_ratio: 0.0, max_ratio: 4.0, min_low_res_refl: 1e-3 },
+                enhancement: RgbEnhancement::PerChannel {
+                    red: ChannelStretch::new(0.0, 100.0, 1.0),
+                    green: ChannelStretch::new(0.0, 100.0, 1.0),
+                    blue: ChannelStretch::new(0.0, 100.0, 1.0),
+                },
+            }),
+        };
+        let opts = ScheduleOptions { format: PixelFormat::Rgb8 { nodata: 0 }, threads: 1, ..Default::default() };
+
+        // 1. Equal resolution (1000m guide, 1000m RGB) on 500m target -> skipped.
+        let ds_eq = Arc::new(MapDs {
+            bands: vec![
+                (make_meta("C02", 1000, &area_1000), vec![20; 4]),
+                (make_meta("C01", 1000, &area_1000), vec![20; 4]),
+            ],
+        });
+        let st_eq = BandStore::new(ds_eq, crate::store::BandStoreMode::auto());
+        let rep_eq = TileScheduler::render_composite(&st_eq, &recipe, &area_500, Box::new(CaptureRgb(Arc::new(Mutex::new(Vec::new())))), opts.clone()).unwrap();
+        assert!(!rep_eq.sharpened);
+
+        // 2. 500m guide + 1000m RGB on 500m target -> sharpened with ratio 2 (px (2,0) unaffected by (0,0) spike).
+        let ds_r2 = Arc::new(MapDs {
+            bands: vec![
+                (make_meta("C02", 500, &area_500), c02_px.clone()),
+                (make_meta("C01", 1000, &area_1000), vec![20; 4]),
+            ],
+        });
+        let st_r2 = BandStore::new(ds_r2, crate::store::BandStoreMode::auto());
+        let buf_r2 = Arc::new(Mutex::new(Vec::new()));
+        let rep_r2 = TileScheduler::render_composite(&st_r2, &recipe, &area_500, Box::new(CaptureRgb(Arc::clone(&buf_r2))), opts.clone()).unwrap();
+        assert!(rep_r2.sharpened);
+        let px_r2 = buf_r2.lock().unwrap();
+        assert_eq!(px_r2[2 * 3 + 2], px_r2[3 * 3 + 2]); // flat 2x2 block at (2,0) and (3,0)
+
+        // 3. 500m guide + 2000m RGB on 500m target -> sharpened with ratio 4 (px (2,0) dimmed by (0,0) spike).
+        let ds_r4 = Arc::new(MapDs {
+            bands: vec![
+                (make_meta("C02", 500, &area_500), c02_px),
+                (make_meta("C01", 2000, &area_2000), vec![20; 1]),
+            ],
+        });
+        let st_r4 = BandStore::new(ds_r4, crate::store::BandStoreMode::auto());
+        let buf_r4 = Arc::new(Mutex::new(Vec::new()));
+        let rep_r4 = TileScheduler::render_composite(&st_r4, &recipe, &area_500, Box::new(CaptureRgb(Arc::clone(&buf_r4))), opts.clone()).unwrap();
+        assert!(rep_r4.sharpened);
+        let px_r4 = buf_r4.lock().unwrap();
+        assert!(px_r4[2 * 3 + 2] < px_r2[2 * 3 + 2], "ratio=4 should dim (2,0) via shared 4x4 spike: r4={} vs r2={}", px_r4[2 * 3 + 2], px_r2[2 * 3 + 2]);
+
+        // 4. 500m guide + 1000m RGB on 1000m target -> skipped by target_px_m <= guide_res * 1.5.
+        let rep_coarse = TileScheduler::render_composite(&st_r2, &recipe, &area_1000, Box::new(CaptureRgb(Arc::new(Mutex::new(Vec::new())))), opts).unwrap();
+        assert!(!rep_coarse.sharpened);
     }
 }

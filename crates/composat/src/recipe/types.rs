@@ -360,6 +360,19 @@ impl CompositeRecipe {
             .map(|s| &s.sharpen.high_res_band)
     }
 
+    /// Distinct input bands forming the daytime RGB channels of a `TrueColor` or `DayNight` recipe
+    /// (excluding nighttime IR bands and any external sharpening guide band).
+    pub(crate) fn sharpen_rgb_bands(&self) -> Vec<BandKey> {
+        let Some(spec) = self.true_color() else {
+            return Vec::new();
+        };
+        let mut set = BTreeSet::new();
+        set.insert(spec.red.band.clone());
+        set.insert(spec.blue.band.clone());
+        spec.green.push_bands(&mut set);
+        set.into_iter().collect()
+    }
+
     /// Resolve the default native output resolution in meters using metadata from `dataset`.
     pub fn default_native_resolution_m_for(&self, dataset: &dyn SatelliteDataset) -> u32 {
         self.native_resolution_m.unwrap_or_else(|| {

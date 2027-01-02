@@ -182,7 +182,9 @@ impl<'a> TrueColorEval<'a> {
     }
 
     fn eval_sharpen(&self, scratch: &mut CompositeScratch) -> Result<()> {
-        if !self.ctx.enable_sharpen || !self.spec.sharpen.enabled { return Ok(()); }
+        if !self.ctx.enable_sharpen || !self.spec.sharpen.enabled || self.ctx.sharpen_ratio <= 1 {
+            return Ok(());
+        }
         let s = &self.spec.sharpen;
         if !s.min_ratio.is_finite()
             || !s.max_ratio.is_finite()
@@ -203,13 +205,14 @@ impl<'a> TrueColorEval<'a> {
             else if guide_band == &self.spec.blue.band { GuideChannel::Blue }
             else if matches!(&self.spec.green, TrueColorGreenSpec::Single(ch) if &ch.band == guide_band) { GuideChannel::Green }
             else { GuideChannel::External };
-        let lo_len = tw.div_ceil(2) * th.div_ceil(2);
+        let box_ratio = self.ctx.sharpen_ratio;
+        let lo_len = tw.div_ceil(box_ratio) * th.div_ceil(box_ratio);
         scratch.guide_low.resize(lo_len, f32::NAN);
         let lo = &mut scratch.guide_low[..lo_len];
         match guide_ch {
-            GuideChannel::Red => apply_ratio_sharpen(&scratch.r[..n], lo, [&mut scratch.g[..n], &mut scratch.b[..n]], tw, th, &self.spec.sharpen),
-            GuideChannel::Green => apply_ratio_sharpen(&scratch.g[..n], lo, [&mut scratch.r[..n], &mut scratch.b[..n]], tw, th, &self.spec.sharpen),
-            GuideChannel::Blue => apply_ratio_sharpen(&scratch.b[..n], lo, [&mut scratch.r[..n], &mut scratch.g[..n]], tw, th, &self.spec.sharpen),
+            GuideChannel::Red => apply_ratio_sharpen(&scratch.r[..n], lo, [&mut scratch.g[..n], &mut scratch.b[..n]], tw, th, box_ratio, &self.spec.sharpen),
+            GuideChannel::Green => apply_ratio_sharpen(&scratch.g[..n], lo, [&mut scratch.r[..n], &mut scratch.b[..n]], tw, th, box_ratio, &self.spec.sharpen),
+            GuideChannel::Blue => apply_ratio_sharpen(&scratch.b[..n], lo, [&mut scratch.r[..n], &mut scratch.g[..n]], tw, th, box_ratio, &self.spec.sharpen),
             GuideChannel::External => {
                 let raw_guide = require_band_plane(self.bands, guide_band, n)?;
                 let any_sunz = any_channel_has_mod(self.spec, ModifierKind::SunzCorrected);
@@ -251,7 +254,7 @@ impl<'a> TrueColorEval<'a> {
                 } else {
                     raw_guide
                 };
-                apply_ratio_sharpen(guide, lo, [&mut scratch.r[..n], &mut scratch.g[..n], &mut scratch.b[..n]], tw, th, &self.spec.sharpen);
+                apply_ratio_sharpen(guide, lo, [&mut scratch.r[..n], &mut scratch.g[..n], &mut scratch.b[..n]], tw, th, box_ratio, &self.spec.sharpen);
             }
         }
         Ok(())
@@ -377,6 +380,7 @@ mod tests {
             &guide,
             &mut lo,
             [&mut target],
+            2,
             2,
             2,
             &SharpenSpec { enabled: true, high_res_band: BandKey::new("B04"), min_ratio: 2.0, max_ratio: 1.0, min_low_res_refl: 1e-3 },

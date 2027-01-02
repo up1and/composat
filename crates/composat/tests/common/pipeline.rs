@@ -75,6 +75,7 @@ impl<'a> TestTileEnv<'a> {
             angles: Some(&self.angles),
             rayleigh: self.rayleigh,
             enable_sharpen: self.enable_sharpen,
+            sharpen_ratio: 2,
             target_area: None,
             tile_origin: (0, 0),
             night_background: None,

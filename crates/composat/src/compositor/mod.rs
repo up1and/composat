@@ -59,6 +59,7 @@ pub struct CompositeContext<'a> {
     pub angles: Option<&'a TileAngles>,
     pub rayleigh: Option<&'a RayleighBandSet>,
     pub enable_sharpen: bool,
+    pub sharpen_ratio: usize,
     pub target_area: Option<&'a AreaDefinition>,
     pub tile_origin: (usize, usize),
     pub night_background: Option<&'a NightBackground>,
@@ -71,7 +72,7 @@ impl Default for CompositeContext<'_> {
     fn default() -> Self {
         Self {
             tile_width: 0, tile_height: 0, angles: None, rayleigh: None, enable_sharpen: false,
-            target_area: None, tile_origin: (0, 0), night_background: None,
+            sharpen_ratio: 2, target_area: None, tile_origin: (0, 0), night_background: None,
             nir_wavelength_um: 3.885, sun_earth_distance_au: 1.0, guide_wavelength_um: None,
         }
     }
