@@ -26,7 +26,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
     write_synth_ir_bz2(&hsd_dir, "B07.DAT.bz2", 7, 3.885, w, h, &pixels);
     write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.407, w, h, &pixels);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
     let b13_key = composat::BandKey::new("B13");
     let b13_src =
         composat::store::BandStore::new(scene.dataset_arc(), composat::BandStoreMode::auto())
@@ -137,7 +137,7 @@ fn test_scene_render_single_bands_float32_and_gray8() {
 }
 
 #[test]
-fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
+fn test_scene_open_files_partial_segments_reprojected_parity() {
     let tmp = TempDir::new().unwrap();
     let hsd_dir = tmp.path().join("hsd");
     std::fs::create_dir_all(&hsd_dir).unwrap();
@@ -204,13 +204,13 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
     };
 
     let full_out = out_dir.join("full_crop.tif");
-    Scene::from_hsd_files(&seg_paths)
+    Scene::open_files(&seg_paths)
         .unwrap()
         .render("B13", &full_out, &render_opts)
         .unwrap();
 
     let partial_out = out_dir.join("partial_crop.tif");
-    Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[2].clone()])
+    Scene::open_files(&[seg_paths[1].clone(), seg_paths[2].clone()])
         .unwrap()
         .render("B13", &partial_out, &render_opts)
         .unwrap();
@@ -230,7 +230,7 @@ fn test_scene_from_hsd_files_partial_segments_reprojected_parity() {
     )
     .unwrap();
     let gap_out = out_dir.join("gap_s02_s04.tif");
-    Scene::from_hsd_files(&[seg_paths[1].clone(), seg_paths[3].clone()])
+    Scene::open_files(&[seg_paths[1].clone(), seg_paths[3].clone()])
         .unwrap()
         .render(
             "B13",
@@ -260,7 +260,7 @@ fn test_scene_render_cog_and_reject_stripped() {
     pixels[0] = 65534; // Space Mask
     crate::common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
 
     // Stripped + cog must fail before creating output file.
     let bad_out = out_dir.join("bad_stripped_cog.tif");
@@ -297,7 +297,7 @@ fn test_scene_render_pixel_format_auto() {
     let mut pixels = vec![1000u16; (w as usize) * (h as usize)];
     pixels[0] = 65534;
     crate::common::hsd::write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
 
     for (comp, name, opts, exp_ofmt, exp_pfmt) in [
         ("B13", "b13.tif", RenderOptions::default(), OutputFormat::GeoTiff, PixelFormat::Gray8 { nodata: 0 }),
@@ -336,7 +336,7 @@ fn test_scheduler_worker_compression_and_sparse_parity() {
         }
     }
     crate::common::hsd::write_synth_ir4_dir(&hsd_dir, w as u16, h as u16, &pixels);
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
 
     let tiled = TiffLayout::Tiled { tile_width: 32, tile_height: 32 };
     let stripped = TiffLayout::Stripped { rows_per_strip: 16 };
@@ -390,7 +390,7 @@ fn test_scene_native_resolution() {
     std::fs::create_dir_all(&hsd_dir).unwrap();
     crate::common::hsd::write_synth_ir4_dir(&hsd_dir, 16, 16, &vec![1000u16; 16 * 16]);
 
-    let ir_only = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let ir_only = Scene::open(&hsd_dir).unwrap();
     assert_eq!(ir_only.native_resolution("B13").unwrap(), 2000);
     assert_eq!(ir_only.native_resolution("ir_105").unwrap(), 2000);
     assert_eq!(ir_only.native_resolution("dust").unwrap(), 2000);
@@ -412,7 +412,7 @@ fn test_scene_native_resolution() {
         "[composites.dust_1k]\ntype = \"rgb_diff\"\nnative_resolution_m = 1000\nred = { expr = \"B15 - B13\", min = -4.0, max = 2.0 }\ngreen = { expr = \"B13 - B11\", min = 0.0, max = 15.0 }\nblue = { expr = \"B13\", min = 260.0, max = 290.0 }\n",
     )
     .unwrap();
-    let full = Scene::from_hsd_dir(&hsd_dir).unwrap().with_recipes_from_file(&custom_recipe).unwrap();
+    let full = Scene::open(&hsd_dir).unwrap().with_recipes_from_file(&custom_recipe).unwrap();
     assert_eq!((full.native_resolution("B03").unwrap(), full.native_resolution("true_color").unwrap(), full.native_resolution("dust_1k").unwrap()), (500, 500, 1000));
 }
 
@@ -469,7 +469,7 @@ fn test_scene_render_batch_fused_parity_and_coord_map_cache() {
     let opts_a_cog = RenderOptions { cog: true, ..opts_a.clone() };
     let opts_b = RenderOptions { target_area: Some(area_b), ..opts_a.clone() };
 
-    let batch_scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let batch_scene = Scene::open(&hsd_dir).unwrap();
     assert_eq!(batch_scene.coord_map_cache_stats(), CoordMapCacheStats { hits: 0, misses: 0 });
 
     let batch_jobs = vec![
@@ -497,7 +497,7 @@ fn test_scene_render_batch_fused_parity_and_coord_map_cache() {
     );
 
     // Bit-exact parity against fresh individual renders.
-    let ref_scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let ref_scene = Scene::open(&hsd_dir).unwrap();
     for (idx, (comp, opts)) in [
         ("dust", &opts_a_cog),
         ("ash", &opts_a),

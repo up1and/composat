@@ -239,7 +239,7 @@ fn test_scene_netcdf_render_parity_and_validation() {
     write_synth_ir_centered_bz2(dir.path(), "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2", 13, 10.4, w, h, &pixels);
     let out_dir = dir.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let scene = Scene::from_hsd_dir(dir.path()).unwrap();
+    let scene = Scene::open(dir.path()).unwrap();
 
     for (label, format) in [("float32", PixelFormat::Float32), ("gray8", PixelFormat::Gray8 { nodata: 0 }), ("rgb8", PixelFormat::Rgb8 { nodata: 0 }), ("rgba8", PixelFormat::Rgba8)] {
         let opts = RenderOptions { layout: TiffLayout::Tiled { tile_width: 16, tile_height: 16 }, format: format.into(), threads: 4, ..Default::default() };
@@ -283,6 +283,6 @@ fn test_scene_netcdf_render_parity_and_validation() {
         RenderOptions { output_format: Some(OutputFormat::NetCdf), compression: Compression::Zstd, ..Default::default() },
     ] {
         let bad_path = out_dir.join("bad.nc");
-        assert!(scene.validate("B13", &bad_opts).is_err() && scene.render("B13", &bad_path, &bad_opts).is_err() && !bad_path.exists());
+        assert!(scene.validate_for_path("B13", &bad_path, &bad_opts).is_err() && scene.render("B13", &bad_path, &bad_opts).is_err() && !bad_path.exists());
     }
 }

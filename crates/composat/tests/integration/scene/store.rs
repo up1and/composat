@@ -41,7 +41,7 @@ fn test_scene_reuses_bandstore_across_different_target_areas() {
     std::fs::create_dir_all(&out_dir).unwrap();
     write_synth_ir4_dir(&hsd_dir, 48, 48, &vec![1000u16; 48 * 48]);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
     let native = scene.dataset().band_meta(&composat::BandKey::new("B13")).unwrap().area.clone();
     let (geos, ext) = (native.projection_arc(), native.extent());
     let base_opts = RenderOptions { layout: TiffLayout::Tiled { tile_width: 32, tile_height: 32 }, compression: Compression::Deflate, format: PixelFormat::Rgba8.into(), threads: 2, ..Default::default() };
@@ -63,7 +63,7 @@ fn test_scene_reuses_bandstore_across_render_calls() {
     pixels[0] = 65534; // Space Mask
     write_synth_ir4_dir(&hsd_dir, w, h, &pixels);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
     let stripped = RenderOptions { layout: TiffLayout::Stripped { rows_per_strip: 16 }, compression: Compression::Deflate, format: PixelFormat::Rgba8.into(), threads: 2, ..Default::default() };
     let tiled = RenderOptions { layout: TiffLayout::Tiled { tile_width: 32, tile_height: 32 }, ..stripped.clone() };
 
@@ -126,7 +126,7 @@ fn test_auto_store_mode_forwards_spill_dir_and_lru_budget() {
     std::fs::create_dir_all(&out_dir).unwrap();
     assert!(!spill_dir.exists());
 
-    let scene = Scene::from_hsd_dir(dir.path()).unwrap().with_band_store(BandStoreMode::Auto { spill_dir: Some(spill_dir.clone()), lru_budget_bytes: 0 });
+    let scene = Scene::open(dir.path()).unwrap().with_band_store(BandStoreMode::Auto { spill_dir: Some(spill_dir.clone()), lru_budget_bytes: 0 });
     let opts = RenderOptions { layout: TiffLayout::Tiled { tile_width: 16, tile_height: 16 }, format: PixelFormat::Gray8 { nodata: 0 }.into(), ..Default::default() };
     let r1 = scene.render("B13", out_dir.join("r1.tif"), &opts).unwrap();
     let r2 = scene.render("B13", out_dir.join("r2.tif"), &opts).unwrap();
@@ -153,7 +153,7 @@ fn test_scene_persistent_mmap_cache_reuses_across_scenes_and_recovers_from_corru
     };
 
     // 1. Cold run populates persistent mmap cache without spilling.
-    let cold_scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
+    let cold_scene = Scene::open(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
     let cold_out = out_dir.join("dust_cold.tif");
     let r_cold = cold_scene.render("dust", &cold_out, &opts).unwrap();
     assert_eq!(
@@ -169,7 +169,7 @@ fn test_scene_persistent_mmap_cache_reuses_across_scenes_and_recovers_from_corru
     drop(cold_scene);
 
     // 2. Warm run on a brand-new Scene reuses mmap cache with bit-exact output.
-    let warm_scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
+    let warm_scene = Scene::open(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
     let warm_out = out_dir.join("dust_warm.tif");
     let r_warm = warm_scene.render("dust", &warm_out, &opts).unwrap();
     assert_eq!(
@@ -204,7 +204,7 @@ fn test_scene_persistent_mmap_cache_reuses_across_scenes_and_recovers_from_corru
     corrupted[64] ^= 0xff;
     std::fs::write(&cache_files[0], corrupted).unwrap();
 
-    let heal_scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
+    let heal_scene = Scene::open(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
     let heal_out = out_dir.join("dust_heal.tif");
     let r_heal = heal_scene.render("dust", &heal_out, &opts).unwrap();
     assert_eq!(
@@ -222,7 +222,7 @@ fn test_scene_persistent_mmap_cache_reuses_across_scenes_and_recovers_from_corru
     let mut changed_pixels: Vec<u16> = (0..(w as usize * h as usize)).map(|i| (1000 + (i * 97) % 1500) as u16).collect();
     changed_pixels[0] = 65534;
     write_synth_ir_bz2(&hsd_dir, "B13.DAT.bz2", 13, 10.4, w, h, &changed_pixels);
-    let stale_scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
+    let stale_scene = Scene::open(&hsd_dir).unwrap().with_cache_dir(&cache_dir);
     let stale_out = out_dir.join("dust_stale.tif");
     let r_stale = stale_scene.render("dust", &stale_out, &opts).unwrap();
     assert!(r_stale.store_stats.segments_decompressed >= 1);
@@ -234,10 +234,10 @@ fn test_scene_persistent_mmap_cache_reuses_across_scenes_and_recovers_from_corru
 fn test_scene_validate_for_path_infers_output_format() {
     let dir = TempDir::new().unwrap();
     write_synth_ir_bz2(dir.path(), "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2", 13, 10.4, 32, 32, &vec![1000u16; 32 * 32]);
-    let scene = Scene::from_hsd_dir(dir.path()).unwrap();
+    let scene = Scene::open(dir.path()).unwrap();
     let base = RenderOptions { output_format: None, layout: TiffLayout::Tiled { tile_width: 16, tile_height: 16 }, ..Default::default() };
     let f32_opts = RenderOptions { format: PixelFormat::Float32.into(), ..base.clone() };
-    assert!(scene.validate("B13", &f32_opts).is_ok());
+    assert!(scene.validate_for_path("B13", "out.tif", &f32_opts).is_ok());
 
     for (path, opts, ok) in [
         ("out.tif", base.clone(), true),

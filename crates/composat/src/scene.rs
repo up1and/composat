@@ -29,7 +29,7 @@ use crate::writer::{
     DEFAULT_PNG_STRIP_ROWS, MAX_WEBP_DIMENSION,
 };
 
-/// Rendering options for `Scene::render` and `Scene::validate`.
+/// Rendering options for `Scene::render` and `Scene::validate_for_path`.
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
     /// Target projection/grid area. `None` uses the composite's native GEOS grid.
@@ -367,16 +367,16 @@ impl Scene {
         let p = path.as_ref();
         if p.is_dir() {
             if is_hsd_dir(p) {
-                return Self::from_hsd_dir(p);
+                return Self::from_dataset(Arc::new(HsdDataset::from_dir(p)?));
             }
             if is_abi_dir(p) {
-                return Self::from_abi_dir(p);
+                return Self::from_dataset(Arc::new(AbiDataset::from_dir(p)?));
             }
             if is_fci_dir(p) {
-                return Self::from_fci_dir(p);
+                return Self::from_dataset(Arc::new(FciDataset::from_dir(p)?));
             }
             if is_agri_dir(p) {
-                return Self::from_agri_dir(p);
+                return Self::from_dataset(Arc::new(AgriDataset::from_dir(p)?));
             }
         } else if p.is_file() {
             return Self::open_files(&[p.to_path_buf()]);
@@ -402,43 +402,11 @@ impl Scene {
             }
         }
         match first {
-            SensorKind::Ahi => Self::from_hsd_files(paths),
-            SensorKind::Abi => Self::from_abi_files(paths),
-            SensorKind::Fci => Self::from_fci_files(paths),
-            SensorKind::Agri => Self::from_agri_files(paths),
+            SensorKind::Ahi => Self::from_dataset(Arc::new(HsdDataset::from_paths(paths)?)),
+            SensorKind::Abi => Self::from_dataset(Arc::new(AbiDataset::from_files(paths)?)),
+            SensorKind::Fci => Self::from_dataset(Arc::new(FciDataset::from_files(paths)?)),
+            SensorKind::Agri => Self::from_dataset(Arc::new(AgriDataset::from_files(paths)?)),
         }
-    }
-
-    pub fn from_hsd_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::from_dataset(Arc::new(HsdDataset::from_dir(dir)?))
-    }
-
-    pub fn from_hsd_files(paths: &[PathBuf]) -> Result<Self> {
-        Self::from_dataset(Arc::new(HsdDataset::from_paths(paths)?))
-    }
-
-    pub fn from_abi_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::from_dataset(Arc::new(AbiDataset::from_dir(dir)?))
-    }
-
-    pub fn from_abi_files(paths: &[PathBuf]) -> Result<Self> {
-        Self::from_dataset(Arc::new(AbiDataset::from_files(paths)?))
-    }
-
-    pub fn from_fci_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::from_dataset(Arc::new(FciDataset::from_dir(dir)?))
-    }
-
-    pub fn from_fci_files(paths: &[PathBuf]) -> Result<Self> {
-        Self::from_dataset(Arc::new(FciDataset::from_files(paths)?))
-    }
-
-    pub fn from_agri_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::from_dataset(Arc::new(AgriDataset::from_dir(dir)?))
-    }
-
-    pub fn from_agri_files(paths: &[PathBuf]) -> Result<Self> {
-        Self::from_dataset(Arc::new(AgriDataset::from_files(paths)?))
     }
 
     pub fn from_dataset(dataset: Arc<dyn SatelliteDataset>) -> Result<Self> {
@@ -645,21 +613,6 @@ impl Scene {
         options
             .output_format
             .map_or_else(|| OutputFormat::from_path(output_path), Ok)
-    }
-
-    /// Validate a composite render request without opening any output file.
-    ///
-    /// When `options.output_format` is `None`, this defaults to `OutputFormat::GeoTiff`.
-    /// Callers inferring the container format from an output file extension should use
-    /// [`validate_for_path`](Self::validate_for_path) so container-specific rules match
-    /// [`render`](Self::render).
-    ///
-    /// Also warms the `Scene`-level Rayleigh LUT cache so a subsequent [`render`](Self::render)
-    /// call does not reload `.rlut` files from disk.
-    pub fn validate(&self, composite: &str, options: &RenderOptions) -> Result<()> {
-        let output_format = options.output_format.unwrap_or(OutputFormat::GeoTiff);
-        ValidatedRenderPlan::build(self, composite, options, output_format)?;
-        Ok(())
     }
 
     /// Validate a composite render request against `output_path` without opening any output file.

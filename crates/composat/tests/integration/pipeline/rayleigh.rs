@@ -259,7 +259,7 @@ fn test_scene_caches_rayleigh_luts_and_reuses_across_calls() {
 
     write_synth_vnir4_and_rluts(&hsd_dir, &lut_dir, w_lo, &b01, &b02, &b03, &b04);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_lut_dir(&lut_dir);
+    let scene = Scene::open(&hsd_dir).unwrap().with_lut_dir(&lut_dir);
     let base_opts = RenderOptions {
         layout: TiffLayout::Tiled {
             tile_width: 32,

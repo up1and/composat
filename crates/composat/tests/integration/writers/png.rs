@@ -79,7 +79,7 @@ fn test_scene_png_render_parity_and_validation() {
     write_synth_ir_centered_bz2(dir.path(), "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2", 13, 10.4, w, h, &pixels);
     let out_dir = dir.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let scene = Scene::from_hsd_dir(dir.path()).unwrap();
+    let scene = Scene::open(dir.path()).unwrap();
 
     // Tiled RenderOptions adapt to stripped PNG and match GeoTIFF pixel-for-pixel.
     let tif_opts = RenderOptions { layout: TiffLayout::Tiled { tile_width: 16, tile_height: 16 }, format: PixelFormat::Rgba8.into(), threads: 4, ..Default::default() };
@@ -112,8 +112,8 @@ fn test_scene_png_render_parity_and_validation() {
         ("bad_f32.png", RenderOptions { output_format: Some(OutputFormat::Png), format: PixelFormat::Float32.into(), ..Default::default() }),
         ("bad_cog.png", RenderOptions { output_format: Some(OutputFormat::Png), cog: true, ..Default::default() }),
     ] {
-        assert!(scene.validate("B13", &opts).is_err(), "{name}");
         let p = out_dir.join(name);
+        assert!(scene.validate_for_path("B13", &p, &opts).is_err(), "{name}");
         assert!(scene.render("B13", &p, &opts).is_err() && !p.exists(), "{name}");
     }
     let unknown_ext = out_dir.join("bad.unknown");

@@ -108,7 +108,7 @@ fn test_true_color_hybrid_green_and_ratio_sharpening_end_to_end() {
 
     write_synth_vnir4_and_rluts(&hsd_dir, &lut_dir, w_lo, &b01, &b02, &b03, &b04);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap().with_lut_dir(&lut_dir);
+    let scene = Scene::open(&hsd_dir).unwrap().with_lut_dir(&lut_dir);
 
     // 1. 500 m true_color -> uses .rlut and enables RatioSharpenedRGB.
     let out_500 = out_dir.join("tc_500.tif");
@@ -181,7 +181,7 @@ enhancement = { kind = "linear", min = 0.0, max = 100.0, gamma = 1.0 }
 "#,
     )
     .unwrap();
-    let scene_no_lut = Scene::from_hsd_dir(&hsd_dir)
+    let scene_no_lut = Scene::open(&hsd_dir)
         .unwrap()
         .with_recipes_from_file(&raw_recipe_path)
         .unwrap();
@@ -240,7 +240,7 @@ fn test_sunz_reducer_and_natural_color_blue_sharpening() {
     write_synth_vnir_bz2(&hsd_dir, "B04.DAT.bz2", 4, 0.8639, 32, 32, 40_932_550, 16.5, &b04);
     write_synth_vnir_bz2(&hsd_dir, "B05.DAT.bz2", 5, 1.6100, 32, 32, 40_932_550, 16.5, &b05);
 
-    let scene = Scene::from_hsd_dir(&hsd_dir).unwrap();
+    let scene = Scene::open(&hsd_dir).unwrap();
     let out_nat = out_dir.join("natural_color.tif");
     let rep = scene
         .render(

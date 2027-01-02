@@ -86,7 +86,7 @@ fn test_scene_webp_render_parity_and_validation() {
     write_synth_ir_centered_bz2(dir.path(), "HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2", 13, 10.4, w, h, &pixels);
     let out_dir = dir.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let scene = Scene::from_hsd_dir(dir.path()).unwrap();
+    let scene = Scene::open(dir.path()).unwrap();
 
     for (label, format, expect_alpha) in [("rgba8", PixelFormat::Rgba8, true), ("rgb8", PixelFormat::Rgb8 { nodata: 0 }, false)] {
         let opts = RenderOptions { layout: TiffLayout::Tiled { tile_width: 16, tile_height: 16 }, format: format.into(), threads: 4, ..RenderOptions::default() };
@@ -116,9 +116,9 @@ fn test_scene_webp_render_parity_and_validation() {
         ("bad_cog.webp", RenderOptions { output_format: Some(OutputFormat::Webp), cog: true, ..Default::default() }, None),
         ("bad_huge.webp", RenderOptions { output_format: Some(OutputFormat::Webp), target_area: Some(huge), ..Default::default() }, Some("16383")),
     ] {
-        let err = scene.validate("B13", &opts).err().expect(name);
-        if let Some(sub) = substr { assert!(err.to_string().contains(sub), "{name}: {err}"); }
         let p = out_dir.join(name);
+        let err = scene.validate_for_path("B13", &p, &opts).err().expect(name);
+        if let Some(sub) = substr { assert!(err.to_string().contains(sub), "{name}: {err}"); }
         assert!(scene.render("B13", &p, &opts).is_err() && !p.exists(), "{name}");
     }
 }
