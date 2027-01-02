@@ -14,7 +14,7 @@ use crate::reader::abi::{is_abi_dir, is_abi_file, AbiDataset};
 use crate::reader::agri::{is_agri_dir, is_agri_file, AgriDataset};
 use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
 use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
-use crate::reader::{BandAccessPattern, SatelliteDataset};
+use crate::reader::SatelliteDataset;
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{CoordMapCacheStats, ResampleMethod, TileCoordMapCache};
 use crate::scheduler::{
@@ -542,22 +542,10 @@ impl Scene {
         self.cached_store.lock().ok().and_then(|g| g.as_ref().map(|s| s.stats())).unwrap_or_default()
     }
 
-    fn resolve_store_mode(&self) -> BandStoreMode {
-        match &self.store_mode {
-            BandStoreMode::Auto { spill_dir, lru_budget_bytes } => match self.dataset.access_pattern() {
-                BandAccessPattern::RandomChunks => BandStoreMode::ChunkCached { lru_budget_bytes: *lru_budget_bytes },
-                BandAccessPattern::SequentialSegments => BandStoreMode::SpillBacked { spill_dir: spill_dir.clone(), lru_budget_bytes: *lru_budget_bytes },
-            },
-            other => other.clone(),
-        }
-    }
-
     fn cog_spool_dir(&self) -> Option<&Path> {
         match &self.store_mode {
             BandStoreMode::Auto { spill_dir, .. }
-            | BandStoreMode::SpillBacked { spill_dir, .. }
             | BandStoreMode::MemoryBounded { spill_dir, .. } => spill_dir.as_deref(),
-            BandStoreMode::ChunkCached { .. } => None,
         }
     }
 
@@ -600,7 +588,7 @@ impl Scene {
         }
         let store = Arc::new(BandStore::with_cache_dir_and_limit(
             Arc::clone(&self.dataset),
-            self.resolve_store_mode(),
+            self.store_mode.clone(),
             self.cache_dir.clone(),
             self.max_cache_bytes,
         ));

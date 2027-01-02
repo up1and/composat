@@ -187,7 +187,7 @@ Use `--format gray8` / `--format float32` for explicit single-band output, `--fo
 
 ### Verification Subcommands
 
-- `composat verify-read -i <dir> -b <band> [--mode auto|spill|memory|chunk-cached] [--strip-rows 256] [--memory-limit-mb 512] [--spill-dir <dir>] [--cache-dir <dir>] [--repeat]`: Verify single-band reading, calibration stats, cache reuse, and throughput.
+- `composat verify-read -i <dir> -b <band> [--mode auto|memory] [--strip-rows 256] [--memory-limit-mb 512] [--spill-dir <dir>] [--cache-dir <dir>] [--repeat]`: Verify single-band reading, calibration stats, cache reuse, and throughput.
 - `composat verify-geo -i <dir> [-b <band>] [--proj ...] [--extent ...] [--bbox ...] [--size ...] [--method bilinear]`: Verify GEOS round-trip accuracy, viewing angles, and tiled resampling.
 
 ## Built-in Composites

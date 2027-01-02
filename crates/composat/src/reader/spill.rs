@@ -174,7 +174,7 @@ impl TieredU16Slot {
                 return Ok(());
             }
         } else if let Some(reservation) = ring.try_reserve(&self.stats, data_bytes)? {
-            // 3. Default Auto/SpillBacked FIFO SegmentRing.
+            // 3. Default Auto FIFO SegmentRing.
             let data: Arc<[u16]> = decoder.decode_full()?.into();
             self.stats.record_segment_decompressed();
             {

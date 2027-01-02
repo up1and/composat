@@ -19,7 +19,7 @@ use crate::reader::{BandAccessPattern, BandSource, SatelliteDataset};
 /// Default block height (in rows) for random-access LRU caching of sequential segments.
 pub const CACHE_BLOCK_ROWS: usize = 64;
 
-/// Default LRU budget (512 MiB) for `SpillBacked`, `ChunkCached`, and `Auto` random reads.
+/// Default LRU budget (512 MiB) for `Auto` random reads (and default fallback budget).
 pub const DEFAULT_LRU_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Convert a memory limit in MiB to bytes, rejecting `usize` overflow.
@@ -64,14 +64,11 @@ pub struct TieredBacking {
 /// Adaptive storage strategy for `BandStore`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BandStoreMode {
-    /// Use `SpillBacked` for sequential-segment datasets (HSD) and `ChunkCached` for random-chunk datasets.
+    /// Adaptive mode: bounded `SegmentRing` + temporary spill for sequential-segment/monolithic-chunk
+    /// datasets (HSD, FY-4B AGRI) and single-flight LRU `SharedBlockCache` for random-chunk datasets (ABI, FCI).
     Auto { spill_dir: Option<PathBuf>, lru_budget_bytes: usize },
-    /// Decompress sequential compressed segments once to a temporary file and serve random reads via LRU.
-    SpillBacked { spill_dir: Option<PathBuf>, lru_budget_bytes: usize },
     /// Prefer keeping decompressed `u16` segments in RAM up to `max_memory_bytes`, spilling overflow to disk.
     MemoryBounded { max_memory_bytes: usize, spill_dir: Option<PathBuf> },
-    /// Directly cache decoded random-access chunks (e.g. HDF5 2D chunks) in the shared LRU cache without spilling.
-    ChunkCached { lru_budget_bytes: usize },
 }
 
 impl BandStoreMode {
@@ -89,29 +86,16 @@ impl BandStoreMode {
         let budget = memory_bytes.unwrap_or(DEFAULT_LRU_BUDGET_BYTES);
         match Self::from_str(mode)? {
             Self::Auto { .. } => Ok(Self::Auto { spill_dir, lru_budget_bytes: budget }),
-            Self::SpillBacked { .. } => Ok(Self::SpillBacked { spill_dir, lru_budget_bytes: budget }),
             Self::MemoryBounded { .. } => Ok(Self::MemoryBounded { max_memory_bytes: budget, spill_dir }),
-            Self::ChunkCached { .. } if spill_dir.is_some() => {
-                Err("store_mode='chunk_cached' cannot be combined with spill_dir".to_string())
-            }
-            Self::ChunkCached { .. } => Ok(Self::ChunkCached { lru_budget_bytes: budget }),
         }
     }
 
     pub(crate) fn resolve_backing(&self, pattern: BandAccessPattern) -> TieredBacking {
         match self {
-            Self::Auto { spill_dir, lru_budget_bytes }
-            | Self::SpillBacked { spill_dir, lru_budget_bytes } => TieredBacking {
+            Self::Auto { spill_dir, lru_budget_bytes } => TieredBacking {
                 in_memory_budget_bytes: 0,
                 lru_budget_bytes: *lru_budget_bytes,
                 spill_dir: spill_dir.clone(),
-                cache_dir: None,
-                max_cache_bytes: None,
-            },
-            Self::ChunkCached { lru_budget_bytes } => TieredBacking {
-                in_memory_budget_bytes: 0,
-                lru_budget_bytes: *lru_budget_bytes,
-                spill_dir: None,
                 cache_dir: None,
                 max_cache_bytes: None,
             },
@@ -136,10 +120,8 @@ impl FromStr for BandStoreMode {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "auto" => Ok(Self::auto()),
-            "spill" | "spill_backed" => Ok(Self::SpillBacked { spill_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
             "memory" | "memory_bounded" => Ok(Self::MemoryBounded { max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES, spill_dir: None }),
-            "chunk_cached" => Ok(Self::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
-            other => Err(format!("unsupported store_mode '{other}' (expected auto, spill, memory, or chunk_cached)")),
+            other => Err(format!("unsupported store_mode '{other}' (expected auto or memory)")),
         }
     }
 }
@@ -436,7 +418,7 @@ impl SegmentRing {
 }
 
 /// Split the `lru_budget_bytes` budget between the bounded `SegmentRing` and `SharedBlockCache`
-/// for `Auto`/`SpillBacked` sequential-segment datasets.
+/// for `Auto` sequential-segment datasets.
 pub(crate) fn segment_ring_and_cache_budgets(
     backing: &TieredBacking,
     pattern: BandAccessPattern,
@@ -1180,7 +1162,7 @@ mod tests {
     fn open_band_runs_different_bands_concurrently_and_deduplicates_same_band() {
         let ds = Arc::new(MockDataset::new(BandAccessPattern::RandomChunks, &["B01", "B02", "B03", "B04"], Some(Arc::new(std::sync::Barrier::new(2)))));
         *ds.fail_once.lock().unwrap() = Some(BandKey::new("B04"));
-        let store = Arc::new(BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::ChunkCached { lru_budget_bytes: 0 }));
+        let store = Arc::new(BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 }));
 
         let (s1, s2) = (Arc::clone(&store), Arc::clone(&store));
         let t1 = std::thread::spawn(move || s1.open_band(&BandKey::new("B01")).unwrap());
@@ -1451,7 +1433,7 @@ mod tests {
     #[test]
     fn store_stats_reports_block_cache_bytes_and_chunks_decompressed() {
         let ds = Arc::new(MockDataset::new(BandAccessPattern::RandomChunks, &["B01"], None));
-        let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 1024 * 1024 });
+        let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 1024 * 1024 });
         let key = BlockCacheKey { band_slot: 0, part_idx: 0, block_idx: 0 };
         let _ = store.cache.get_or_load(key, || {
             store.stats.record_chunk_decompressed();
@@ -1526,7 +1508,7 @@ mod tests {
             })
             .collect();
         let ds = Arc::new(MultiResMockDataset { variants, opened: Mutex::new(Vec::new()) });
-        let store = BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
+        let store = BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 });
 
         let s_default = store.open_band(&c02).unwrap();
         let s_501 = store.open_band_for_resolution(&c02, 501).unwrap();

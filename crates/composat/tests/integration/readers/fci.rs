@@ -98,7 +98,8 @@ fn test_synthetic_fci_calibration_flip_dual_gain_and_recipes() {
     // Read North-up raster through BandStore and verify vertical flip, gap -> NaN, and LRU hits.
     let store = BandStore::new(
         ds.clone(),
-        BandStoreMode::ChunkCached {
+        BandStoreMode::Auto {
+            spill_dir: None,
             lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
         },
     );
@@ -216,7 +217,7 @@ fn test_real_meteosat12_fci_dataset_if_present() {
     let ext = ir105_meta.area.extent();
     assert!((ext[0] + 5_568_000.0).abs() < 1500.0 && (ext[2] - 5_568_000.0).abs() < 1500.0);
 
-    let store = BandStore::new(scene.dataset_arc(), BandStoreMode::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES });
+    let store = BandStore::new(scene.dataset_arc(), BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES });
     // Empirical East/West sunlit orientation check on vis_06 at 09:00 UTC in northern subtropics.
     // East (Arabia/East Africa, x~8500..9000) is in bright mid-morning sun;
     // far West (Atlantic, x~1500..2000) is near the morning terminator and much dimmer.
@@ -323,7 +324,7 @@ fn test_fci_signed_fill_value_incomplete_coverage() {
     assert_eq!(entry.fill_value_u16, (-32_768_i16) as u16);
     assert!(!entry.is_complete_coverage);
 
-    let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
+    let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 });
     let src = store.open_band(&key).unwrap();
     let lut = src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical).unwrap();
 

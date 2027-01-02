@@ -147,7 +147,7 @@ proptest! {
             meta: meta.clone(),
             source: Arc::new(ConstSource { meta }),
         });
-        let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
+        let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 });
         let reg = RecipeRegistry::builtin().unwrap();
         let recipe = reg.resolve_for_dataset("B13", store.dataset()).unwrap();
 
@@ -195,7 +195,7 @@ proptest! {
             meta: meta.clone(),
             source: Arc::new(ConstSource { meta }),
         });
-        let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
+        let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 });
         let reg = RecipeRegistry::builtin().unwrap();
         let recipe = reg.resolve_for_dataset("B13", store.dataset()).unwrap();
 
@@ -248,6 +248,10 @@ fn store_mode_parse_rejects_invalid_option_combos() {
     assert!(BandStoreMode::parse_with_options("streaming", None, None).is_err());
     assert!(BandStoreMode::parse_with_options("streaming", Some(1024), None).is_err());
     assert!(BandStoreMode::parse_with_options("streaming", None, Some("spill".into())).is_err());
+    assert!(BandStoreMode::parse_with_options("spill", None, None).is_err());
+    assert!(BandStoreMode::parse_with_options("spill_backed", None, Some("spill".into())).is_err());
+    assert!(BandStoreMode::parse_with_options("chunk_cached", None, None).is_err());
     assert!(BandStoreMode::parse_with_options("chunk_cached", None, Some("spill".into())).is_err());
     assert!(BandStoreMode::parse_with_options("auto", Some(1024), Some("spill".into())).is_ok());
+    assert!(BandStoreMode::parse_with_options("memory", Some(1024), Some("spill".into())).is_ok());
 }

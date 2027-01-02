@@ -243,7 +243,7 @@ proptest! {
             meta: meta.clone(),
             source: Arc::new(MemBandSource { meta, data: data.clone(), fill }),
         });
-        let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
+        let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 });
         let resampler = BandResampler::new(&store, &key, CalibMode::Nominal).unwrap();
         let mut scratch = ResampleScratch::new();
         let mut got = vec![0.0_f32; dw * dh];

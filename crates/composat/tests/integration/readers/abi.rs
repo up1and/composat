@@ -142,7 +142,8 @@ fn test_synthetic_abi_calibration_chunk_cache_and_recipes() {
 
     let store = BandStore::new(
         Arc::clone(&ds),
-        BandStoreMode::ChunkCached {
+        BandStoreMode::Auto {
+            spill_dir: None,
             lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES,
         },
     );
@@ -303,7 +304,7 @@ fn test_abi_filters_netcdf_fill_sentinels_for_calibration_scalars() {
     );
 
     let ds = Arc::new(AbiDataset::from_files(&[c02_path, c13_path]).expect("open ABI files"));
-    let store = BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::ChunkCached { lru_budget_bytes: 8 * 1024 * 1024 });
+    let store = BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 8 * 1024 * 1024 });
 
     let c02_key = BandKey::new("C02");
     assert_eq!(ds.band_meta(&c02_key).unwrap().quantity, PhysicalQuantity::ReflectancePercent);
@@ -332,7 +333,7 @@ fn test_abi_discovery_requires_valid_bc1_bc2_for_planck_classification() {
         let ds = Arc::new(AbiDataset::from_files(&[p]).unwrap());
         let c02 = BandKey::new("C02");
         assert_eq!(ds.band_meta(&c02).unwrap().quantity, PhysicalQuantity::ReflectancePercent);
-        let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 8 * 1024 * 1024 });
+        let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 8 * 1024 * 1024 });
         let lut = store.open_band(&c02).unwrap().build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical).unwrap();
         assert!((lut.calibrate_pixel(100) - 10.0).abs() < 1e-4);
     }
@@ -346,7 +347,7 @@ fn test_abi_discovery_requires_valid_bc1_bc2_for_planck_classification() {
     let ds = Arc::new(AbiDataset::from_files(&[c13_path]).unwrap());
     let c13 = BandKey::new("C13");
     assert_eq!(ds.band_meta(&c13).unwrap().quantity, PhysicalQuantity::BrightnessTemperatureK);
-    let store = BandStore::new(ds, BandStoreMode::ChunkCached { lru_budget_bytes: 8 * 1024 * 1024 });
+    let store = BandStore::new(ds, BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 8 * 1024 * 1024 });
     let src = store.open_band(&c13).unwrap();
     assert!(src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Radiance).is_ok());
     let err = src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical).err().unwrap().to_string();

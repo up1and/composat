@@ -178,7 +178,7 @@ mod tests {
         // 2. Tiny LRU budget (64 B < 512 B raster) forces SpillFile fallback without failing.
         let store_spill = BandStore::new(
             Arc::clone(&ds) as Arc<dyn SatelliteDataset>,
-            BandStoreMode::SpillBacked { spill_dir: Some(dir.path().join("spill")), lru_budget_bytes: 64 },
+            BandStoreMode::Auto { spill_dir: Some(dir.path().join("spill")), lru_budget_bytes: 64 },
         );
         let mut buf = vec![0u16; 7 * 9];
         store_spill.read_rect(&c13, 3, 2, 7, 9, &mut buf).unwrap();
@@ -215,7 +215,7 @@ mod tests {
         let ds_mixed = Arc::new(AgriDataset::from_files(&[p4000, p2000]).unwrap());
         let store_evict = BandStore::new(
             ds_mixed as Arc<dyn SatelliteDataset>,
-            BandStoreMode::SpillBacked { spill_dir: Some(evict_dir.path().join("spill")), lru_budget_bytes: 256 },
+            BandStoreMode::Auto { spill_dir: Some(evict_dir.path().join("spill")), lru_budget_bytes: 256 },
         );
         let mut small_buf = vec![0u16; 64];
         store_evict.read_rect(&c13, 0, 0, 8, 8, &mut small_buf).unwrap();

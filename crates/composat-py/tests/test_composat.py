@@ -202,6 +202,8 @@ class ComposatBindingTest(unittest.TestCase):
             {"store_mode": "bogus"},
             {"store_mode": "streaming", "memory_mb": 16},
             {"store_mode": "streaming", "spill_dir": "/tmp/s"},
+            {"store_mode": "spill"},
+            {"store_mode": "chunk_cached"},
             {"store_mode": "chunk_cached", "spill_dir": "/tmp/s"},
         ):
             with self.assertRaises(ValueError):
@@ -294,7 +296,7 @@ class ComposatBindingTest(unittest.TestCase):
             scene.clear_cache()
             self.assertEqual(scene.store_stats().segments_decompressed, 0)
 
-            # Default store_mode="auto" with stripped native GEOS reuses SpillBacked cache across render() calls.
+            # Default store_mode="auto" with stripped native GEOS reuses tiered spill cache across render() calls.
             auto_scene = composat.Scene.open([hsd_path])
             s1 = auto_scene.render("B13", root / "auto_s1.tif", stripped_rows=16, format="gray8")
             s2 = auto_scene.render("B13", root / "auto_s2.tif", stripped_rows=16, format="gray8")
@@ -302,7 +304,7 @@ class ComposatBindingTest(unittest.TestCase):
             self.assertEqual(s2.store_stats.segments_decompressed, 0)
             self.assertEqual(auto_scene.store_stats().segments_decompressed, 1)
 
-            # Default store_mode="auto" forwards spill_dir and memory_mb to SpillBacked.
+            # Default store_mode="auto" forwards spill_dir and memory_mb.
             auto_spill = root / "auto_spill"
             auto_zero = composat.Scene.open([hsd_path], memory_mb=0, spill_dir=auto_spill)
             az1 = auto_zero.render("B13", root / "az1.tif", target_area=area, tile_size=16, format="gray8")

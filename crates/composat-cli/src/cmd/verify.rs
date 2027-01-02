@@ -7,7 +7,7 @@ use composat::band::CalibrationTarget;
 use composat::geo::{
     compute_tile_angles, pixel_angles, solar_position_from_mjd, DEFAULT_ANGLE_COARSE_STEP,
 };
-use composat::reader::{mjd_to_utc_string, BandAccessPattern};
+use composat::reader::mjd_to_utc_string;
 use composat::resample::{BandResampler, ResampleScratch, TileRect};
 use composat::store::{mib_to_bytes, BandStore, DEFAULT_LRU_BUDGET_BYTES};
 use composat::{
@@ -43,13 +43,13 @@ pub struct VerifyReadArgs {
     /// Optional target resolution in meters for multi-resolution sensors (e.g. 500, 1000, 2000, 4000).
     #[arg(long, value_parser = parse_positive_u32)]
     pub resolution: Option<u32>,
-    /// BandStore access mode (`auto`, `spill`, `memory`, or `chunk_cached`).
+    /// BandStore access mode (`auto` or `memory`).
     #[arg(long, default_value = "auto")]
     pub mode: BandStoreMode,
     /// Rows per strip/window (must be >= 1).
     #[arg(long, default_value_t = 256, value_parser = parse_positive_usize)]
     pub strip_rows: usize,
-    /// Memory budget (MiB) used by memory mode or LRU budget in spill/chunk-cached mode.
+    /// Memory budget (MiB) used by memory mode or LRU budget in auto mode.
     #[arg(long, default_value_t = 512)]
     pub memory_limit_mb: usize,
     /// Optional temporary directory for spill files (removed on exit).
@@ -58,7 +58,7 @@ pub struct VerifyReadArgs {
     /// Optional persistent mmap cache directory for reusing decoded bands across runs.
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
-    /// Repeat a full row-window pass twice in spill/memory mode to confirm zero re-decompression.
+    /// Repeat a full row-window pass twice in auto/memory mode to confirm zero re-decompression.
     #[arg(long, default_value_t = false)]
     pub repeat: bool,
 }
@@ -158,13 +158,10 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
             max_memory_bytes: budget_bytes,
             spill_dir: args.spill_dir,
         },
-        BandStoreMode::ChunkCached { .. } => BandStoreMode::ChunkCached { lru_budget_bytes },
-        BandStoreMode::Auto { .. } if ds.access_pattern() == BandAccessPattern::RandomChunks => {
-            BandStoreMode::ChunkCached { lru_budget_bytes }
-        }
-        BandStoreMode::Auto { .. } | BandStoreMode::SpillBacked { .. } => {
-            BandStoreMode::SpillBacked { spill_dir: args.spill_dir, lru_budget_bytes }
-        }
+        BandStoreMode::Auto { .. } => BandStoreMode::Auto {
+            spill_dir: args.spill_dir,
+            lru_budget_bytes,
+        },
     };
     let mode_label = format!("{store_mode:?}");
 

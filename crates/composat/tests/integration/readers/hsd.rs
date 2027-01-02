@@ -161,10 +161,10 @@ fn test_multisegment_modes_parity_and_single_decompression() {
 
     let ds_dyn: Arc<dyn SatelliteDataset> = Arc::clone(&ds) as Arc<dyn SatelliteDataset>;
 
-    // 1. SpillBacked: repeated reads must decompress each segment strictly once
+    // 1. Auto: repeated reads must decompress each segment strictly once
     let spill_store = BandStore::new(
         Arc::clone(&ds_dyn),
-        BandStoreMode::SpillBacked {
+        BandStoreMode::Auto {
             spill_dir: None,
             lru_budget_bytes: 1024,
         },
@@ -235,7 +235,7 @@ fn test_multimember_bzip2_stream() {
     let b13 = BandKey::new("B13");
     let spill_store = BandStore::new(
         ds,
-        BandStoreMode::SpillBacked {
+        BandStoreMode::Auto {
             spill_dir: None,
             lru_budget_bytes: 1024,
         },
@@ -293,14 +293,14 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     assert!((sub_area.extent()[3] - full_y_top).abs() < 1e-6);
     assert!((sub_area.extent()[1] - full_y_bot).abs() < 1e-6);
 
-    // Partial contiguous subsets are supported by default for SpillBacked.
+    // Partial contiguous subsets are supported by default for Auto.
     let contig_partial: Arc<dyn SatelliteDataset> = Arc::new(contig_ds);
     assert!(contig_partial.band_meta(&b13).is_ok());
 
     let expected_s02_s03 = &full_pixels[4 * width..12 * width];
     let spill_store = BandStore::new(
         contig_partial,
-        BandStoreMode::SpillBacked {
+        BandStoreMode::Auto {
             spill_dir: None,
             lru_budget_bytes: 4096,
         },
@@ -323,7 +323,7 @@ fn test_partial_segments_contiguous_and_noncontiguous_reads() {
     let gap_dyn: Arc<dyn SatelliteDataset> = Arc::new(gap_ds);
     let gap_spill = BandStore::new(
         gap_dyn,
-        BandStoreMode::SpillBacked {
+        BandStoreMode::Auto {
             spill_dir: None,
             lru_budget_bytes: 4096,
         },
@@ -495,7 +495,7 @@ fn test_hsd_ring_eviction_and_concurrent_prefetch_parity() {
     // lru_budget_bytes = 400 -> ring_budget = 300 (fits 2 of 6 segments at 128 bytes/seg).
     let store = BandStore::new(
         ds,
-        BandStoreMode::SpillBacked { spill_dir: None, lru_budget_bytes: 400 },
+        BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 400 },
     );
 
     let read_all_strips = |strip_rows: usize| {

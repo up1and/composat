@@ -1191,7 +1191,7 @@ mod tests {
                 meta: meta.clone(),
                 source: Arc::new(CountingSource { meta: meta.clone(), reads: Arc::clone(&reads_single), fail_after_y0: false }),
             }),
-            crate::store::BandStoreMode::ChunkCached { lru_budget_bytes: 0 },
+            crate::store::BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 },
         );
         let layout = TiffLayout::Tiled { tile_width: 32, tile_height: 32 }; // 2x2 = 4 tiles
         let single_maps: Vec<RecordedMap> = [&r_phys1, &r_phys2, &r_rad]
@@ -1223,7 +1223,7 @@ mod tests {
                 meta: meta.clone(),
                 source: Arc::new(CountingSource { meta, reads: Arc::clone(&reads_batch), fail_after_y0: false }),
             }),
-            crate::store::BandStoreMode::ChunkCached { lru_budget_bytes: 0 },
+            crate::store::BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: 0 },
         );
         let batch_maps: Vec<RecordedMap> = (0..3).map(|_| Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()))).collect();
         let targets = [&r_phys1, &r_phys2, &r_rad]

@@ -45,7 +45,7 @@ pub(super) fn assert_real_dataset_smoke(ds: Arc<dyn SatelliteDataset>, spec: &Re
         .sweep();
     assert_eq!(sweep, spec.expected_sweep);
 
-    let store = BandStore::new(Arc::clone(&ds), BandStoreMode::ChunkCached { lru_budget_bytes: spec.lru_budget_bytes });
+    let store = BandStore::new(Arc::clone(&ds), BandStoreMode::Auto { spill_dir: None, lru_budget_bytes: spec.lru_budget_bytes });
     let mut corner = [0u16; 1];
     let sb = BandKey::new(spec.space_band);
     store.read_rect(&sb, 0, 0, 1, 1, &mut corner).unwrap();

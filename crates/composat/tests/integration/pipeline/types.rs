@@ -58,11 +58,9 @@ fn test_core_enum_from_str() {
     assert_parse(
         &[
             ("auto", BandStoreMode::auto()),
-            ("spill", BandStoreMode::SpillBacked { spill_dir: None, lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
             ("memory_bounded", BandStoreMode::MemoryBounded { max_memory_bytes: DEFAULT_LRU_BUDGET_BYTES, spill_dir: None }),
-            ("chunk-cached", BandStoreMode::ChunkCached { lru_budget_bytes: DEFAULT_LRU_BUDGET_BYTES }),
         ],
-        &["native-streaming", "streaming", "disk"],
+        &["native-streaming", "streaming", "disk", "spill", "spill_backed", "chunk_cached", "chunk-cached"],
     );
     assert_eq!(
         BandStoreMode::parse_with_options("memory", Some(128), Some(PathBuf::from("/tmp/spill"))).unwrap(),
