@@ -3,8 +3,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use memmap2::Mmap;
@@ -517,7 +517,8 @@ pub struct BandStore {
     dataset: Arc<dyn SatelliteDataset>,
     mode: BandStoreMode,
     backing: TieredBacking,
-    bands: HashMap<BandKey, BandSlot>,
+    bands: RwLock<HashMap<(BandKey, u32), Arc<BandSlot>>>,
+    next_slot: AtomicU32,
     cache: Arc<SharedBlockCache>,
     segment_ring: Arc<SegmentRing>,
     stats: Arc<AtomicStoreStats>,
@@ -593,14 +594,21 @@ fn read_source_header_digest(source_path: &Path) -> Result<(u64, u64)> {
 }
 
 impl PersistentCacheKey {
-    pub(crate) fn from_source(source_path: &Path, band: &BandKey, tag: &str) -> Result<Self> {
+    pub(crate) fn from_source(
+        source_path: &Path,
+        band: &BandKey,
+        nominal_resolution_m: u32,
+        tag: &str,
+    ) -> Result<Self> {
         let meta = fs::metadata(source_path)?;
         let source_len = meta.len();
         let (source_mtime_secs, source_mtime_nanos) = file_mtime_parts(&meta);
         let source_header_digest = read_source_header_digest(source_path)?;
         let canonical = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
         let path_bytes = canonical.to_string_lossy();
-        let (hash_hi, hash_lo) = fnv1a_pair(&[path_bytes.as_bytes(), band.as_str().as_bytes(), tag.as_bytes()]);
+        let res_bytes = nominal_resolution_m.to_le_bytes();
+        let (hash_hi, hash_lo) =
+            fnv1a_pair(&[path_bytes.as_bytes(), band.as_str().as_bytes(), &res_bytes, tag.as_bytes()]);
         let sanitized_band: String = band
             .as_str()
             .chars()
@@ -924,19 +932,22 @@ impl BandStore {
         if let Some(dir) = cache_dir.as_deref() {
             sweep_stale_part_files(dir, STALE_TEMP_MAX_AGE);
         }
-        let bands = dataset
-            .available_bands()
-            .into_iter()
-            .enumerate()
-            .map(|(idx, band)| (band, BandSlot { slot: idx as u32, source: OnceLock::new(), init_lock: Mutex::new(()) }))
-            .collect();
         let mut backing = mode.resolve_backing(dataset.access_pattern());
         backing.cache_dir = cache_dir;
         backing.max_cache_bytes = max_cache_bytes;
         let (ring_budget, cache_budget) = segment_ring_and_cache_budgets(&backing, dataset.access_pattern());
         let cache = Arc::new(SharedBlockCache::new(cache_budget));
         let segment_ring = Arc::new(SegmentRing::with_borrow_budget(ring_budget, backing.lru_budget_bytes));
-        Self { dataset, mode, backing, bands, cache, segment_ring, stats: Arc::new(AtomicStoreStats::default()) }
+        Self {
+            dataset,
+            mode,
+            backing,
+            bands: RwLock::new(HashMap::new()),
+            next_slot: AtomicU32::new(0),
+            cache,
+            segment_ring,
+            stats: Arc::new(AtomicStoreStats::default()),
+        }
     }
 
     #[inline]
@@ -955,9 +966,29 @@ impl BandStore {
         st
     }
 
-    /// Lazily open and retain a `BandSource` handle with lock-free fast path and per-band single-flight init.
-    pub fn open_band(&self, band: &BandKey) -> Result<Arc<dyn BandSource>> {
-        let entry = self.bands.get(band).ok_or_else(|| ComposatError::BandNotFound(band.clone()))?;
+    fn open_band_inner(&self, band: &BandKey, target_res_m: Option<u32>) -> Result<Arc<dyn BandSource>> {
+        let meta = match target_res_m {
+            Some(res) => self.dataset.band_meta_for_resolution(band, res)?,
+            None => self.dataset.band_meta(band)?,
+        };
+        let key = (band.clone(), meta.nominal_resolution_m);
+        let existing = {
+            let guard = self.bands.read().map_err(|_| ComposatError::Store("band table rwlock poisoned".to_string()))?;
+            guard.get(&key).cloned()
+        };
+        let entry = match existing {
+            Some(e) => e,
+            None => {
+                let mut guard = self.bands.write().map_err(|_| ComposatError::Store("band table rwlock poisoned".to_string()))?;
+                Arc::clone(guard.entry(key).or_insert_with(|| {
+                    Arc::new(BandSlot {
+                        slot: self.next_slot.fetch_add(1, Ordering::Relaxed),
+                        source: OnceLock::new(),
+                        init_lock: Mutex::new(()),
+                    })
+                }))
+            }
+        };
         if let Some(src) = entry.source.get() {
             return Ok(Arc::clone(src));
         }
@@ -967,9 +998,23 @@ impl BandStore {
         }
         let ctx = BandStoreContext::new(self.backing.clone(), entry.slot, Arc::clone(&self.cache), Arc::clone(&self.stats))
             .with_segment_ring(Arc::clone(&self.segment_ring));
-        let src = self.dataset.open_band(band, &ctx)?;
+        let src = match target_res_m {
+            Some(res) => self.dataset.open_band_for_resolution(band, res, &ctx)?,
+            None => self.dataset.open_band(band, &ctx)?,
+        };
         let _ = entry.source.set(Arc::clone(&src));
         Ok(src)
+    }
+
+    /// Lazily open and retain a `BandSource` handle with lock-free fast path and per-band single-flight init.
+    pub fn open_band(&self, band: &BandKey) -> Result<Arc<dyn BandSource>> {
+        self.open_band_inner(band, None)
+    }
+
+    /// Lazily open and retain the resolution variant of `band` matching `target_res_m`,
+    /// allocating an isolated `band_slot` per `(BandKey, nominal_resolution_m)` pair.
+    pub fn open_band_for_resolution(&self, band: &BandKey, target_res_m: u32) -> Result<Arc<dyn BandSource>> {
+        self.open_band_inner(band, Some(target_res_m))
     }
 
     /// Read a contiguous horizontal row window `[start_row, start_row + row_count)` into `dst`.
@@ -1273,13 +1318,15 @@ mod tests {
         fs::write(&src_path, b"source-v1").unwrap();
 
         let b13 = BandKey::new("B13");
-        let key_a = PersistentCacheKey::from_source(&src_path, &b13, "hsd_seg").unwrap();
-        let key_b = PersistentCacheKey::from_source(&src_path, &b13, "other_tag").unwrap();
+        let key_a = PersistentCacheKey::from_source(&src_path, &b13, 2000, "hsd_seg").unwrap();
+        let key_b = PersistentCacheKey::from_source(&src_path, &b13, 2000, "other_tag").unwrap();
+        let key_res = PersistentCacheKey::from_source(&src_path, &b13, 500, "hsd_seg").unwrap();
         assert_ne!(key_a.filename, key_b.filename);
+        assert_ne!(key_a.filename, key_res.filename);
 
         // Small (<= 64 KiB) and large (> 64 KiB, catches mid-payload flips anywhere in file).
         for (tag, w, h) in [("small", 32usize, 16usize), ("large", 512usize, 256usize)] {
-            let key = PersistentCacheKey::from_source(&src_path, &b13, tag).unwrap();
+            let key = PersistentCacheKey::from_source(&src_path, &b13, 2000, tag).unwrap();
             let pixels: Vec<u16> = (0..(w * h)).map(|i| (i * 31 + 7) as u16).collect();
             let mapped = PersistentU16Mmap::create_streaming(&cache_dir, &key, w, h, |wr| {
                 wr.write_u16_slice(&pixels)
@@ -1344,7 +1391,7 @@ mod tests {
         assert_eq!(same_len_a.len(), same_len_b.len());
         fs::OpenOptions::new().write(true).truncate(true).open(&src_path).unwrap().write_all(same_len_a).unwrap();
         fs::File::options().write(true).open(&src_path).unwrap().set_modified(fixed_mtime).unwrap();
-        let digest_key_a = PersistentCacheKey::from_source(&src_path, &b13, "digest").unwrap();
+        let digest_key_a = PersistentCacheKey::from_source(&src_path, &b13, 2000, "digest").unwrap();
         let pixels_a = vec![1111u16; w * h];
         drop(PersistentU16Mmap::create_streaming(&cache_dir, &digest_key_a, w, h, |wr| {
             wr.write_u16_slice(&pixels_a)
@@ -1353,7 +1400,7 @@ mod tests {
 
         fs::OpenOptions::new().write(true).truncate(true).open(&src_path).unwrap().write_all(same_len_b).unwrap();
         fs::File::options().write(true).open(&src_path).unwrap().set_modified(fixed_mtime).unwrap();
-        let digest_key_b = PersistentCacheKey::from_source(&src_path, &b13, "digest").unwrap();
+        let digest_key_b = PersistentCacheKey::from_source(&src_path, &b13, 2000, "digest").unwrap();
         assert_eq!(digest_key_a.source_len, digest_key_b.source_len);
         assert_eq!(digest_key_a.source_mtime_secs, digest_key_b.source_mtime_secs);
         assert_eq!(digest_key_a.source_mtime_nanos, digest_key_b.source_mtime_nanos);
@@ -1414,5 +1461,96 @@ mod tests {
         assert_eq!(st.chunks_decompressed, 1);
         assert_eq!(st.segments_decompressed, 0);
         assert_eq!(st.block_cache_bytes, 256);
+    }
+
+    struct MultiResMockDataset {
+        variants: Vec<crate::band::BandMeta>,
+        opened: Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl MultiResMockDataset {
+        fn select(&self, band: &BandKey, target_res_m: Option<u32>) -> Result<&crate::band::BandMeta> {
+            let matching: Vec<_> = self.variants.iter().filter(|m| &m.key == band).collect();
+            if matching.is_empty() {
+                return Err(ComposatError::BandNotFound(band.clone()));
+            }
+            let Some(target) = target_res_m else {
+                return Ok(matching[0]);
+            };
+            let picked = matching
+                .iter()
+                .rev()
+                .copied()
+                .find(|m| m.nominal_resolution_m <= target)
+                .unwrap_or(matching[0]);
+            Ok(picked)
+        }
+    }
+
+    impl SatelliteDataset for MultiResMockDataset {
+        fn sensor(&self) -> crate::band::SensorKind { crate::band::SensorKind::Agri }
+        fn platform(&self) -> &str { "FY-4B" }
+        fn obs_time_midpoint_mjd(&self) -> f64 { 60_000.0 }
+        fn satellite_position(&self) -> crate::geo::SatellitePosition {
+            crate::geo::SatellitePosition { lon_deg: 105.0, lat_deg: 0.0, r_s_km: 42_164.0, r_eq_km: 6_378.137, r_pol_km: 6_356.752_3 }
+        }
+        fn available_bands(&self) -> Vec<BandKey> { vec![BandKey::new("C02")] }
+        fn band_meta(&self, band: &BandKey) -> Result<&crate::band::BandMeta> { self.select(band, None) }
+        fn band_meta_for_resolution(&self, band: &BandKey, target_res_m: u32) -> Result<&crate::band::BandMeta> {
+            self.select(band, Some(target_res_m))
+        }
+        fn open_band(&self, band: &BandKey, store_ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+            let meta = self.select(band, None)?.clone();
+            self.opened.lock().unwrap().push((meta.nominal_resolution_m, store_ctx.band_slot()));
+            Ok(Arc::new(MockBandSource { meta }))
+        }
+        fn open_band_for_resolution(&self, band: &BandKey, target_res_m: u32, store_ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+            let meta = self.select(band, Some(target_res_m))?.clone();
+            self.opened.lock().unwrap().push((meta.nominal_resolution_m, store_ctx.band_slot()));
+            Ok(Arc::new(MockBandSource { meta }))
+        }
+    }
+
+    #[test]
+    fn open_band_for_resolution_isolates_slots_and_reuses_resolved_variants() {
+        let area = crate::geo::AreaDefinition::from_lonlat_bbox("mock", "EPSG:4326", [0.0, 0.0, 10.0, 10.0], 4, 4).unwrap();
+        let c02 = BandKey::new("C02");
+        let variants = [500_u32, 1000, 2000, 4000]
+            .into_iter()
+            .map(|res| crate::band::BandMeta {
+                key: c02.clone(),
+                area: area.clone(),
+                central_wavelength_um: 0.65,
+                nominal_resolution_m: res,
+                quantity: crate::band::PhysicalQuantity::ReflectancePercent,
+            })
+            .collect();
+        let ds = Arc::new(MultiResMockDataset { variants, opened: Mutex::new(Vec::new()) });
+        let store = BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, BandStoreMode::ChunkCached { lru_budget_bytes: 0 });
+
+        let s_default = store.open_band(&c02).unwrap();
+        let s_501 = store.open_band_for_resolution(&c02, 501).unwrap();
+        let s_250 = store.open_band_for_resolution(&c02, 250).unwrap();
+        assert_eq!(s_default.meta().nominal_resolution_m, 500);
+        assert!(Arc::ptr_eq(&s_default, &s_501));
+        assert!(Arc::ptr_eq(&s_default, &s_250));
+
+        let s_2004 = store.open_band_for_resolution(&c02, 2004).unwrap();
+        let s_3500 = store.open_band_for_resolution(&c02, 3500).unwrap();
+        assert_eq!(s_2004.meta().nominal_resolution_m, 2000);
+        assert!(Arc::ptr_eq(&s_2004, &s_3500));
+        assert!(!Arc::ptr_eq(&s_default, &s_2004));
+
+        let s_4008 = store.open_band_for_resolution(&c02, 4008).unwrap();
+        assert_eq!(s_4008.meta().nominal_resolution_m, 4000);
+
+        let opened = ds.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 3);
+        let res_list: Vec<u32> = opened.iter().map(|(r, _)| *r).collect();
+        let slots: std::collections::HashSet<u32> = opened.iter().map(|(_, s)| *s).collect();
+        assert_eq!(res_list, vec![500, 2000, 4000]);
+        assert_eq!(slots.len(), 3);
+
+        assert!(matches!(store.open_band_for_resolution(&BandKey::new("C99"), 2000), Err(ComposatError::BandNotFound(_))));
     }
 }

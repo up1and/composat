@@ -148,6 +148,16 @@ pub fn target_pixel_size_m(area: &AreaDefinition) -> f64 {
     }
 }
 
+/// Target ground resolution in whole meters for selecting native multi-resolution band variants.
+pub(crate) fn target_resolution_m(area: &AreaDefinition) -> u32 {
+    let px_m = target_pixel_size_m(area);
+    if px_m.is_finite() && px_m > 0.0 {
+        px_m.round().clamp(1.0, u32::MAX as f64) as u32
+    } else {
+        0
+    }
+}
+
 struct TileJob {
     tx: usize,
     ty: usize,
@@ -270,6 +280,7 @@ impl TileScheduler {
         let obs_mjd = dataset.obs_time_midpoint_mjd();
         let sun_earth_distance_au = sun_earth_distance_au(obs_mjd);
         let target_px_m = target_pixel_size_m(target_area);
+        let target_res_m = target_resolution_m(target_area);
 
         // Deduplicate required bands by `(BandKey, CalibMode, CalibrationTarget)` so recipes
         // with different calibration modes or targets never alias each other's planes.
@@ -292,7 +303,7 @@ impl TileScheduler {
             let mut band_slots = Vec::with_capacity(required_bands.len());
             let mut wavelengths_um = Vec::with_capacity(required_bands.len());
             for band in &required_bands {
-                let meta = dataset.band_meta(band)?;
+                let meta = dataset.band_meta_for_resolution(band, target_res_m)?;
                 wavelengths_um.push((band.clone(), meta.central_wavelength_um));
                 let spec = (band.clone(), target.calib_mode, calib_target);
                 let slot = if let Some(idx) = unique_band_specs.iter().position(|s| s == &spec) {
@@ -307,12 +318,12 @@ impl TileScheduler {
             let nir_wavelength_um = target
                 .recipe
                 .nir_reflectance_band()
-                .and_then(|nir| dataset.band_meta(nir).ok().map(|m| m.central_wavelength_um))
+                .and_then(|nir| dataset.band_meta_for_resolution(nir, target_res_m).ok().map(|m| m.central_wavelength_um))
                 .unwrap_or(3.885);
             let guide_wavelength_um = target
                 .recipe
                 .sharpen_high_res_band()
-                .and_then(|b| dataset.band_meta(b).ok().map(|m| m.central_wavelength_um));
+                .and_then(|b| dataset.band_meta_for_resolution(b, target_res_m).ok().map(|m| m.central_wavelength_um));
 
             let requires_angles = target.recipe.requires_angles();
             any_requires_angles |= requires_angles;
@@ -388,17 +399,18 @@ impl TileScheduler {
                 unique_band_specs
                     .par_iter()
                     .map(|(band, calib_mode, calib_target)| {
-                        BandResampler::new_with_target(store, band, *calib_mode, *calib_target)
+                        BandResampler::new_for_resolution(store, band, *calib_mode, *calib_target, target_res_m)
                     })
                     .collect::<Result<Vec<_>>>()
             })?
         } else {
             let (band, calib_mode, calib_target) = &unique_band_specs[0];
-            vec![BandResampler::new_with_target(
+            vec![BandResampler::new_for_resolution(
                 store,
                 band,
                 *calib_mode,
                 *calib_target,
+                target_res_m,
             )?]
         };
 
@@ -1297,5 +1309,125 @@ mod tests {
         assert!(err.contains("simulated band read failure"), "unexpected error: {err}");
         assert!(!err.contains("finish should not run"), "producer error masked: {err}");
         assert!(flags.iter().all(|f| !f.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn scheduler_selects_coarse_variant_for_coarse_target_area() {
+        use std::sync::Mutex;
+        use crate::geo::{GeosProjection, SweepAxis};
+
+        let make_geos_area = |name: &str, dim: usize, dx_rad: f64| {
+            let half = (dim as f64 - 1.0) * 0.5;
+            let geos = GeosProjection::from_fixed_grid(
+                105.0,
+                42_164.0,
+                6_378.137,
+                6_356.752_3,
+                -half * dx_rad,
+                half * dx_rad,
+                dx_rad,
+                dx_rad,
+                SweepAxis::Y,
+            )
+            .unwrap();
+            AreaDefinition::from_geos_grid(name, geos, dim, dim, 0).unwrap()
+        };
+
+        let c02 = BandKey::new("C02");
+        let area_500 = make_geos_area("c02_500m", 16, 14e-6);
+        let area_2000 = make_geos_area("c02_2000m", 4, 56e-6);
+
+        struct ConstSource {
+            meta: BandMeta,
+            dn: u16,
+        }
+        impl BandSource for ConstSource {
+            fn meta(&self) -> &BandMeta { &self.meta }
+            fn read_rect_raw(&self, _x: usize, _y: usize, w: usize, h: usize, dst: &mut [u16]) -> Result<()> {
+                dst[..w * h].fill(self.dn);
+                Ok(())
+            }
+            fn build_calibrator(&self, _mode: CalibMode, _target: CalibrationTarget) -> Result<CalibrationLut> {
+                Ok(CalibrationLut::from_fn(self.meta.key.clone(), self.meta.quantity, |c| c as f32))
+            }
+        }
+
+        struct MultiResDs {
+            fine: BandMeta,
+            coarse: BandMeta,
+            opened_res: Mutex<Vec<u32>>,
+        }
+        impl MultiResDs {
+            fn pick(&self, target_res_m: u32) -> &BandMeta {
+                if self.coarse.nominal_resolution_m <= target_res_m { &self.coarse } else { &self.fine }
+            }
+        }
+        impl SatelliteDataset for MultiResDs {
+            fn sensor(&self) -> SensorKind { SensorKind::Agri }
+            fn platform(&self) -> &str { "FY-4B" }
+            fn obs_time_midpoint_mjd(&self) -> f64 { 60_000.0 }
+            fn satellite_position(&self) -> SatellitePosition {
+                SatellitePosition { lon_deg: 105.0, lat_deg: 0.0, r_s_km: 42_164.0, r_eq_km: 6_378.137, r_pol_km: 6_356.752_3 }
+            }
+            fn available_bands(&self) -> Vec<BandKey> { vec![self.fine.key.clone()] }
+            fn band_meta(&self, _band: &BandKey) -> Result<&BandMeta> { Ok(&self.fine) }
+            fn band_meta_for_resolution(&self, _band: &BandKey, target_res_m: u32) -> Result<&BandMeta> {
+                Ok(self.pick(target_res_m))
+            }
+            fn open_band(&self, _band: &BandKey, _ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+                self.opened_res.lock().unwrap().push(self.fine.nominal_resolution_m);
+                Ok(Arc::new(ConstSource { meta: self.fine.clone(), dn: 100 }))
+            }
+            fn open_band_for_resolution(&self, _band: &BandKey, target_res_m: u32, _ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+                let meta = self.pick(target_res_m).clone();
+                let dn = if meta.nominal_resolution_m == 2000 { 200 } else { 100 };
+                self.opened_res.lock().unwrap().push(meta.nominal_resolution_m);
+                Ok(Arc::new(ConstSource { meta, dn }))
+            }
+        }
+
+        struct CaptureWriter(Arc<Mutex<Vec<f32>>>);
+        impl ImageWriter for CaptureWriter {
+            fn write_tile(&mut self, _tx: usize, _ty: usize, _w: usize, _h: usize, data: &[u8]) -> Result<()> {
+                let mut out = self.0.lock().unwrap();
+                for chunk in data.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> Result<()> { Ok(()) }
+        }
+
+        let ds = Arc::new(MultiResDs {
+            fine: BandMeta { key: c02.clone(), area: area_500.clone(), central_wavelength_um: 0.65, nominal_resolution_m: 500, quantity: PhysicalQuantity::ReflectancePercent },
+            coarse: BandMeta { key: c02.clone(), area: area_2000.clone(), central_wavelength_um: 0.65, nominal_resolution_m: 2000, quantity: PhysicalQuantity::ReflectancePercent },
+            opened_res: Mutex::new(Vec::new()),
+        });
+        let store = BandStore::new(Arc::clone(&ds) as Arc<dyn SatelliteDataset>, crate::store::BandStoreMode::auto());
+        let recipe = CompositeRecipe {
+            name: "mock_c02".to_string(),
+            description: "mock c02".to_string(),
+            native_resolution_m: None,
+            calibration: CalibrationTarget::Physical,
+            kind: CompositeKind::SingleBand {
+                channel: ChannelSpec { expr: ChannelExpr::Band(c02), modifiers: Vec::new() },
+                enhancement: ScalarEnhancement::Linear(ChannelStretch::new(0.0, 100.0, 1.0)),
+            },
+        };
+        let opts = ScheduleOptions { format: PixelFormat::Float32, threads: 1, ..Default::default() };
+
+        let coarse_px = Arc::new(Mutex::new(Vec::new()));
+        TileScheduler::render_composite(&store, &recipe, &area_2000, Box::new(CaptureWriter(Arc::clone(&coarse_px))), opts.clone()).unwrap();
+        assert_eq!(*ds.opened_res.lock().unwrap(), vec![2000]);
+        let coarse_vals = coarse_px.lock().unwrap();
+        assert_eq!(coarse_vals.len(), 16);
+        assert!(coarse_vals.iter().all(|&v| v == 200.0));
+
+        let fine_px = Arc::new(Mutex::new(Vec::new()));
+        TileScheduler::render_composite(&store, &recipe, &area_500, Box::new(CaptureWriter(Arc::clone(&fine_px))), opts).unwrap();
+        assert_eq!(*ds.opened_res.lock().unwrap(), vec![2000, 500]);
+        let fine_vals = fine_px.lock().unwrap();
+        assert_eq!(fine_vals.len(), 256);
+        assert!(fine_vals.iter().all(|&v| v == 100.0));
     }
 }

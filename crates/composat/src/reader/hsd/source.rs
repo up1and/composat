@@ -107,6 +107,7 @@ impl HsdBandInner {
         let spec = TieredSlotSpec {
             source_path: &seg.path,
             band: &self.meta.key,
+            nominal_resolution_m: self.meta.nominal_resolution_m,
             cache_tag: "hsd_seg",
             width,
             height: lines,

@@ -60,6 +60,11 @@ pub trait SatelliteDataset: Send + Sync {
     fn available_bands(&self) -> Vec<BandKey>;
     fn band_meta(&self, band: &BandKey) -> Result<&BandMeta>;
 
+    /// Return sorted unique nominal resolutions (meters) available for `band`.
+    fn band_resolutions(&self, band: &BandKey) -> Result<Vec<u32>> {
+        Ok(vec![self.band_meta(band)?.nominal_resolution_m])
+    }
+
     fn access_pattern(&self) -> BandAccessPattern {
         BandAccessPattern::RandomChunks
     }
@@ -69,6 +74,28 @@ pub trait SatelliteDataset: Send + Sync {
         band: &BandKey,
         store_ctx: &BandStoreContext,
     ) -> Result<Arc<dyn BandSource>>;
+
+    /// Return metadata for the native variant of `band` best matching `target_res_m`.
+    ///
+    /// Multi-resolution datasets select the coarsest available native variant with
+    /// `nominal_resolution_m <= target_res_m`, falling back to the finest available
+    /// variant when all variants are coarser than `target_res_m`.
+    fn band_meta_for_resolution(&self, band: &BandKey, _target_res_m: u32) -> Result<&BandMeta> {
+        self.band_meta(band)
+    }
+
+    /// Open the native variant of `band` best matching `target_res_m`.
+    ///
+    /// Implementations must open the same variant whose metadata is returned by
+    /// [`Self::band_meta_for_resolution`].
+    fn open_band_for_resolution(
+        &self,
+        band: &BandKey,
+        _target_res_m: u32,
+        store_ctx: &BandStoreContext,
+    ) -> Result<Arc<dyn BandSource>> {
+        self.open_band(band, store_ctx)
+    }
 }
 
 /// Validate rectangle bounds and destination buffer length for random-access reads.

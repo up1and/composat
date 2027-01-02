@@ -17,7 +17,8 @@ use crate::reader::{BandAccessPattern, SatelliteDataset};
 use crate::recipe::{CompositeRecipe, RecipeRegistry};
 use crate::resample::{CoordMapCacheStats, ResampleMethod, TileCoordMapCache};
 use crate::scheduler::{
-    resolve_thread_count, BatchCompositeTarget, BatchScheduleOptions, TileScheduler,
+    resolve_thread_count, target_resolution_m, BatchCompositeTarget, BatchScheduleOptions,
+    TileScheduler,
 };
 use crate::store::{BandStore, BandStoreMode, StoreStats};
 use crate::writer::{
@@ -148,6 +149,7 @@ enum WriterPlan {
 struct ValidatedRenderPlan {
     recipe: CompositeRecipe,
     target_area: AreaDefinition,
+    target_res_m: u32,
     rayleigh_set: Option<Arc<RayleighBandSet>>,
     layout: TiffLayout,
     format: PixelFormat,
@@ -229,17 +231,18 @@ impl ValidatedRenderPlan {
 
         recipe.validate_format(format)?;
         let req_bands = recipe.required_bands();
-        let wavelengths_um: Vec<_> = req_bands
-            .iter()
-            .map(|b| Ok((b.clone(), scene.dataset.band_meta(b)?.central_wavelength_um)))
-            .collect::<Result<_>>()?;
-        let ray_bands = recipe.rayleigh_bands();
-        let rayleigh_set = if ray_bands.is_empty() { None }
-            else { Some(scene.load_rayleigh_set(&ray_bands, recipe.atmosphere(), options.rayleigh_mode, &wavelengths_um)?) };
         let target_area = match options.target_area.as_ref() {
             Some(area) => area.clone(),
             None => scene.resolve_native_area(&recipe, &req_bands, options.native_resolution_m)?,
         };
+        let target_res_m = target_resolution_m(&target_area);
+        let wavelengths_um: Vec<_> = req_bands
+            .iter()
+            .map(|b| Ok((b.clone(), scene.dataset.band_meta_for_resolution(b, target_res_m)?.central_wavelength_um)))
+            .collect::<Result<_>>()?;
+        let ray_bands = recipe.rayleigh_bands();
+        let rayleigh_set = if ray_bands.is_empty() { None }
+            else { Some(scene.load_rayleigh_set(&ray_bands, recipe.atmosphere(), options.rayleigh_mode, &wavelengths_um)?) };
         let (w, h) = (target_area.width(), target_area.height());
         if output_format == OutputFormat::Png && (w > i32::MAX as usize || h > i32::MAX as usize) {
             return Err(ComposatError::Writer(format!("PNG dimensions {w}x{h} exceed maximum supported size {}x{}", i32::MAX, i32::MAX)));
@@ -247,7 +250,7 @@ impl ValidatedRenderPlan {
         if output_format == OutputFormat::Webp && (w > MAX_WEBP_DIMENSION || h > MAX_WEBP_DIMENSION) {
             return Err(ComposatError::Writer(format!("WebP dimensions {w}x{h} exceed WebP maximum size {MAX_WEBP_DIMENSION}x{MAX_WEBP_DIMENSION}; use --resolution or --bbox/--size (target_area) to downscale")));
         }
-        Ok(Self { recipe, target_area, rayleigh_set, layout, format, output_format, writer })
+        Ok(Self { recipe, target_area, target_res_m, rayleigh_set, layout, format, output_format, writer })
     }
 
     fn create_writer(&self, out_path: &Path, composite: &str, scene: &Scene) -> Result<(Box<dyn ImageWriter>, Arc<AtomicBool>, usize)> {
@@ -271,7 +274,7 @@ impl ValidatedRenderPlan {
                 Box::new(WebpWriter::create(out_path, w, h, WebpOptions { layout: self.layout, format: self.format })?), no_big(), 0,
             ),
             WriterPlan::NetCdf { deflate_level, shuffle } => {
-                let metadata = scene.build_netcdf_metadata(composite, &self.recipe, self.format);
+                let metadata = scene.build_netcdf_metadata(composite, &self.recipe, self.format, self.target_res_m);
                 (Box::new(NetcdfWriter::create(out_path, &self.target_area, NetcdfOptions { layout: self.layout, format: self.format, deflate_level, shuffle, metadata })?), no_big(), 0)
             }
         })
@@ -347,7 +350,7 @@ pub struct Scene {
     cache_dir: Option<PathBuf>,
     max_cache_bytes: Option<u64>,
     cached_store: Mutex<Option<Arc<BandStore>>>,
-    rayleigh_cache: Mutex<HashMap<(String, RayleighMode, BandKey), RayleighSource>>,
+    rayleigh_cache: Mutex<HashMap<(String, RayleighMode, BandKey, u64), RayleighSource>>,
     coord_map_cache: Arc<TileCoordMapCache>,
     thread_pool: CachedThreadPool,
     lut_dir: Option<PathBuf>,
@@ -522,11 +525,17 @@ impl Scene {
 
     fn load_rayleigh_set(&self, bands: &[BandKey], atmosphere: &str, mode: RayleighMode, wavelengths_um: &[(BandKey, f64)]) -> Result<Arc<RayleighBandSet>> {
         let lock = || self.rayleigh_cache.lock().map_err(|_| ComposatError::Store("scene rayleigh cache lock poisoned".to_string()));
+        let wl_bits = |band: &BandKey| {
+            wavelengths_um
+                .iter()
+                .find(|(b, _)| b == band)
+                .map_or(0u64, |(_, wl)| wl.to_bits())
+        };
         let (mut set, mut missing) = (RayleighBandSet::new(), Vec::new());
         {
             let guard = lock()?;
             for band in bands {
-                if let Some(src) = guard.get(&(atmosphere.to_string(), mode, band.clone())) {
+                if let Some(src) = guard.get(&(atmosphere.to_string(), mode, band.clone(), wl_bits(band))) {
                     set.insert(band.clone(), src.clone());
                 } else {
                     missing.push(band.clone());
@@ -537,7 +546,9 @@ impl Scene {
             let loaded = RayleighBandSet::load_for_bands(self.dataset.sensor(), &missing, atmosphere, mode, self.lut_dir.as_deref(), wavelengths_um)?;
             let mut guard = lock()?;
             for (band, src) in loaded.entries() {
-                let cached = guard.entry((atmosphere.to_string(), mode, band.clone())).or_insert_with(|| src.clone());
+                let cached = guard
+                    .entry((atmosphere.to_string(), mode, band.clone(), wl_bits(band)))
+                    .or_insert_with(|| src.clone());
                 set.insert(band.clone(), cached.clone());
             }
         }
@@ -568,14 +579,22 @@ impl Scene {
         }
     }
 
-    fn build_netcdf_metadata(&self, composite: &str, recipe: &CompositeRecipe, format: PixelFormat) -> NetcdfMetadata {
+    fn build_netcdf_metadata(
+        &self,
+        composite: &str,
+        recipe: &CompositeRecipe,
+        format: PixelFormat,
+        target_res_m: u32,
+    ) -> NetcdfMetadata {
         let long_name = if recipe.description.is_empty() { composite } else { &recipe.description };
         let units = (format == PixelFormat::Float32 && recipe.is_single_band()).then(|| {
             if recipe.calibration == CalibrationTarget::Radiance {
                 Some(PhysicalQuantity::Radiance.unit().to_string())
             } else {
                 let req = recipe.required_bands();
-                (req.len() == 1).then(|| self.dataset.band_meta(&req[0]).ok().map(|m| m.quantity.unit().to_string())).flatten()
+                (req.len() == 1)
+                    .then(|| self.dataset.band_meta_for_resolution(&req[0], target_res_m).ok().map(|m| m.quantity.unit().to_string()))
+                    .flatten()
             }
         }).flatten();
         NetcdfMetadata {
@@ -852,7 +871,7 @@ impl Scene {
         let find_matching = |bands: &[BandKey]| {
             bands.iter().find_map(|b| {
                 self.dataset
-                    .band_meta(b)
+                    .band_meta_for_resolution(b, target_res)
                     .ok()
                     .filter(|m| m.nominal_resolution_m == target_res)
                     .map(|m| m.area.clone())
@@ -865,7 +884,7 @@ impl Scene {
         if let Some(area) = find_matching(&all_bands) {
             return Ok(area);
         }
-        Ok(self.dataset.band_meta(&required_bands[0])?.area.clone())
+        Ok(self.dataset.band_meta_for_resolution(&required_bands[0], target_res)?.area.clone())
     }
 }
 
@@ -892,5 +911,200 @@ mod tests {
         let p0b = cached.get_or_init(0).unwrap();
         assert_eq!(p0a.current_num_threads(), resolve_thread_count(0));
         assert!(Arc::ptr_eq(&p0a, &p0b));
+    }
+
+    #[test]
+    fn resolve_native_area_uses_resolution_variant_when_overridden() {
+        use crate::band::BandMeta;
+        use crate::geo::SatellitePosition;
+        use crate::recipe::{ChannelExpr, ChannelSpec, CompositeKind};
+        use crate::enhancer::{ChannelStretch, RgbEnhancement};
+        use crate::reader::BandSource;
+        use crate::store::BandStoreContext;
+
+        struct MultiResSceneDs {
+            b01_1000: BandMeta,
+            b01_2000: BandMeta,
+            b03_500: BandMeta,
+            b03_2000: BandMeta,
+        }
+        impl MultiResSceneDs {
+            fn pick(&self, band: &BandKey, target_res_m: Option<u32>) -> Result<&BandMeta> {
+                let variants: [&BandMeta; 2] = match band.as_str() {
+                    "B01" => [&self.b01_1000, &self.b01_2000],
+                    "B03" => [&self.b03_500, &self.b03_2000],
+                    _ => return Err(ComposatError::BandNotFound(band.clone())),
+                };
+                match target_res_m {
+                    None => Ok(variants[0]),
+                    Some(target) => Ok(variants
+                        .into_iter()
+                        .rev()
+                        .find(|m| m.nominal_resolution_m <= target)
+                        .unwrap_or(variants[0])),
+                }
+            }
+        }
+        impl SatelliteDataset for MultiResSceneDs {
+            fn sensor(&self) -> SensorKind { SensorKind::Ahi }
+            fn platform(&self) -> &str { "mock" }
+            fn obs_time_midpoint_mjd(&self) -> f64 { 60_000.0 }
+            fn satellite_position(&self) -> SatellitePosition {
+                SatellitePosition { lon_deg: 140.7, lat_deg: 0.0, r_s_km: 42_164.0, r_eq_km: 6_378.137, r_pol_km: 6_356.752_3 }
+            }
+            fn available_bands(&self) -> Vec<BandKey> { vec![BandKey::new("B01"), BandKey::new("B03")] }
+            fn band_meta(&self, band: &BandKey) -> Result<&BandMeta> { self.pick(band, None) }
+            fn band_meta_for_resolution(&self, band: &BandKey, target_res_m: u32) -> Result<&BandMeta> {
+                self.pick(band, Some(target_res_m))
+            }
+            fn open_band(&self, _band: &BandKey, _ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+                unreachable!("not opened in resolve_native_area test")
+            }
+        }
+
+        let make_meta = |name: &str, res_m: u32, dim: usize| BandMeta {
+            key: BandKey::new(name),
+            area: AreaDefinition::from_lonlat_bbox(
+                format!("{name}_{res_m}"),
+                "EPSG:4326",
+                [100.0, 0.0, 110.0, 10.0],
+                dim,
+                dim,
+            )
+            .unwrap(),
+            central_wavelength_um: 0.64,
+            nominal_resolution_m: res_m,
+            quantity: PhysicalQuantity::ReflectancePercent,
+        };
+        let ds = Arc::new(MultiResSceneDs {
+            b01_1000: make_meta("B01", 1000, 16),
+            b01_2000: make_meta("B01", 2000, 8),
+            b03_500: make_meta("B03", 500, 32),
+            b03_2000: make_meta("B03", 2000, 8),
+        });
+        let scene = Scene::from_dataset(ds).unwrap();
+        let req = [BandKey::new("B01"), BandKey::new("B03")];
+        let st = ChannelStretch::new(0.0, 100.0, 1.0);
+        let recipe = CompositeRecipe {
+            name: "mock_multi".to_string(),
+            description: "mock multi".to_string(),
+            native_resolution_m: None,
+            calibration: CalibrationTarget::Physical,
+            kind: CompositeKind::RgbDiff {
+                red: ChannelSpec { expr: ChannelExpr::Band(BandKey::new("B03")), modifiers: Vec::new() },
+                green: ChannelSpec { expr: ChannelExpr::Band(BandKey::new("B03")), modifiers: Vec::new() },
+                blue: ChannelSpec { expr: ChannelExpr::Band(BandKey::new("B01")), modifiers: Vec::new() },
+                enhancement: RgbEnhancement::PerChannel { red: st, green: st, blue: st },
+            },
+        };
+
+        assert_eq!(scene.resolve_native_area(&recipe, &req, None).unwrap().width(), 32);
+        assert_eq!(scene.resolve_native_area(&recipe, &req, Some(2000)).unwrap().width(), 8);
+        assert_eq!(scene.resolve_native_area(&recipe, &req, Some(1500)).unwrap().width(), 16);
+    }
+
+    #[test]
+    fn validated_plan_and_rayleigh_cache_are_resolution_aware() {
+        use crate::band::BandMeta;
+        use crate::geo::SatellitePosition;
+        use crate::modifier::analytic_rayleigh_optical_depth;
+        use crate::reader::BandSource;
+        use crate::store::BandStoreContext;
+
+        struct MultiResWlDs {
+            b01_1000: BandMeta,
+            b01_2000: BandMeta,
+            b02_1000: BandMeta,
+            b02_2000: BandMeta,
+            b03_1000: BandMeta,
+            b03_2000: BandMeta,
+            b04_1000: BandMeta,
+            b04_2000: BandMeta,
+        }
+        impl MultiResWlDs {
+            fn pick(&self, band: &BandKey, target_res_m: Option<u32>) -> Result<&BandMeta> {
+                let variants: [&BandMeta; 2] = match band.as_str() {
+                    "B01" => [&self.b01_1000, &self.b01_2000],
+                    "B02" => [&self.b02_1000, &self.b02_2000],
+                    "B03" => [&self.b03_1000, &self.b03_2000],
+                    "B04" => [&self.b04_1000, &self.b04_2000],
+                    _ => return Err(ComposatError::BandNotFound(band.clone())),
+                };
+                match target_res_m {
+                    None => Ok(variants[0]),
+                    Some(target) => Ok(variants
+                        .into_iter()
+                        .rev()
+                        .find(|m| m.nominal_resolution_m <= target)
+                        .unwrap_or(variants[0])),
+                }
+            }
+        }
+        impl SatelliteDataset for MultiResWlDs {
+            fn sensor(&self) -> SensorKind { SensorKind::Ahi }
+            fn platform(&self) -> &str { "mock" }
+            fn obs_time_midpoint_mjd(&self) -> f64 { 60_000.0 }
+            fn satellite_position(&self) -> SatellitePosition {
+                SatellitePosition { lon_deg: 140.7, lat_deg: 0.0, r_s_km: 42_164.0, r_eq_km: 6_378.137, r_pol_km: 6_356.752_3 }
+            }
+            fn available_bands(&self) -> Vec<BandKey> {
+                vec![BandKey::new("B01"), BandKey::new("B02"), BandKey::new("B03"), BandKey::new("B04")]
+            }
+            fn band_meta(&self, band: &BandKey) -> Result<&BandMeta> { self.pick(band, None) }
+            fn band_meta_for_resolution(&self, band: &BandKey, target_res_m: u32) -> Result<&BandMeta> {
+                self.pick(band, Some(target_res_m))
+            }
+            fn open_band(&self, _band: &BandKey, _ctx: &BandStoreContext) -> Result<Arc<dyn BandSource>> {
+                unreachable!("not opened in ValidatedRenderPlan test")
+            }
+        }
+
+        let make_meta = |name: &str, res_m: u32, wl_um: f64| BandMeta {
+            key: BandKey::new(name),
+            area: AreaDefinition::from_proj4(
+                format!("{name}_{res_m}"),
+                "+proj=merc +units=m +no_defs",
+                16,
+                16,
+                [0.0, 0.0, (16 * res_m) as f64, (16 * res_m) as f64],
+            )
+            .unwrap(),
+            central_wavelength_um: wl_um,
+            nominal_resolution_m: res_m,
+            quantity: PhysicalQuantity::ReflectancePercent,
+        };
+        let ds = Arc::new(MultiResWlDs {
+            b01_1000: make_meta("B01", 1000, 0.46),
+            b01_2000: make_meta("B01", 2000, 0.48),
+            b02_1000: make_meta("B02", 1000, 0.51),
+            b02_2000: make_meta("B02", 2000, 0.52),
+            b03_1000: make_meta("B03", 1000, 0.64),
+            b03_2000: make_meta("B03", 2000, 0.66),
+            b04_1000: make_meta("B04", 1000, 0.86),
+            b04_2000: make_meta("B04", 2000, 0.87),
+        });
+        let scene = Scene::from_dataset(ds).unwrap();
+        let make_opts = |res_m: u32| RenderOptions {
+            native_resolution_m: Some(res_m),
+            rayleigh_mode: RayleighMode::AnalyticOnly,
+            ..RenderOptions::default()
+        };
+
+        let p_fine = ValidatedRenderPlan::build(&scene, "true_color", &make_opts(1000), OutputFormat::GeoTiff).unwrap();
+        let p_coarse = ValidatedRenderPlan::build(&scene, "true_color", &make_opts(2000), OutputFormat::GeoTiff).unwrap();
+        assert_eq!(p_fine.target_res_m, 1000);
+        assert_eq!(p_coarse.target_res_m, 2000);
+
+        let b01 = BandKey::new("B01");
+        let fine_src = p_fine.rayleigh_set.as_ref().unwrap().get(&b01).unwrap();
+        let coarse_src = p_coarse.rayleigh_set.as_ref().unwrap().get(&b01).unwrap();
+        match (fine_src, coarse_src) {
+            (RayleighSource::Analytic { optical_depth: t1 }, RayleighSource::Analytic { optical_depth: t2 }) => {
+                assert!((t1 - analytic_rayleigh_optical_depth(0.46)).abs() < 1e-6);
+                assert!((t2 - analytic_rayleigh_optical_depth(0.48)).abs() < 1e-6);
+                assert!((t1 - t2).abs() > 1e-3);
+            }
+            _ => panic!("expected analytic Rayleigh sources"),
+        }
     }
 }

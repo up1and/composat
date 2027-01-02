@@ -41,6 +41,7 @@ pub(crate) trait TieredU16Decoder {
 pub(crate) struct TieredSlotSpec<'a> {
     pub source_path: &'a Path,
     pub band: &'a BandKey,
+    pub nominal_resolution_m: u32,
     pub cache_tag: &'a str,
     pub width: usize,
     pub height: usize,
@@ -127,7 +128,12 @@ impl TieredU16Slot {
 
         // 1. Persistent `.cmmap` cache.
         if let Some(cache_dir) = backing.cache_dir.as_deref() {
-            let key = PersistentCacheKey::from_source(spec.source_path, spec.band, spec.cache_tag)?;
+            let key = PersistentCacheKey::from_source(
+                spec.source_path,
+                spec.band,
+                spec.nominal_resolution_m,
+                spec.cache_tag,
+            )?;
             if let Some(mmap) = PersistentU16Mmap::open_valid(cache_dir, &key, spec.width, spec.height) {
                 self.stats.record_persistent_cache_hit();
                 let mut guard = self.state.write().map_err(|_| ComposatError::Store("tiered slot state rwlock poisoned".to_string()))?;

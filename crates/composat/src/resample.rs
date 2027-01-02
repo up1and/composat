@@ -897,6 +897,19 @@ impl BandResampler {
         Ok(Self { source, band: band.clone(), src_area, lut })
     }
 
+    pub fn new_for_resolution(
+        store: &BandStore,
+        band: &BandKey,
+        calib_mode: CalibMode,
+        target: CalibrationTarget,
+        target_res_m: u32,
+    ) -> Result<Self> {
+        let source = store.open_band_for_resolution(band, target_res_m)?;
+        let src_area = source.meta().area.clone();
+        let lut = source.build_calibrator(calib_mode, target)?;
+        Ok(Self { source, band: band.clone(), src_area, lut })
+    }
+
     #[inline]
     pub fn band(&self) -> &BandKey { &self.band }
 

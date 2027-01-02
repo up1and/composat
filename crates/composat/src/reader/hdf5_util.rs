@@ -570,7 +570,12 @@ impl<C: Hdf5Calibrator> Hdf5ChunkedBandSource<C> {
                 return Ok(Arc::clone(mmap));
             }
         }
-        let key = PersistentCacheKey::from_source(&part.path, &self.meta.key, self.cache_tag())?;
+        let key = PersistentCacheKey::from_source(
+            &part.path,
+            &self.meta.key,
+            self.meta.nominal_resolution_m,
+            self.cache_tag(),
+        )?;
         if let Some(mmap) = PersistentU16Mmap::open_valid(cache_dir, &key, part.width, part.height) {
             self.stats.record_persistent_cache_hit();
             let mmap = Arc::new(mmap);
