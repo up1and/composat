@@ -2,6 +2,7 @@ pub mod abi;
 pub mod fci;
 pub(crate) mod hdf5_util;
 pub mod hsd;
+pub(crate) mod spill;
 pub(crate) mod time;
 
 pub use time::mjd_to_utc_string;

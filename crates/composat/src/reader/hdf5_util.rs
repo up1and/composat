@@ -23,20 +23,34 @@ use crate::store::{
 /// Sentinel magnitude above which NetCDF-4 floating-point values are treated as fill values.
 const NC_FLOAT_FILL_THRESHOLD: f64 = 1e30;
 
+/// Maximum decoded chunk bytes allowed by default in `hdf5-reader` (256 MiB).
+pub(crate) const DEFAULT_MAX_HDF5_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
 /// Maximum decoded selection bytes allowed in a single `hdf5-reader` read call (512 MiB).
 pub(crate) const MAX_HDF5_READ_BYTES: usize = 512 * 1024 * 1024;
 
 /// Maximum number of cached `H5Dataset` handles kept per open HDF5 file in [`Hdf5FilePool`].
 const DATASET_CACHE_PER_FILE: usize = 32;
 
-/// Open an HDF5/NetCDF-4 file in streaming range-backed mode with `hdf5-reader`'s internal
-/// chunk cache disabled so decoded `u16` chunks live exclusively in `composat`'s `SharedBlockCache`.
-pub(crate) fn open_hdf5_streaming(path: &Path) -> Result<H5File> {
+/// Open an HDF5/NetCDF-4 file in streaming range-backed mode with custom chunk and read byte
+/// limits and `hdf5-reader`'s internal chunk cache disabled.
+pub(crate) fn open_hdf5_streaming_with_limits(
+    path: &Path,
+    max_chunk_bytes: usize,
+    max_read_bytes: usize,
+) -> Result<H5File> {
     let opts = H5OpenOptions::default()
         .with_chunk_cache_bytes(0)
         .with_chunk_cache_slots(1)
-        .with_max_read_bytes(MAX_HDF5_READ_BYTES);
+        .with_max_chunk_bytes(max_chunk_bytes)
+        .with_max_read_bytes(max_read_bytes);
     H5File::open_with_options(path, opts).map_err(|e| h5_err(path, e))
+}
+
+/// Open an HDF5/NetCDF-4 file in streaming range-backed mode with `hdf5-reader`'s internal
+/// chunk cache disabled so decoded `u16` chunks live exclusively in `composat`'s `SharedBlockCache`.
+pub(crate) fn open_hdf5_streaming(path: &Path) -> Result<H5File> {
+    open_hdf5_streaming_with_limits(path, DEFAULT_MAX_HDF5_CHUNK_BYTES, MAX_HDF5_READ_BYTES)
 }
 
 #[inline]
@@ -764,6 +778,32 @@ mod tests {
         assert_eq!(decoded_be, vec![0x1234, 0xabcd]);
         assert!(matches!(RawU16::decode_vec(&le_bytes, &le_dt, usize::MAX), Some(Err(H5Error::InvalidData(_)))));
         assert!(matches!(RawU16::decode_vec(&[0x34, 0x12, 0xcd], &le_dt, 2), Some(Err(H5Error::InvalidData(_)))));
+    }
+
+    #[test]
+    fn open_hdf5_streaming_with_limits_enforces_and_relaxes_chunk_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("chunked.h5");
+        let data: Vec<u16> = (0..256).collect();
+        let bytes = Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::typed_data("val", vec![16, 16], &data)
+                    .unwrap()
+                    .chunked(vec![16, 16]),
+            )
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .unwrap();
+        fs::write(&path, bytes).unwrap();
+
+        let restricted = open_hdf5_streaming_with_limits(&path, 256, 4096).unwrap();
+        let err = restricted.dataset("val").unwrap().read_array::<u16>().unwrap_err();
+        assert!(matches!(h5_err(&path, err), ComposatError::Hdf5 { .. }));
+
+        let relaxed = open_hdf5_streaming_with_limits(&path, 1024, 4096).unwrap();
+        let got = relaxed.dataset("val").unwrap().read_array::<u16>().unwrap();
+        assert_eq!(got.as_slice().unwrap(), data.as_slice());
     }
 
     #[test]

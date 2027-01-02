@@ -414,6 +414,25 @@ impl SegmentRing {
         guard.push_back(evict);
         reservation.commit();
     }
+
+    /// Evict all currently resident ring entries in FIFO order to lower peak memory before
+    /// non-streaming monolithic decodes fall back to disk.
+    pub(crate) fn evict_all(&self) -> Result<()> {
+        loop {
+            let evict = {
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop_front()
+            };
+            let Some(evict) = evict else {
+                return Ok(());
+            };
+            if let Err(err) = evict() {
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push_front(evict);
+                return Err(err);
+            }
+        }
+    }
 }
 
 /// Split the `lru_budget_bytes` budget between the bounded `SegmentRing` and `SharedBlockCache`
@@ -1207,6 +1226,43 @@ mod tests {
         let seg_500m = 22_000 * 2_200 * 2; // 96.8 MB
         let res = hsd_ring.try_reserve(&hsd_stats, seg_500m).unwrap();
         assert!(res.is_some(), "500 m segment ({seg_500m} B) must fit under 128 MiB budget");
+    }
+
+    #[test]
+    fn segment_ring_evict_all_drains_fifo_and_retains_on_error() {
+        use std::sync::atomic::AtomicBool;
+        let ring = SegmentRing::new(300);
+        let stats = Arc::new(AtomicStoreStats::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let fail_second = Arc::new(AtomicBool::new(true));
+
+        for id in 0..3usize {
+            let res = ring.try_reserve(&stats, 100).unwrap().unwrap();
+            let (ord, st, fail) = (Arc::clone(&order), Arc::clone(&stats), Arc::clone(&fail_second));
+            ring.commit_and_push(res, Box::new(move || {
+                if id == 1 && fail.load(Ordering::SeqCst) {
+                    return Err(ComposatError::Store("simulated spill failure".to_string()));
+                }
+                ord.lock().unwrap().push(id);
+                st.release_memory(100);
+                Ok(())
+            }));
+        }
+        assert_eq!(stats.snapshot().bytes_in_memory, 300);
+
+        // First entry evicts; second fails and must be pushed back without losing quota.
+        assert!(ring.evict_all().is_err());
+        assert_eq!(*order.lock().unwrap(), vec![0]);
+        assert_eq!(stats.snapshot().bytes_in_memory, 200);
+
+        // Clearing fault lets remaining entries drain in FIFO order.
+        fail_second.store(false, Ordering::SeqCst);
+        ring.evict_all().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2]);
+        assert_eq!(stats.snapshot().bytes_in_memory, 0);
+
+        // Repeated call on empty ring is a no-op.
+        ring.evict_all().unwrap();
     }
 
     #[test]
