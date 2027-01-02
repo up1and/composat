@@ -6,12 +6,12 @@
 
 | Command | Purpose |
 | --- | --- |
-| `composat inspect -i <path>` | Inspect a dataset directory or single `.DAT`/`.DAT.bz2`/`.nc` file without decompressing pixel payloads. |
-| `composat list-composites --sensor <ahi\|abi\|fci> [--recipe <file>]` | List available composites and their resolved bands for a sensor. |
+| `composat inspect -i <path>` | Inspect a dataset directory or single `.DAT`/`.DAT.bz2`/`.nc`/`.HDF` file without decompressing pixel payloads (lists available resolutions for multi-resolution sensors). |
+| `composat list-composites --sensor <ahi\|abi\|fci\|agri> [--recipe <file>]` | List available composites and their resolved bands for a sensor. |
 | `composat list-enhancements [--recipe <file>]` | List built-in and custom enhancement presets. |
 | `composat render -i <dir> -c <list> ...` | Render one or more composites/bands to GeoTIFF/COG, PNG, WebP, or NetCDF-4. |
-| `composat verify-read -i <dir> -b <band> [...]` | Benchmark single-band read/calibration throughput and cache stats across store modes. |
-| `composat verify-geo -i <dir> [...]` | Verify GEOS projection round-trip accuracy, viewing angles, and tiled resampling. |
+| `composat verify-read -i <dir> -b <band> [--resolution <m>] [...]` | Benchmark single-band read/calibration throughput and cache stats across store modes. |
+| `composat verify-geo -i <dir> [--resolution <m>] [...]` | Verify GEOS projection round-trip accuracy, viewing angles, and tiled resampling. |
 
 ### Common `render` Examples
 

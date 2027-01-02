@@ -1,6 +1,6 @@
 # Composat
 
-A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and reprojection tool supporting **Himawari-8/9 (AHI)**, **GOES-16/17/18/19 (ABI)**, and **Meteosat-12 / MTG-I1 (FCI)**.
+A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and reprojection tool supporting **Himawari-8/9 (AHI)**, **GOES-16/17/18/19 (ABI)**, **Meteosat-12 / MTG-I1 (FCI)**, and **FY-4B (AGRI)**.
 
 ## Features
 
@@ -8,15 +8,16 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
   - **Himawari-8/9 AHI**: Native `.DAT` and multi-member `.DAT.bz2` HSD decoding and calibration.
   - **GOES-16/17/18/19 ABI**: NetCDF-4/HDF5 L1b reader via `hdf5-reader` (`sweep=x` fixed-grid GEOS).
   - **Meteosat-12 FCI**: Multi-chunk NetCDF-4/HDF5 L1c reader via `hdf5-reader` (row-sorted chunk assembly, automatic South-to-North flip, dual-gain `ir_38`, FDHSI/HRFI coexistence).
-- **Adaptive low-overhead I/O**: Bounded in-memory/spill-backed `BandStore` for HSD, chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4, and an optional hardened persistent `mmap` cache (`--cache-dir`) with full streaming CRC32, `sync_all` + atomic rename publication, 4 KiB source header digest, and zero-copy reads/writes for hot re-renders across runs.
+  - **FY-4B AGRI**: HDF5 L1 `DISK`/`REGC` reader via `hdf5-reader` (`sweep=y` CGMS GEOS, multi-resolution `0500M`–`4000M` variant auto-selection & fallback, coarse direct-read, and single-flight spill/LRU handling for `922 MiB` 500 m single-chunk files within the default `512 MiB` budget).
+- **Adaptive low-overhead I/O**: Bounded in-memory/spill-backed `BandStore` for HSD and FY-4B AGRI, chunk-cached single-flight `SharedBlockCache` (default `512 MiB` LRU) for HDF5/NetCDF-4, and an optional hardened persistent `mmap` cache (`--cache-dir`) with full streaming CRC32, `sync_all` + atomic rename publication, 4 KiB source header digest, and zero-copy reads/writes for hot re-renders across runs.
 - **Pure-Rust geo & output pipeline**: GEOS projection (`sweep=x` and `sweep=y`), `proj4rs` reprojection, viewing/solar angle calculation, fused batch rendering, and atomic output in GeoTIFF / BigTIFF / COG (`deflate` / `zstd` / `lzw` / `none`), streaming PNG, lossless WebP, and CF-1.8 NetCDF-4 (`deflate`+`shuffle` / `none`; buffered in memory before write, no streaming disk output).
-- **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (real green on AHI/FCI, 3-band synthetic green on ABI), with SunZ, Rayleigh correction, sharpening, and CIRA stretch.
+- **Built-in RGBs & true color**: 18 meteorological and true-color composites per sensor (17/18 on FY-4B AGRI, skipping `airmass` due to missing 9.7 µm band; real green on AHI/FCI, 3-band synthetic green on ABI/AGRI), with SunZ, Rayleigh correction, dynamic ratio sharpening, and CIRA stretch.
 - **Extensible recipe engine**: Add or override composite recipes via external TOML or YAML files.
 
 ## Documentation
 
 - [Architecture & Pipeline](docs/architecture.md) — Crate layout, tiled execution, memory/cache modes, projections, and GeoTIFF/COG/PNG/WebP/NetCDF-4 writers.
-- [Sensors, Calibration & Rayleigh LUTs](docs/sensors-and-luts.md) — Supported sensors (AHI, ABI, FCI), band alias table, calibration modes, and `.rlut` setup.
+- [Sensors, Calibration & Rayleigh LUTs](docs/sensors-and-luts.md) — Supported sensors (AHI, ABI, FCI, AGRI), band alias table, calibration modes, and `.rlut` setup.
 - [Recipes & Enhancements](docs/recipes.md) — Built-in composites, custom TOML/YAML recipe syntax, modifiers, and enhancement presets.
 - [CLI, Rust & Python Reference](docs/cli-and-python.md) — Command-line subcommands, Rust crate facade, and Python (`composat-py`) API.
 
@@ -25,7 +26,7 @@ A pure-Rust, zero-C-dependency geostationary satellite imagery compositing and r
 ```text
 composat/
 ├── crates/
-│   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI readers, projections, recipes, GeoTIFF/COG/PNG/WebP/NetCDF-4 writers
+│   ├── composat/       # Sensor-agnostic pipeline, AHI/ABI/FCI/AGRI readers, projections, recipes, GeoTIFF/COG/PNG/WebP/NetCDF-4 writers
 │   │   └── recipes/    # Built-in TOML recipes
 │   ├── composat-cli/   # Command-line interface (binary name: composat)
 │   └── composat-py/    # Optional PyO3 Python bindings
@@ -77,22 +78,23 @@ If `.rlut` files are not available for a sensor, pass `--rayleigh lut-or-analyti
 
 ### Inspect Metadata
 
-`composat` auto-detects HSD, GOES ABI, and Meteosat-12 FCI inputs without decompressing image payloads:
+`composat` auto-detects HSD, GOES ABI, Meteosat-12 FCI, and FY-4B AGRI inputs without decompressing image payloads:
 
 ```bash
 # Inspect a dataset directory (summary across all bands)
 composat inspect -i data/hsd/HS_H09_20261225_0220_FLDK/
 composat inspect -i data/goes/GOES19_2026d100_0400/
 composat inspect -i data/meteosat/<fci_product_dir>/
+composat inspect -i data/fy4b/FY4B_20261231_0100_DISK/
 
-# Inspect a single file (.DAT, .DAT.bz2, or .nc)
+# Inspect a single file (.DAT, .DAT.bz2, .nc, or .HDF)
 composat inspect -i data/hsd/HS_H09_20261225_0220_FLDK/HS_H09_20261225_0220_B13_FLDK_R20_S0110.DAT.bz2
 ```
 
 ### List Composites & Enhancements
 
 ```bash
-composat list-composites --sensor ahi   # or abi / fci
+composat list-composites --sensor ahi   # or abi / fci / agri
 composat list-composites --sensor fci --recipe custom.toml
 composat list-enhancements
 ```
@@ -104,6 +106,7 @@ composat list-enhancements
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ -c dust -o output/dust.tif
 composat render -i data/goes/GOES19_2026d100_0400/ -c true_color --rayleigh lut-or-analytic -o output/goes_tc.tif
 composat render -i data/meteosat/<fci_product_dir>/ -c true_color --rayleigh lut-or-analytic -o output/fci_tc.tif
+composat render -i data/fy4b/FY4B_20261231_0100_DISK/ -c true_color --resolution 2000 --rayleigh analytic-only -o output/fy4b_tc_2000.tif
 
 # Batch rendering (fused pass shares BandStore, coordinate maps, and angles)
 composat render -i data/hsd/HS_H09_20261225_0220_FLDK/ \
@@ -154,7 +157,7 @@ Use `--format gray8` / `--format float32` for explicit single-band output, `--fo
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-i, --input` | Dataset directory (HSD, GOES ABI, or Meteosat-12 FCI) | required |
+| `-i, --input` | Dataset directory or file (HSD, GOES ABI, Meteosat-12 FCI, or FY-4B AGRI) | required |
 | `-c, --composites` | Comma-separated composite names or band keys (e.g. `dust`, `B13`, `C13`, `ir_105`) | required |
 | `-o, --output` | Output file path (single composite only; `.tif`/`.tiff`, `.png`, `.webp`, `.nc`/`.nc4` infers format) | - |
 | `--out-dir` | Output directory for batch renders (`<composite>.<ext>`) | `.` |
@@ -194,7 +197,7 @@ All 18 built-in composites are defined once in [crates/composat/recipes/composit
 - **True Color & Day/Night**: `true_color`, `true_color_with_night_ir`, `geo_color`, `natural_color`, `colorized_ir_clouds`
 - **Meteorological RGBs**: `airmass`, `dust`, `ash`, `night_microphysics`, `fog`, `day_microphysics`, `convection`, `fire_temperature`, `cloud_phase_distinction`, `cloudtop`, `simple_water_vapor`, `differential_water_vapor`, `snow`
 
-Run `composat list-composites --sensor <ahi|abi|fci>` to inspect the exact resolved band mappings and descriptions. ABI (`C01`–`C16`) overrides `true_color` and `geo_color` to use 3-band synthetic green; FCI (`vis_04`–`ir_133`) maps `ir_112` to `ir_105` and uses real green `vis_05`. External `--recipe` files may use either standard spectral aliases or sensor-native band codes.
+Run `composat list-composites --sensor <ahi|abi|fci|agri>` to inspect the exact resolved band mappings and descriptions. ABI (`C01`–`C16`) overrides `true_color` and `geo_color` to use 3-band synthetic green; FCI (`vis_04`–`ir_133`) maps `ir_112` to `ir_105` and uses real green `vis_05`; AGRI (`C01`–`C15`) uses 3-band synthetic green, overrides `fire_temperature` red to high-dynamic `C07`, maps `ir_112` to `C13`, and automatically skips `airmass` (no 9.7 µm band). External `--recipe` files may use either standard spectral aliases or sensor-native band codes.
 
 ### Custom Recipes
 

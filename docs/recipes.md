@@ -11,6 +11,8 @@ Composat ships 18 sensor-agnostic composites in `crates/composat/recipes/composi
 
 You can also render any individual band directly by native code (e.g. `B13`, `C13`, `ir_105`) or spectral alias.
 
+> **Note**: FY-4B AGRI provides 17/18 built-in composites (`airmass` is automatically skipped because AGRI lacks a 9.7 µm ozone band) and overrides `fire_temperature` red to use high-dynamic `C07` (3.75 µm).
+
 ## Composite Types
 
 External recipe files use `[composites.<name>]` (TOML) or `composites:` (YAML) with one of four `type` values:
@@ -42,7 +44,7 @@ enhancement = "ir_clouds_spectral"
 
 ### 3. `true_color` — True / Natural Color
 
-Supports `red`, `green`, `blue` channels, top-level `modifiers`, optional `sharpen` (`ratio_sharpen`), and `enhancement` (default `cira_true_color`). The `green` channel can be a direct band, `ndvi_hybrid_green`, or `synthetic_green` (3-band weighted blend for ABI).
+Supports `red`, `green`, `blue` channels, top-level `modifiers`, optional `sharpen` (`ratio_sharpen`), and `enhancement` (default `cira_true_color`). The `green` channel can be a direct band, `ndvi_hybrid_green`, or `synthetic_green` (3-band weighted blend for ABI and AGRI).
 
 ### 4. `day_night` — Day/Night Blend
 

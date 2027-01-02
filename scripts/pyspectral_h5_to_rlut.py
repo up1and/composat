@@ -1,4 +1,4 @@
-"""Convert pyspectral HDF5 Rayleigh LUTs (convolved with AHI RSR) to composat `.rlut` files.
+"""Convert pyspectral HDF5 Rayleigh LUTs (convolved with sensor RSR) to composat `.rlut` files.
 
 Binary format (`SRLT` v1, Little-Endian):
   [0..4]   magic = b"SRLT"
@@ -15,6 +15,7 @@ Binary format (`SRLT` v1, Little-Endian):
 
 Usage:
   python scripts/pyspectral_h5_to_rlut.py --atmosphere us-standard --aerosol-type rayleigh_only --out-dir ./luts --verify
+  python scripts/pyspectral_h5_to_rlut.py --sensor agri --atmosphere us-standard --aerosol-type rayleigh_only --out-dir ./luts --verify
 """
 
 from __future__ import annotations
@@ -35,6 +36,13 @@ RLUT_FLAG_HAS_CRC32 = 0x0001
 HEADER_FMT = "<4sHH HHH III I"
 HEADER_LEN = struct.calcsize(HEADER_FMT)
 assert HEADER_LEN == 30
+
+SENSOR_DEFAULTS = {
+    "ahi": ("Himawari-8", "B01,B02,B03"),
+    "abi": ("GOES-16", "C01,C02"),
+    "fci": ("Meteosat-12", "vis_04,vis_05,vis_06"),
+    "agri": ("FY-4B", "C01,C02"),
+}
 
 
 def default_cache_dir() -> Path:
@@ -229,15 +237,27 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Convert pyspectral Rayleigh HDF5 LUTs to composat .rlut binary files."
     )
-    parser.add_argument("--platform", default="Himawari-8", help="Satellite platform (default: Himawari-8)")
-    parser.add_argument("--sensor", default="ahi", help="Sensor name (default: ahi)")
+    parser.add_argument(
+        "--platform",
+        default=None,
+        help="Satellite platform (default: inferred from --sensor, e.g. Himawari-8, GOES-16, Meteosat-12, FY-4B)",
+    )
+    parser.add_argument(
+        "--sensor",
+        default="ahi",
+        help="Sensor name: ahi, abi, fci, or agri (default: ahi)",
+    )
     parser.add_argument("--atmosphere", default="us-standard", help="pyspectral atmosphere profile")
     parser.add_argument(
         "--aerosol-type",
         default="rayleigh_only",
         help="pyspectral aerosol type (default: rayleigh_only, matching Satpy ahi.yaml)",
     )
-    parser.add_argument("--bands", default="B01,B02,B03", help="Comma-separated AHI band names")
+    parser.add_argument(
+        "--bands",
+        default=None,
+        help="Comma-separated band names (default: inferred from --sensor, e.g. C01,C02 for agri)",
+    )
     parser.add_argument(
         "--out-dir",
         type=Path,
@@ -253,32 +273,37 @@ def main() -> int:
         print(f"ERROR: pyspectral is required ({exc}). Install with: pip install pyspectral", file=sys.stderr)
         return 1
 
+    sensor_lower = args.sensor.strip().lower()
+    default_platform, default_bands = SENSOR_DEFAULTS.get(sensor_lower, ("Himawari-8", "B01,B02,B03"))
+    platform = args.platform or default_platform
+    bands_arg = args.bands or default_bands
+
     ray = Rayleigh(
-        args.platform,
-        args.sensor,
+        platform,
+        sensor_lower,
         atmosphere=args.atmosphere,
         aerosol_type=args.aerosol_type,
     )
     sunz_sec, satz_sec, azi = extract_lut_axes(ray)
     print(f"Using native HDF5 axes from {ray.reflectance_lut_filename} ({args.aerosol_type})")
 
-    if args.sensor.lower() in ("ahi", "abi"):
-        bands = [b.strip().upper() for b in args.bands.split(",") if b.strip()]
+    if sensor_lower in ("ahi", "abi", "agri"):
+        bands = [b.strip().upper() for b in bands_arg.split(",") if b.strip()]
     else:
-        bands = [b.strip() for b in args.bands.split(",") if b.strip()]
+        bands = [b.strip() for b in bands_arg.split(",") if b.strip()]
     rng = np.random.default_rng(42)
 
     for band in bands:
         print(f"Generating {band} ({args.atmosphere}) on grid {len(sunz_sec)}x{len(satz_sec)}x{len(azi)}...")
         refl = build_grid_for_band(ray, band, sunz_sec, satz_sec, azi)
-        out_path = args.out_dir / f"{args.sensor}_{band}_{args.atmosphere}.rlut"
-        write_rlut(out_path, args.atmosphere, args.sensor, band, sunz_sec, satz_sec, azi, refl)
+        out_path = args.out_dir / f"{sensor_lower}_{band}_{args.atmosphere}.rlut"
+        write_rlut(out_path, args.atmosphere, sensor_lower, band, sunz_sec, satz_sec, azi, refl)
         size_kb = out_path.stat().st_size / 1024.0
         print(f"  Wrote {out_path} ({size_kb:.1f} KiB)")
 
         if args.verify:
             atm2, sen2, b2, s2, v2, a2, r2 = read_rlut(out_path)
-            assert (atm2, sen2, b2) == (args.atmosphere, args.sensor, band)
+            assert (atm2, sen2, b2) == (args.atmosphere, sensor_lower, band)
             max_err = 0.0
             for _ in range(16):
                 sd = float(rng.uniform(5.0, 75.0))

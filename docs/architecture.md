@@ -12,7 +12,7 @@ Composat is organized as a Cargo workspace with three crates:
 
 Every render flows through six stages:
 
-1. **Discovery (`reader`)**: Scans input files eagerly in parallel (`par_iter`) to parse metadata and headers without decompressing pixel payloads, collecting FCI calibrations in a single pass. Auto-detects Himawari AHI (HSD), GOES ABI (NetCDF-4), and Meteosat-12 FCI (NetCDF-4).
+1. **Discovery (`reader`)**: Scans input files eagerly in parallel (`par_iter`) to parse metadata and headers without decompressing pixel payloads, collecting FCI calibrations in a single pass. Auto-detects Himawari AHI (HSD), GOES ABI (NetCDF-4), Meteosat-12 FCI (NetCDF-4), and FY-4B AGRI (HDF5 `DISK`/`REGC`, multi-resolution variant aggregation).
 2. **Recipe Resolution (`recipe`)**: Resolves composite names, standard spectral aliases, per-sensor overrides, modifiers, and enhancement presets into a concrete `CompositeSpec`.
 3. **Band Storage (`store`)**: Opens only required bands via `BandStore`, providing calibrated 16-bit lookup tables (`CalibrationLut`), thread-safe rectangular reads, and an optional persistent `mmap` cache (`--cache-dir`).
 4. **Scheduling (`scheduler`)**: Partitions the target `AreaDefinition` into tiles (or strips) and executes worker threads with Rayon (fusing compatible composites in `render_batch`), compressing blocks in workers and streaming finished blocks over per-target bounded channels to scoped writer threads.
@@ -25,8 +25,8 @@ Every render flows through six stages:
 
 | Mode | Behavior | Best For |
 | --- | --- | --- |
-| `auto` | Uses `spill` for HSD and `chunk_cached` for HDF5/NetCDF-4 (ABI/FCI). | Default general use. |
-| `spill` | Concurrently decompresses HSD segments into a bounded in-memory ring, spilling overflow to `--spill-dir` (removed on exit) and serving reads via LRU. | Reprojection, cropping, or multi-composite batch renders on HSD. |
+| `auto` | Uses `spill` for sequential/monolithic-chunk formats (HSD and FY-4B AGRI) and `chunk_cached` for tiled HDF5/NetCDF-4 (ABI/FCI). | Default general use. |
+| `spill` | Concurrently decompresses HSD segments into a bounded in-memory ring, spilling overflow to `--spill-dir` (removed on exit) and serving reads via LRU. AGRI's single-chunk full-disk bands (up to `922 MiB` at `500 m`) decompress once via single-flight into `SegmentRing` or a temporary `SpillFile` (or `.cmmap` with `--cache-dir`) and serve 64-row blocks through `SharedBlockCache` without raising the default `512 MiB` budget. | Reprojection, cropping, or multi-composite batch renders on HSD and FY-4B AGRI. |
 | `memory` | Keeps decompressed segments in RAM up to `--memory-limit`, spilling overflow to `--spill-dir`. | Fast batch renders with ample RAM. |
 | `chunk_cached` | Single-flight LRU `SharedBlockCache` (default `512 MiB`) so concurrent tiles decompress each HDF5 chunk once. | GOES ABI and Meteosat-12 FCI NetCDF-4 datasets. |
 
@@ -34,7 +34,7 @@ Orthogonal to the store mode, `--cache-dir` (`Scene::with_cache_dir`) persists d
 
 ## Geometry, Projections & Angles
 
-- **Native GEOS (`geo::geos`)**: Pure-Rust geostationary projection supporting both `sweep=x` (GOES ABI) and `sweep=y` (Himawari AHI, Meteosat FCI), with ellipsoid visibility checks and CGMS/fixed-grid conversions.
+- **Native GEOS (`geo::geos`)**: Pure-Rust geostationary projection supporting both `sweep=x` (GOES ABI) and `sweep=y` (Himawari AHI, Meteosat FCI, FY-4B AGRI), with ellipsoid visibility checks and CGMS/fixed-grid conversions.
 - **Reprojection (`geo::projection`)**: Uses `proj4rs` for arbitrary PROJ4 strings and common EPSG shortcuts (`EPSG:4326`, `EPSG:3857` / `web_mercator`), using adaptive coarse-grid bilinear inverse projection with exact per-pixel fallback and cached tile coordinate maps keyed by 128-bit grid fingerprints.
 - **Angles (`geo::angles`)**: Computes solar zenith/azimuth and satellite viewing angles on a coarse tile grid with bilinear interpolation, falling back to exact per-pixel evaluation near the terminator or disk limb.
 
