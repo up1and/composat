@@ -148,14 +148,18 @@ fn test_multi_sensor_builtin_parity() {
     assert_eq!(ahi.list().len(), 18);
     assert_eq!(abi.list().len(), 18);
     assert_eq!(fci.list().len(), 18);
-    assert_eq!(agri.list().len(), 0);
+    assert_eq!(agri.list().len(), 17);
+    assert!(agri.get("airmass").is_err());
 
-    // Same composite names across AHI, ABI, and FCI.
+    // Same composite names across AHI, ABI, and FCI; AGRI matches minus `airmass`.
     let names = |r: &RecipeRegistry| -> Vec<String> {
         r.list().into_iter().map(|c| c.name.clone()).collect()
     };
     assert_eq!(names(&ahi), names(&abi));
     assert_eq!(names(&ahi), names(&fci));
+    let ahi_without_airmass: Vec<String> =
+        names(&ahi).into_iter().filter(|n| n != "airmass").collect();
+    assert_eq!(names(&agri), ahi_without_airmass);
 
     // True color green variant & Rayleigh bands.
     match &ahi.get("true_color").unwrap().kind {
@@ -206,8 +210,25 @@ fn test_multi_sensor_builtin_parity() {
     }
     assert_eq!(fci.get("true_color").unwrap().rayleigh_bands(), bks(&["vis_04", "vis_05", "vis_06"]));
 
+    match &agri.get("true_color").unwrap().kind {
+        CompositeKind::TrueColor(spec) => {
+            assert_eq!(spec.red.band, bk("C02"));
+            assert_eq!(spec.blue.band, bk("C01"));
+            assert!(matches!(
+                &spec.green,
+                TrueColorGreenSpec::SyntheticGreen { red, nir, blue, weights, modifiers }
+                if *red == bk("C02") && *nir == bk("C03") && *blue == bk("C01")
+                    && *weights == [0.45, 0.10, 0.45]
+                    && modifiers == &[ModifierKind::SunzCorrected, ModifierKind::RayleighCorrected]
+            ));
+            assert_eq!(spec.sharpen.high_res_band, bk("C02"));
+        }
+        _ => panic!("expected AGRI true_color to be TrueColor"),
+    }
+    assert_eq!(agri.get("true_color").unwrap().rayleigh_bands(), bks(&["C01", "C02"]));
+
     // GeoColor green variant & inherited modifiers (including sunz_reduced).
-    for (reg, is_synthetic) in [(&ahi, false), (&fci, false), (&abi, true)] {
+    for (reg, is_synthetic) in [(&ahi, false), (&fci, false), (&abi, true), (&agri, true)] {
         match &reg.get("geo_color").unwrap().kind {
             CompositeKind::DayNight(dn) => {
                 assert_eq!(dn.lim_low_deg, 78.0);
@@ -235,8 +256,8 @@ fn test_multi_sensor_builtin_parity() {
         }
     }
 
-    // true_color_with_night_ir day spec must match true_color spec verbatim on all 3 sensors.
-    for reg in [&ahi, &abi, &fci] {
+    // true_color_with_night_ir day spec must match true_color spec verbatim on all 4 sensors.
+    for reg in [&ahi, &abi, &fci, &agri] {
         let tc_spec = match &reg.get("true_color").unwrap().kind {
             CompositeKind::TrueColor(s) => s,
             _ => panic!("expected TrueColor"),
@@ -270,6 +291,13 @@ fn test_multi_sensor_builtin_parity() {
         },
         bk("vis_06")
     );
+    assert_eq!(
+        match &agri.get("natural_color").unwrap().kind {
+            CompositeKind::TrueColor(s) => s.sharpen.high_res_band.clone(),
+            _ => panic!("expected TrueColor"),
+        },
+        bk("C02")
+    );
 
     // FCI maps ir_112 -> ir_105 for fog, day_microphysics, cloudtop, and snow.
     assert_eq!(fci.get("fog").unwrap().required_bands(), bks(&["ir_105", "ir_123", "ir_87"]));
@@ -291,6 +319,21 @@ fn test_multi_sensor_builtin_parity() {
     assert_eq!(abi.get("airmass").unwrap().required_bands(), bks(&["C08", "C10", "C12", "C13"]));
     assert_eq!(abi.get("fire_temperature").unwrap().required_bands(), bks(&["C05", "C06", "C07"]));
     assert_eq!(abi.get("fire_temperature").unwrap().calibration_target(), CalibrationTarget::Radiance);
+
+    // AGRI spot checks for alias mapping and fire_temperature C07 override.
+    assert_eq!(agri.get("dust").unwrap().required_bands(), bks(&["C12", "C13", "C14"]));
+    assert_eq!(agri.get("fog").unwrap().required_bands(), bks(&["C12", "C13", "C14"]));
+    assert_eq!(
+        agri.get("day_microphysics").unwrap().required_bands(),
+        bks(&["C03", "C08", "C13", "C15"])
+    );
+    assert_eq!(agri.get("cloudtop").unwrap().required_bands(), bks(&["C08", "C13", "C14"]));
+    assert_eq!(
+        agri.get("snow").unwrap().required_bands(),
+        bks(&["C03", "C05", "C08", "C13", "C15"])
+    );
+    assert_eq!(agri.get("fire_temperature").unwrap().required_bands(), bks(&["C05", "C06", "C07"]));
+    assert_eq!(agri.get("fire_temperature").unwrap().calibration_target(), CalibrationTarget::Radiance);
 }
 
 #[test]
@@ -406,7 +449,7 @@ fn test_unified_enhancement_presets_and_overrides() {
     let agri = RecipeRegistry::builtin_for(SensorKind::Agri).unwrap();
     assert_eq!(reg.list_enhancements().len(), 5);
     assert_eq!(agri.list_enhancements().len(), 5);
-    assert_eq!(agri.list().len(), 0);
+    assert_eq!(agri.list().len(), 17);
     for name in [
         "cira_true_color",
         "crefl_true_color",

@@ -11,6 +11,7 @@ use crate::error::{ComposatError, Result};
 use crate::geo::AreaDefinition;
 use crate::modifier::{RayleighBandSet, RayleighMode, RayleighSource};
 use crate::reader::abi::{is_abi_dir, is_abi_file, AbiDataset};
+use crate::reader::agri::{is_agri_dir, is_agri_file, AgriDataset};
 use crate::reader::fci::{is_fci_dir, is_fci_file, FciDataset};
 use crate::reader::hsd::{is_hsd_dir, is_hsd_file, HsdDataset};
 use crate::reader::{BandAccessPattern, SatelliteDataset};
@@ -288,6 +289,8 @@ fn classify_sensor_file(path: &Path) -> Result<SensorKind> {
         Ok(SensorKind::Abi)
     } else if is_fci_file(path) {
         Ok(SensorKind::Fci)
+    } else if is_agri_file(path) {
+        Ok(SensorKind::Agri)
     } else {
         Err(ComposatError::Store(format!(
             "unsupported or unrecognized satellite dataset file '{}'",
@@ -372,6 +375,9 @@ impl Scene {
             if is_fci_dir(p) {
                 return Self::from_fci_dir(p);
             }
+            if is_agri_dir(p) {
+                return Self::from_agri_dir(p);
+            }
         } else if p.is_file() {
             return Self::open_files(&[p.to_path_buf()]);
         }
@@ -399,7 +405,7 @@ impl Scene {
             SensorKind::Ahi => Self::from_hsd_files(paths),
             SensorKind::Abi => Self::from_abi_files(paths),
             SensorKind::Fci => Self::from_fci_files(paths),
-            SensorKind::Agri => unreachable!("open_files does not classify AGRI files"),
+            SensorKind::Agri => Self::from_agri_files(paths),
         }
     }
 
@@ -425,6 +431,14 @@ impl Scene {
 
     pub fn from_fci_files(paths: &[PathBuf]) -> Result<Self> {
         Self::from_dataset(Arc::new(FciDataset::from_files(paths)?))
+    }
+
+    pub fn from_agri_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::from_dataset(Arc::new(AgriDataset::from_dir(dir)?))
+    }
+
+    pub fn from_agri_files(paths: &[PathBuf]) -> Result<Self> {
+        Self::from_dataset(Arc::new(AgriDataset::from_files(paths)?))
     }
 
     pub fn from_dataset(dataset: Arc<dyn SatelliteDataset>) -> Result<Self> {
@@ -1106,5 +1120,63 @@ mod tests {
             }
             _ => panic!("expected analytic Rayleigh sources"),
         }
+    }
+
+    #[test]
+    fn scene_open_and_open_files_autodetects_synthetic_agri() {
+        use crate::reader::agri::discovery::test_util::write_synth_agri_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ch_2000: Vec<(u8, u16)> = (1..=8).map(|c| (c, 200)).collect();
+        let ch_4000: Vec<(u8, u16)> = (1..=15).map(|c| (c, 300)).collect();
+        let f2000 = write_synth_agri_file(
+            dir.path(),
+            "FY4B-_AGRI--_N_DISK_1050E_L1-_FDI-_MULT_NOM_20261231010000_20261231011459_2000M_V0001.HDF",
+            "DISK",
+            105.0,
+            56.0,
+            16,
+            0,
+            0,
+            &ch_2000,
+            None,
+        );
+        let f4000 = write_synth_agri_file(
+            dir.path(),
+            "FY4B-_AGRI--_N_DISK_1050E_L1-_FDI-_MULT_NOM_20261231010000_20261231011459_4000M_V0001.HDF",
+            "DISK",
+            105.0,
+            112.0,
+            8,
+            0,
+            0,
+            &ch_4000,
+            None,
+        );
+
+        let scene_dir = Scene::open(dir.path()).unwrap();
+        assert_eq!(scene_dir.dataset().sensor(), SensorKind::Agri);
+        assert_eq!(scene_dir.dataset().available_bands().len(), 15);
+        assert_eq!(scene_dir.registry().list().len(), 17);
+        assert!(scene_dir.registry().get("airmass").is_err());
+        assert_eq!(scene_dir.native_resolution("true_color").unwrap(), 2000);
+        assert_eq!(scene_dir.native_resolution("fire_temperature").unwrap(), 2000);
+        assert_eq!(scene_dir.native_resolution("dust").unwrap(), 4000);
+
+        let scene_single = Scene::open(&f4000).unwrap();
+        assert_eq!(scene_single.dataset().sensor(), SensorKind::Agri);
+        assert_eq!(scene_single.native_resolution("true_color").unwrap(), 4000);
+
+        let scene_files = Scene::open_files(&[f2000, f4000]).unwrap();
+        assert_eq!(scene_files.dataset().sensor(), SensorKind::Agri);
+        assert_eq!(scene_files.dataset().available_bands().len(), 15);
+        assert_eq!(scene_files.native_resolution("true_color").unwrap(), 2000);
+        assert_eq!(scene_files.native_resolution("dust").unwrap(), 4000);
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_tif = out_dir.path().join("dust.tif");
+        let report = scene_dir.render("dust", &out_tif, &RenderOptions::default()).unwrap();
+        assert!(report.width > 0 && report.height > 0);
+        assert!(out_tif.exists());
     }
 }

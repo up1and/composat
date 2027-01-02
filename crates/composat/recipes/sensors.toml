@@ -62,3 +62,34 @@ green = { kind = "synthetic_green", red = "vis_red", nir = "nir_086", blue = "vi
 [sensors.abi.overrides.geo_color]
 description = "GeoColor day/night blend (CIMSS SyntheticGreen day + high/low IR night clouds)"
 green = { kind = "synthetic_green", red = "vis_red", nir = "nir_086", blue = "vis_blue", weights = [0.45, 0.10, 0.45] }
+
+[sensors.agri.bands]
+vis_blue  = "C01"
+vis_red   = "C02"
+nir_086   = "C03"
+nir_16    = "C05"
+nir_22    = "C06"
+ir_39     = "C08"
+wv_62     = "C09"
+wv_69     = "C10"
+wv_73     = "C11"
+ir_86     = "C12"
+ir_105    = "C13"
+ir_112    = "C13" # AGRI has no 11.2 um band; reuse 10.8 um window channel.
+ir_123    = "C14"
+ir_133    = "C15"
+
+# AGRI lacks a native ~0.51 um green band (override with CIMSS synthetic green)
+# and a 9.7 um ozone band (leaving ir_97 unmapped so `airmass` is skipped).
+# Top-level modifiers are inherited from composites.toml; true_color_with_night_ir follows via day = "true_color".
+[sensors.agri.overrides.true_color]
+description = "True Color RGB (SunZ + Rayleigh + CIMSS SyntheticGreen + RatioSharpened + CIRA)"
+green = { kind = "synthetic_green", red = "vis_red", nir = "nir_086", blue = "vis_blue", weights = [0.45, 0.10, 0.45] }
+
+[sensors.agri.overrides.geo_color]
+description = "GeoColor day/night blend (CIMSS SyntheticGreen day + high/low IR night clouds)"
+green = { kind = "synthetic_green", red = "vis_red", nir = "nir_086", blue = "vis_blue", weights = [0.45, 0.10, 0.45] }
+
+# Use AGRI's high-dynamic 3.75 um channel (C07, up to ~405 K) for hot fire pixels instead of C08.
+[sensors.agri.overrides.fire_temperature]
+red = { expr = "C07", min = 0.0, max = 3.5 }

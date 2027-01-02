@@ -24,6 +24,14 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
     Ok(v)
 }
 
+fn parse_positive_u32(s: &str) -> Result<u32, String> {
+    let v: u32 = s.parse().map_err(|_| format!("invalid resolution '{s}' (expected >= 1)"))?;
+    if v == 0 {
+        return Err("resolution must be >= 1".to_string());
+    }
+    Ok(v)
+}
+
 #[derive(Args)]
 pub struct VerifyReadArgs {
     /// Path to a directory (or file) containing satellite dataset files.
@@ -32,6 +40,9 @@ pub struct VerifyReadArgs {
     /// Band identifier (e.g. B01, B03, B13, C02, C13, vis_06, ir_105).
     #[arg(short, long)]
     pub band: BandKey,
+    /// Optional target resolution in meters for multi-resolution sensors (e.g. 500, 1000, 2000, 4000).
+    #[arg(long, value_parser = parse_positive_u32)]
+    pub resolution: Option<u32>,
     /// BandStore access mode (`auto`, `spill`, `memory`, or `chunk_cached`).
     #[arg(long, default_value = "auto")]
     pub mode: BandStoreMode,
@@ -54,12 +65,15 @@ pub struct VerifyReadArgs {
 
 #[derive(Args)]
 pub struct VerifyGeoArgs {
-    /// Path to a directory containing satellite dataset files (HSD, GOES ABI, or Meteosat-12 FCI).
+    /// Path to a directory containing satellite dataset files (HSD, GOES ABI, Meteosat-12 FCI, or FY-4B AGRI).
     #[arg(short, long)]
     pub input: PathBuf,
     /// Band identifier (e.g. B01, B03, B13, C13, ir_105; defaults to B13 if available, otherwise the first available band).
     #[arg(short, long)]
     pub band: Option<BandKey>,
+    /// Optional target resolution in meters for multi-resolution sensors (e.g. 500, 1000, 2000, 4000).
+    #[arg(long, value_parser = parse_positive_u32)]
+    pub resolution: Option<u32>,
     #[command(flatten)]
     pub area: AreaArgs,
     /// Resampling kernel (`nearest` or `bilinear`).
@@ -131,7 +145,10 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
     }
     let t0 = Instant::now();
     let ds: Arc<dyn SatelliteDataset> = Scene::open(&args.input)?.dataset_arc();
-    let meta = ds.band_meta(&args.band)?.clone();
+    let meta = match args.resolution {
+        Some(res) => ds.band_meta_for_resolution(&args.band, res)?.clone(),
+        None => ds.band_meta(&args.band)?.clone(),
+    };
     let (width, height) = (meta.area.width(), meta.area.height());
 
     let budget_bytes = mib_to_bytes(args.memory_limit_mb)?;
@@ -152,7 +169,10 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
     let mode_label = format!("{store_mode:?}");
 
     let store = BandStore::with_cache_dir(ds, store_mode, args.cache_dir);
-    let band_src = store.open_band(&args.band)?;
+    let band_src = match args.resolution {
+        Some(res) => store.open_band_for_resolution(&args.band, res)?,
+        None => store.open_band(&args.band)?,
+    };
     let lut = band_src.build_calibrator(CalibMode::Nominal, CalibrationTarget::Physical)?;
     let mut phys_buf = vec![0.0f32; width * args.strip_rows];
     let mut raw_buf = Vec::new();
@@ -165,15 +185,15 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
             let rows = (height - y).min(args.strip_rows);
             let n = width * rows;
             raw_buf.resize(n, 0);
-            store.read_row_range(&args.band, y, rows, &mut raw_buf[..n])?;
+            band_src.read_rect_raw(0, y, width, rows, &mut raw_buf[..n])?;
             phys_buf.resize(n, 0.0);
             lut.calibrate_slice(&raw_buf[..n], &mut phys_buf[..n]);
             ps.accumulate(&phys_buf[..n]);
             y += rows;
         }
         println!(
-            "Pass {} ({mode_label}): band={} dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
-            pass + 1, args.band, width, height, meta.quantity.unit(),
+            "Pass {} ({mode_label}): band={} res={}m dims={}x{} unit={} total={} valid={} nan={} min={:.4} max={:.4} mean={:.4} elapsed={:.2?} stats={:?}",
+            pass + 1, args.band, meta.nominal_resolution_m, width, height, meta.quantity.unit(),
             ps.total, ps.valid, ps.nans, ps.min, ps.max, ps.mean(), tp.elapsed(), store.stats()
         );
     }
@@ -185,7 +205,10 @@ pub fn run_read(args: VerifyReadArgs) -> CliResult {
 pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
     let ds: Arc<dyn SatelliteDataset> = Scene::open(&args.input)?.dataset_arc();
     let band = select_verify_band(ds.as_ref(), args.band)?;
-    let meta = ds.band_meta(&band)?.clone();
+    let meta = match args.resolution {
+        Some(res) => ds.band_meta_for_resolution(&band, res)?.clone(),
+        None => ds.band_meta(&band)?.clone(),
+    };
 
     println!("=== Native GEOS AreaDefinitions ===");
     for b in ds.available_bands() {
@@ -289,12 +312,22 @@ pub fn run_geo(args: VerifyGeoArgs) -> CliResult {
         );
     }
 
-    let target_area = match args.area.resolve(None, meta.nominal_resolution_m)? {
+    let target_area = match args.area.resolve(args.resolution, meta.nominal_resolution_m)? {
         Some(area) => area,
+        None if args.resolution.is_some() => native_area.clone(),
         None => select_default_target_area(ds.as_ref(), &native_area),
     };
     let store = BandStore::new(ds, BandStoreMode::auto());
-    let resampler = BandResampler::new(&store, &band, CalibMode::Nominal)?;
+    let resampler = match args.resolution {
+        Some(res) => BandResampler::new_for_resolution(
+            &store,
+            &band,
+            CalibMode::Nominal,
+            CalibrationTarget::Physical,
+            res,
+        )?,
+        None => BandResampler::new(&store, &band, CalibMode::Nominal)?,
+    };
     println!(
         "\n=== Resampling {} -> {} ({}x{}) | strategy={:?} | method={:?} ===",
         band, target_area.name(), target_area.width(), target_area.height(),
@@ -350,16 +383,20 @@ mod tests {
     #[test]
     fn clap_rejects_zero_strip_rows_and_accepts_positive() {
         assert!(Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--strip-rows", "0"]).is_err());
-        let ok = Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--strip-rows", "128"])
-            .expect("positive strip_rows should parse");
+        assert!(Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--resolution", "0"]).is_err());
+        let ok = Wrapper::try_parse_from(["test", "-i", "in", "-b", "B01", "--strip-rows", "128", "--resolution", "2000"])
+            .expect("positive strip_rows and resolution should parse");
         assert_eq!(ok.args.strip_rows, 128);
+        assert_eq!(ok.args.resolution, Some(2000));
     }
 
     #[test]
     fn verify_geo_args_band_optional() {
         assert!(GeoWrapper::try_parse_from(["test", "-i", "in"]).unwrap().args.band.is_none());
-        let explicit = GeoWrapper::try_parse_from(["test", "-i", "in", "-b", "vis_06"]).unwrap();
+        assert!(GeoWrapper::try_parse_from(["test", "-i", "in", "--resolution", "0"]).is_err());
+        let explicit = GeoWrapper::try_parse_from(["test", "-i", "in", "-b", "vis_06", "--resolution", "4000"]).unwrap();
         assert_eq!(explicit.args.band, Some(BandKey::new("vis_06")));
+        assert_eq!(explicit.args.resolution, Some(4000));
     }
 
     #[test]
@@ -410,6 +447,7 @@ mod tests {
         let args = VerifyReadArgs {
             input: PathBuf::from("/nonexistent"),
             band: BandKey::new("B01"),
+            resolution: None,
             mode: BandStoreMode::auto(),
             strip_rows: 0,
             memory_limit_mb: 512,
@@ -419,5 +457,26 @@ mod tests {
         };
         let err = run_read(args).unwrap_err();
         assert!(err.to_string().contains("strip_rows"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn run_read_respects_resolution_on_multires_agri_dir() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/fy4b/FY4B_20261231_0100_DISK");
+        if !dir.is_dir() {
+            return;
+        }
+        let args = VerifyReadArgs {
+            input: dir,
+            band: BandKey::new("C02"),
+            resolution: Some(4000),
+            mode: BandStoreMode::auto(),
+            strip_rows: 256,
+            memory_limit_mb: 512,
+            spill_dir: None,
+            cache_dir: None,
+            repeat: false,
+        };
+        run_read(args).expect("verify-read C02 at 4000m should succeed without reading 500m variant");
     }
 }

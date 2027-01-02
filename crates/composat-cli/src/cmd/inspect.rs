@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use composat::reader::abi::is_abi_file;
+use composat::reader::agri::is_agri_file;
 use composat::reader::fci::is_fci_file;
 use composat::reader::hsd::{
     is_hsd_dir, read_hsd_header_from_path, BandCalibrationHeader, HsdDataset,
@@ -13,14 +14,16 @@ use super::CliResult;
 
 #[derive(Args)]
 pub struct InspectArgs {
-    /// Path to an HSD/ABI/FCI file or directory.
+    /// Path to an HSD/ABI/FCI/AGRI file or directory.
     #[arg(short, long)]
     pub input: PathBuf,
 }
 
 pub fn run(args: InspectArgs) -> CliResult {
     let input = &args.input;
-    if input.is_file() && !is_abi_file(input) && !is_fci_file(input) {
+    // Keep the negative predicate (aligned with `scene.rs::classify_sensor_file`) so single
+    // HSD files with renamed extensions can still be inspected directly.
+    if input.is_file() && !is_abi_file(input) && !is_fci_file(input) && !is_agri_file(input) {
         let hdr = read_hsd_header_from_path(input)?;
         let band_label = hdr
             .band_key()
@@ -94,11 +97,15 @@ pub fn run(args: InspectArgs) -> CliResult {
     println!("Sensor: {} | Platform: {} | Access: {:?}", ds.sensor(), ds.platform(), ds.access_pattern());
     println!("Obs UTC (mid): {}", mjd_to_utc_string(ds.obs_time_midpoint_mjd()));
     println!("Sub-satellite lon: {:.4} deg | r_s: {:.3} km | r_eq: {:.3} km | r_pol: {:.3} km | sweep={}", sat.lon_deg, sat.r_s_km, sat.r_eq_km, sat.r_pol_km, sweep);
-    println!("\n{:<10} {:>8} {:>6} {:>14}  {}", "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Quantity");
-    println!("{}", "-".repeat(70));
+    println!("\n{:<10} {:>8} {:>20} {:>14}  {}", "Band", "Wave(um)", "Res(m)", "Size(WxH)", "Quantity");
+    println!("{}", "-".repeat(84));
     for b in &bands {
         if let Ok(m) = ds.band_meta(b) {
-            println!("{:<10} {:>8.4} {:>6} {:>14}  {}", m.key.as_str(), m.central_wavelength_um, m.nominal_resolution_m, format!("{}x{}", m.area.width(), m.area.height()), m.quantity);
+            let res_label = match ds.band_resolutions(b) {
+                Ok(res) if res.len() > 1 => res.iter().map(u32::to_string).collect::<Vec<_>>().join("/"),
+                _ => m.nominal_resolution_m.to_string(),
+            };
+            println!("{:<10} {:>8.4} {:>20} {:>14}  {}", m.key.as_str(), m.central_wavelength_um, res_label, format!("{}x{}", m.area.width(), m.area.height()), m.quantity);
         }
     }
     Ok(())

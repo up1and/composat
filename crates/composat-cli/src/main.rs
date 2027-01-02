@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "composat",
     version,
-    about = "Low-memory geostationary satellite imagery processor in pure Rust (Himawari AHI HSD, GOES ABI NetCDF-4, Meteosat-12 FCI NetCDF-4)"
+    about = "Low-memory geostationary satellite imagery processor in pure Rust (Himawari AHI HSD, GOES ABI NetCDF-4, Meteosat-12 FCI NetCDF-4, FY-4B AGRI HDF5)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -15,7 +15,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a satellite dataset file or directory (HSD, GOES ABI, or Meteosat-12 FCI NetCDF-4).
+    /// Inspect a satellite dataset file or directory (HSD, GOES ABI, Meteosat-12 FCI NetCDF-4, or FY-4B AGRI HDF5).
     Inspect(cmd::inspect::InspectArgs),
     /// Stream or randomly read and calibrate one band to verify integrity and performance.
     VerifyRead(cmd::verify::VerifyReadArgs),

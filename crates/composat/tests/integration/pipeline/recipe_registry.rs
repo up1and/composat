@@ -209,7 +209,12 @@ fn test_standard_aliases_and_required_bands_for_sensors() {
     use composat::SensorKind;
 
     let custom = "[composites.custom_split]\ntype = \"single_band\"\nchannel = { expr = \"ir_123 - ir_105\", min = -4.0, max = 2.0 }\n";
-    for (sensor, expected_a, expected_b) in [(SensorKind::Ahi, "B15", "B13"), (SensorKind::Abi, "C15", "C13"), (SensorKind::Fci, "ir_123", "ir_105")] {
+    for (sensor, expected_a, expected_b) in [
+        (SensorKind::Ahi, "B15", "B13"),
+        (SensorKind::Abi, "C15", "C13"),
+        (SensorKind::Fci, "ir_123", "ir_105"),
+        (SensorKind::Agri, "C14", "C13"),
+    ] {
         let mut reg = RecipeRegistry::builtin_for(sensor).unwrap();
         reg.load_toml_str(custom).unwrap();
         match &reg.get("custom_split").unwrap().kind {
@@ -223,6 +228,13 @@ fn test_standard_aliases_and_required_bands_for_sensors() {
         abi.load_toml_str("[composites.needs_green]\ntype = \"single_band\"\nchannel = { expr = \"vis_green\", min = 0.0, max = 100.0 }\n"),
         Err(ComposatError::Recipe(_))
     ));
+    let mut agri = RecipeRegistry::builtin_for(SensorKind::Agri).unwrap();
+    for unmapped in ["vis_green", "ir_97"] {
+        assert!(matches!(
+            agri.load_toml_str(&format!("[composites.needs_{unmapped}]\ntype = \"single_band\"\nchannel = {{ expr = \"{unmapped}\", min = 0.0, max = 100.0 }}\n")),
+            Err(ComposatError::Recipe(_))
+        ), "expected AGRI unmapped alias error for {unmapped}");
+    }
 
     for (sensor, query, expected) in [
         (SensorKind::Ahi, "true_color_with_night_ir", &["B01", "B02", "B03", "B04", "B07", "B13", "B15"][..]),
@@ -234,11 +246,22 @@ fn test_standard_aliases_and_required_bands_for_sensors() {
         (SensorKind::Fci, "dust", &["ir_105", "ir_123", "ir_87"]),
         (SensorKind::Fci, "ir_105", &["ir_105"]),
         (SensorKind::Fci, "ir_112", &["ir_105"]),
+        (SensorKind::Agri, "true_color", &["C01", "C02", "C03"]),
+        (SensorKind::Agri, "true_color_with_night_ir", &["C01", "C02", "C03", "C08", "C13", "C14"]),
+        (SensorKind::Agri, "fire_temperature", &["C05", "C06", "C07"]),
+        (SensorKind::Agri, "dust", &["C12", "C13", "C14"]),
+        (SensorKind::Agri, "ir_39", &["C08"]),
+        (SensorKind::Agri, "ir_112", &["C13"]),
+        (SensorKind::Agri, "C13", &["C13"]),
     ] {
         let reg = RecipeRegistry::builtin_for(sensor).unwrap();
         assert_eq!(reg.required_bands_for(query).unwrap(), bks(expected), "{sensor}/{query}");
     }
-    for (sensor, missing) in [(SensorKind::Ahi, "unknown_composite"), (SensorKind::Fci, "does_not_exist")] {
+    for (sensor, missing) in [
+        (SensorKind::Ahi, "unknown_composite"),
+        (SensorKind::Fci, "does_not_exist"),
+        (SensorKind::Agri, "airmass"),
+    ] {
         let reg = RecipeRegistry::builtin_for(sensor).unwrap();
         assert!(matches!(reg.required_bands_for(missing), Err(ComposatError::CompositeNotFound(_))));
     }

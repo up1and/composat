@@ -12,10 +12,10 @@ use super::{AreaArgs, CliResult};
 
 #[derive(Args)]
 pub struct RenderArgs {
-    /// Path to a directory containing satellite dataset files (HSD, GOES ABI, or Meteosat-12 FCI).
+    /// Path to a directory (or file) containing satellite dataset files (HSD, GOES ABI, Meteosat-12 FCI, or FY-4B AGRI).
     #[arg(short, long)]
     pub input: PathBuf,
-    /// Comma-separated composite names or AHI band codes (e.g. dust or B07,B13).
+    /// Comma-separated composite names or band codes (e.g. dust, true_color, B13, C02, ir_105).
     #[arg(short, long)]
     pub composites: String,
     /// Output file path (valid when rendering a single composite; extension selects format unless `--output-format` is set).
